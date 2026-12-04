@@ -51,6 +51,10 @@ const meta = computed(() => {
         </span>
       </div>
 
+      <span v-if="item.is_favorite" class="photo-favorite" title="已收藏">
+        <UIcon name="i-lucide-heart" />
+      </span>
+
       <span v-if="item.kind === 'video'" class="photo-play">
         <UIcon name="i-lucide-play" />
       </span>

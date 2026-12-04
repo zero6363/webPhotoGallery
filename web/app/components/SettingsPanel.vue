@@ -13,6 +13,10 @@ interface Settings {
   thumb_size: number
   preview_size: number
   thumb_quality: number
+  thumb_cache_dir: string
+  zip_cache_dir: string
+  trash_dir: string
+  favorite_dir: string
   ffmpeg_path: string
   ffmpeg_version: string | null
   has_ffmpeg: boolean
@@ -66,6 +70,10 @@ const form = reactive({
   thumb_size: 1024,
   preview_size: 1600,
   thumb_quality: 85,
+  thumb_cache_dir: 'cache/thumbs',
+  zip_cache_dir: 'cache/archives',
+  trash_dir: 'trash',
+  favorite_dir: '收藏',
   ffmpeg_path: '',
   autostart: false,
   close_to_tray: true,
@@ -88,6 +96,10 @@ async function load() {
       thumb_size: data.thumb_size,
       preview_size: data.preview_size,
       thumb_quality: data.thumb_quality,
+      thumb_cache_dir: data.thumb_cache_dir,
+      zip_cache_dir: data.zip_cache_dir,
+      trash_dir: data.trash_dir,
+      favorite_dir: data.favorite_dir,
       ffmpeg_path: data.ffmpeg_path,
       autostart: data.autostart,
       close_to_tray: data.close_to_tray,
@@ -179,6 +191,10 @@ async function save() {
     thumb_size: Number(form.thumb_size),
     preview_size: Number(form.preview_size),
     thumb_quality: Number(form.thumb_quality),
+    thumb_cache_dir: form.thumb_cache_dir.trim(),
+    zip_cache_dir: form.zip_cache_dir.trim(),
+    trash_dir: form.trash_dir.trim(),
+    favorite_dir: form.favorite_dir.trim(),
     ffmpeg_path: form.ffmpeg_path.trim(),
     autostart: form.autostart,
     close_to_tray: form.close_to_tray,
@@ -209,6 +225,10 @@ async function save() {
       thumb_size: result.settings.thumb_size,
       preview_size: result.settings.preview_size,
       thumb_quality: result.settings.thumb_quality,
+      thumb_cache_dir: result.settings.thumb_cache_dir,
+      zip_cache_dir: result.settings.zip_cache_dir,
+      trash_dir: result.settings.trash_dir,
+      favorite_dir: result.settings.favorite_dir,
       ffmpeg_path: result.settings.ffmpeg_path,
       autostart: result.settings.autostart,
       close_to_tray: result.settings.close_to_tray,
@@ -508,13 +528,35 @@ onMounted(async () => {
       <section class="settings-section">
         <div class="settings-section-head">
           <h2>存储与缓存</h2>
-          <p>缩略图和大图预览保存在数据目录的 cache 文件夹，可以随时清空重建。</p>
+          <p>缩略图、压缩包缓存以及收藏、删除目录都可以自定义；相对路径按数据目录解析。</p>
         </div>
         <div class="settings-card">
+          <div class="settings-grid">
+            <label class="field">
+              <span>图片缩略图缓存</span>
+              <input v-model="form.thumb_cache_dir" type="text" class="field-input" placeholder="cache/thumbs" />
+              <small>瀑布流和大图预览缓存；可填相对或绝对路径。</small>
+            </label>
+            <label class="field">
+              <span>压缩包缓存</span>
+              <input v-model="form.zip_cache_dir" type="text" class="field-input" placeholder="cache/archives" />
+              <small>压缩包封面和内页缩略图缓存。</small>
+            </label>
+            <label class="field">
+              <span>收藏目录</span>
+              <input v-model="form.favorite_dir" type="text" class="field-input" placeholder="收藏" />
+              <small>收藏图片时复制一份到这里，原图保留在图库。</small>
+            </label>
+            <label class="field">
+              <span>删除目录</span>
+              <input v-model="form.trash_dir" type="text" class="field-input" placeholder="trash" />
+              <small>删除图片时移动到这里的回收目录。</small>
+            </label>
+          </div>
           <div class="settings-row">
             <div class="settings-label">
-              <strong>缩略图缓存</strong>
-              <span>当前占用 {{ cache.thumb_mb }} MB</span>
+              <strong>缓存占用</strong>
+              <span>当前占用 {{ cache.thumb_mb }} MB（缩略图 + 压缩包）</span>
             </div>
             <button type="button" class="ghost-btn is-danger" :disabled="clearing" @click="clearCache">
               <UIcon :name="clearing ? 'i-lucide-loader-circle' : 'i-lucide-trash-2'" :class="{ 'animate-spin': clearing }" />

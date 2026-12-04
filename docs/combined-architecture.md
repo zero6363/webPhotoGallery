@@ -21,7 +21,7 @@
 |---|---|---|
 | 数据源 | 文件系统图片、视频、实况图 | 压缩包内图片 |
 | 目录树 | 文件夹筛选，含子目录开关 | 压缩包列表，点击打开整包 |
-| 主视图 | 瀑布流 + 服务端分页 + 无限滚动 | 网格 / 瀑布流 / 连续阅读，客户端分页 |
+| 主视图 | 服务端分页 + 页码跳转 | 网格 / 瀑布流 / 连续阅读，客户端分页 |
 | 元数据 | EXIF 拍摄时间、宽高、时长、实况信息 | 基本只有文件名/序号，宽高需解压后才知道 |
 | 缩略图 | 大于阈值才生成 1024px 缓存 | 没有缩略图，网格直接加载原图 |
 | 打开成本 | 即时 | 首次打开会全量解压整个压缩包 |
@@ -87,9 +87,9 @@
 保留现有能力：
 
 - 视图：全部 / 图片 / 视频 / 实况 / 收藏 / 分组 / 时间线。
-- 目录树筛选、含子目录、文件名搜索、列数、排序、分页 + 无限滚动。
+- 目录树筛选、含子目录、文件名搜索、列数、排序、服务端分页、页码显示与跳页。
 - 多选批量：收藏、移入分组、重做缩略图、删除。
-- 灯箱：缩放/拖动、键盘、触摸滑动、倍速、实况播放、下载原图。
+- 灯箱：键盘、触摸滑动、倍速、实况播放、下载原图、收藏、删除，以及跨分页的上一张 / 下一张。
 
 改动点：
 
@@ -117,11 +117,12 @@
 
 ### 3.3 收藏与分组：虚拟集合
 
-两个旧应用的收藏语义不同（移动 vs 导出副本），合并后建议统一为：
+两个旧应用的收藏语义不同（移动 vs 导出副本），合并后采用：
 
 - `collections`：收藏、分组都是集合；默认有“收藏”。
 - `collection_items`：可以指向文件夹媒体，也可以指向压缩包内页。
-- 收藏/分组 **不移动、不复制原文件**；删除集合项只删记录。
+- 文件夹图片收藏时：写入虚拟收藏集合，同时复制一份原文件到可配置的收藏目录；取消收藏只删集合记录，不删除副本。
+- 收藏/分组不移动原文件；删除媒体时移动到可配置的删除目录，并清理集合引用和缓存。
 - 需要落盘时提供独立动作：
   - 文件夹媒体：`导出副本` / `移动到文件夹`（可选）。
   - 压缩包内页：`导出副本`（等价 Gally 的 fav_images）。
@@ -233,7 +234,7 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 
 - `archives.fingerprint` 变化 = 包被替换/修改；旧 entry、缩略图、缓存全部作废，按名称尽量保留进度。
 - `archive_entries` 懒索引：zip 中央目录很便宜，首次打开即列出；7z/RAR solid 包先列目录，缩略图后台生成。
-- `thumb_key` 统一缓存标识，文件夹媒体和压缩包内页共用一套缩略图目录。
+- `thumb_key` 统一缓存标识；文件夹媒体缩略图走 `thumb_cache_dir`，压缩包内页缩略图走 `zip_cache_dir`。
 - `item_key` 让收藏/最近浏览不依赖两张表的外键，跨库引用简单。
 
 ## 5. 压缩包引擎
@@ -269,17 +270,17 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 压缩包内页：thumb_key = hash("a|" + archive.fingerprint + "|" + idx + "|" + crc)
 ```
 
-缓存布局：
+缓存布局（缩略图与压缩包缓存目录均可在设置中改成相对或绝对路径）：
 
 ```text
 cache/
-  thumbs/<key[:2]>/<key>_grid.webp
+  thumbs/<key[:2]>/<key>_grid.jpg
   thumbs/<key[:2]>/<key>_preview.jpg
-  archives/<archive.fingerprint>/000123.jpg
+  archives/<key[:2]>/<key>_grid.jpg
   live/<key>.mp4
 ```
 
-`fingerprint` 变化后旧目录整包删除；孤儿缓存在扫描收尾时清理。
+`thumb_cache_dir` 控制文件夹媒体缩略图与预览；`zip_cache_dir` 控制压缩包封面/内页缩略图。`fingerprint` 变化后按需重建；清除缓存会同时清理两个目录。
 
 ## 6. 缩略图与缓存管理
 
@@ -321,6 +322,8 @@ GET  /api/photos?view=&folder=&tree=&search=&ym=&sort=&dir=&offset=&limit=
 GET  /api/months
 GET  /api/groups
 POST /api/batch                 -> favorite | delete | add_to_group | regen_thumb
+POST /api/media/{id}/favorite   -> { favorite: true | false }
+POST /api/media/{id}/delete     -> 移动到删除目录，清理索引/收藏/缓存
 GET  /api/media/{id}/thumb
 GET  /api/media/{id}/preview
 GET  /api/media/{id}/file?dl=1
@@ -435,7 +438,7 @@ Rust 侧候选：
 
 - **M0 基础**：已完成。仓库布局、配置/DB schema、鉴权、扫描根目录、文件夹图库 API + Nuxt 外壳。
 - **M1 压缩包核心**：已完成。zip/cbz 后端、entry 列表、懒缩略图、书架/详情、缩略图/单页/双页/条漫、进度。
-- **M2 统一集合**：进行中。迁移 CLI 已完成（album.db / gallery.db / gally.db）；虚拟收藏/分组页面待接。
+- **M2 统一集合**：进行中。迁移 CLI 已完成（album.db / gallery.db / gally.db）；文件夹图库的收藏视图、灯箱收藏/删除已接入，分组页面待接。
 - **M3 桌面与增强**：已完成桌面壳（Tauri 托盘/单实例/自启动/关闭到托盘）与 HEIC WIC；rar/7z、收藏页、移动端继续打磨。
 
 每个里程碑结束都产出可运行的 debug exe，放 `output/`，并在虚拟桌面做冒烟测试，避免干扰主桌面。

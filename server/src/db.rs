@@ -23,6 +23,7 @@ pub struct MediaItem {
     pub taken_at: Option<String>,
     pub duration: Option<f64>,
     pub thumb_key: String,
+    pub is_favorite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +200,11 @@ impl Db {
              ON CONFLICT(key) DO NOTHING",
             [],
         )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO collections(name, kind, created_at)
+             VALUES('收藏', 'favorite', datetime('now','localtime'))",
+            [],
+        )?;
         Ok(())
     }
 
@@ -355,6 +361,56 @@ impl Db {
     pub fn delete_media(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub fn set_favorite(&self, item_key: &str, favorite: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO collections(name, kind, created_at)
+             VALUES('收藏', 'favorite', datetime('now','localtime'))",
+            [],
+        )?;
+        let collection_id: i64 = conn.query_row(
+            "SELECT id FROM collections WHERE kind = 'favorite' ORDER BY id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        if favorite {
+            conn.execute(
+                "INSERT OR IGNORE INTO collection_items(collection_id, item_key, kind, added_at)
+                 VALUES(?1, ?2, 'media', datetime('now','localtime'))",
+                params![collection_id, item_key],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM collection_items WHERE collection_id = ?1 AND item_key = ?2",
+                params![collection_id, item_key],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn is_favorite(&self, item_key: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM collection_items ci
+                JOIN collections c ON c.id = ci.collection_id
+                WHERE c.kind = 'favorite' AND ci.item_key = ?1
+             )",
+            [item_key],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false)
+    }
+
+    pub fn remove_collection_items(&self, item_key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM collection_items WHERE item_key = ?1", [item_key])?;
         Ok(())
     }
 

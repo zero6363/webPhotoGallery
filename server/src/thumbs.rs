@@ -185,8 +185,7 @@ fn archive_cache_path(state: &AppState, key: &str) -> PathBuf {
     let prefix = if key.len() >= 2 { &key[..2] } else { "00" };
     state
         .config()
-        .thumb_root(&state.base)
-        .join("archive")
+        .zip_cache_root(&state.base)
         .join(prefix)
         .join(format!("{}_grid.jpg", key))
 }
@@ -342,8 +341,7 @@ pub fn drop_cache_for_key(state: &AppState, key: &str) {
     }
 }
 
-pub fn cache_size_bytes(state: &AppState) -> u64 {
-    let root = state.config().thumb_root(&state.base);
+fn dir_size_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
         if entry.file_type().is_file() {
@@ -355,13 +353,24 @@ pub fn cache_size_bytes(state: &AppState) -> u64 {
     total
 }
 
+pub fn cache_size_bytes(state: &AppState) -> u64 {
+    let cfg = state.config();
+    dir_size_bytes(&cfg.thumb_root(&state.base)) + dir_size_bytes(&cfg.zip_cache_root(&state.base))
+}
+
 pub fn clear_cache(state: &AppState) -> Result<u64, std::io::Error> {
-    let root = state.config().thumb_root(&state.base);
+    let cfg = state.config();
+    let roots = [
+        cfg.thumb_root(&state.base),
+        cfg.zip_cache_root(&state.base),
+    ];
     let bytes = cache_size_bytes(state);
-    if root.exists() {
-        fs::remove_dir_all(&root)?;
+    for root in roots {
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        fs::create_dir_all(&root)?;
     }
-    fs::create_dir_all(&root)?;
     Ok(bytes)
 }
 

@@ -15,6 +15,8 @@ pub struct Config {
     pub scan_photos: bool,
     pub scan_archives: bool,
     pub cache_dir: String,
+    pub thumb_cache_dir: String,
+    pub zip_cache_dir: String,
     pub trash_dir: String,
     pub favorite_dir: String,
     pub groups_dir: String,
@@ -38,6 +40,8 @@ impl Default for Config {
             scan_photos: true,
             scan_archives: true,
             cache_dir: "cache".into(),
+            thumb_cache_dir: String::new(),
+            zip_cache_dir: String::new(),
             trash_dir: "trash".into(),
             favorite_dir: "收藏".into(),
             groups_dir: "分组".into(),
@@ -91,11 +95,23 @@ impl Config {
     }
 
     pub fn thumb_root(&self, base: &Path) -> PathBuf {
-        self.cache_path(base).join("thumbs")
+        if self.thumb_cache_dir.trim().is_empty() {
+            self.cache_path(base).join("thumbs")
+        } else {
+            self.path(base, &self.thumb_cache_dir)
+        }
+    }
+
+    pub fn zip_cache_root(&self, base: &Path) -> PathBuf {
+        if self.zip_cache_dir.trim().is_empty() {
+            self.cache_path(base).join("archives")
+        } else {
+            self.path(base, &self.zip_cache_dir)
+        }
     }
 
     pub fn archive_cache_root(&self, base: &Path) -> PathBuf {
-        self.cache_path(base).join("archives")
+        self.zip_cache_root(base)
     }
 
     pub fn live_root(&self, base: &Path) -> PathBuf {
@@ -106,7 +122,7 @@ impl Config {
         for p in [
             self.cache_path(base),
             self.thumb_root(base),
-            self.archive_cache_root(base),
+            self.zip_cache_root(base),
             self.live_root(base),
             self.path(base, &self.trash_dir),
             self.path(base, &self.favorite_dir),
@@ -121,6 +137,8 @@ impl Config {
     pub fn is_under_excluded(&self, base: &Path, path: &Path) -> bool {
         let excluded = [
             self.cache_path(base),
+            self.thumb_root(base),
+            self.zip_cache_root(base),
             self.path(base, &self.trash_dir),
             self.path(base, &self.favorite_dir),
             self.path(base, &self.groups_dir),

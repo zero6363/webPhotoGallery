@@ -3,19 +3,27 @@ const props = defineProps<{
   open: boolean
   items: PhotoItem[]
   index: number
+  total?: number
+  navigating?: boolean
 }>()
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
   'update:index': [value: number]
+  navigate: [delta: number]
+  favorite: [item: PhotoItem, value: boolean]
+  deleted: [id: number]
 }>()
 
 const gallery = useGallery()
+const api = useApi()
 const loaded = ref(false)
 const failed = ref(false)
+const busy = ref(false)
+const actionError = ref('')
 
 const current = computed(() => props.items[props.index])
-const hasMultiple = computed(() => props.items.length > 1)
+const hasMultiple = computed(() => (props.total ?? props.items.length) > 1)
 
 const src = computed(() => {
   if (!current.value) return ''
@@ -41,9 +49,44 @@ function close() {
 }
 
 function go(delta: number) {
-  if (!props.items.length) return
-  const next = (props.index + delta + props.items.length) % props.items.length
-  emit('update:index', next)
+  if (!props.items.length || props.navigating) return
+  emit('navigate', delta)
+}
+
+async function toggleFavorite() {
+  const item = current.value
+  if (!item || busy.value) return
+  busy.value = true
+  actionError.value = ''
+  try {
+    const result = await api<{ favorite: boolean }>(`/api/media/${item.id}/favorite`, {
+      method: 'POST',
+      body: { favorite: !item.is_favorite }
+    })
+    item.is_favorite = result.favorite
+    emit('favorite', item, result.favorite)
+  } catch (e: any) {
+    actionError.value = e?.data?.message || e?.message || '收藏失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function deleteCurrent() {
+  const item = current.value
+  if (!item || busy.value) return
+  if (!window.confirm(`确定把「${item.name}」移动到删除目录吗？`)) return
+  busy.value = true
+  actionError.value = ''
+  try {
+    await api(`/api/media/${item.id}/delete`, { method: 'POST' })
+    emit('deleted', item.id)
+    close()
+  } catch (e: any) {
+    actionError.value = e?.data?.message || e?.message || '删除失败'
+  } finally {
+    busy.value = false
+  }
 }
 
 function onKey(event: KeyboardEvent) {
@@ -58,6 +101,7 @@ watch(
   () => {
     loaded.value = false
     failed.value = false
+    actionError.value = ''
   }
 )
 
@@ -85,6 +129,19 @@ onBeforeUnmount(() => {
             <strong :title="current.name">{{ current.name }}</strong>
           </div>
           <div class="lightbox-actions">
+            <button
+              type="button"
+              class="lightbox-btn"
+              :class="{ 'is-favorite': current.is_favorite }"
+              :disabled="busy"
+              :title="current.is_favorite ? '取消收藏' : '收藏图片'"
+              @click="toggleFavorite"
+            >
+              <UIcon
+                :name="busy ? 'i-lucide-loader-circle' : 'i-lucide-heart'"
+                :class="{ 'animate-spin': busy }"
+              />
+            </button>
             <a
               :href="gallery.fileUrl(current)"
               target="_blank"
@@ -101,6 +158,15 @@ onBeforeUnmount(() => {
             >
               <UIcon name="i-lucide-download" />
             </a>
+            <button
+              type="button"
+              class="lightbox-btn is-danger"
+              :disabled="busy"
+              title="删除到删除目录"
+              @click="deleteCurrent"
+            >
+              <UIcon name="i-lucide-trash-2" />
+            </button>
             <button type="button" class="lightbox-btn" title="关闭 (Esc)" @click="close">
               <UIcon name="i-lucide-x" />
             </button>
@@ -113,6 +179,7 @@ onBeforeUnmount(() => {
             type="button"
             class="lightbox-nav is-prev"
             title="上一张 (←)"
+            :disabled="navigating"
             @click.stop="go(-1)"
           >
             <UIcon name="i-lucide-chevron-left" />
@@ -159,6 +226,7 @@ onBeforeUnmount(() => {
             type="button"
             class="lightbox-nav is-next"
             title="下一张 (→)"
+            :disabled="navigating"
             @click.stop="go(1)"
           >
             <UIcon name="i-lucide-chevron-right" />
@@ -166,6 +234,9 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="lightbox-foot">
+          <p v-if="actionError" class="lightbox-action-error">
+            <UIcon name="i-lucide-circle-alert" /> {{ actionError }}
+          </p>
           <div class="lightbox-meta">
             <span v-if="current.is_live" class="photo-chip is-live">实况照片</span>
             <span v-if="current.kind === 'video'" class="photo-chip">

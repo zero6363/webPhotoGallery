@@ -390,6 +390,13 @@ select {
   border: 1px solid var(--line);
   border-radius: 12px;
   background: rgba(255, 255, 255, 0.03);
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.view-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .view-tabs button {
@@ -887,6 +894,23 @@ select {
   pointer-events: none;
 }
 
+.photo-favorite {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 23px;
+  height: 23px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 170, 200, 0.36);
+  border-radius: 999px;
+  background: rgba(65, 12, 32, 0.6);
+  color: #ffb6ce;
+  font-size: 12px;
+  pointer-events: none;
+  backdrop-filter: blur(8px);
+}
+
 .photo-chip {
   display: inline-flex;
   align-items: center;
@@ -989,6 +1013,91 @@ select {
   padding: 26px 0 8px;
   color: var(--faint);
   font-size: 11.5px;
+}
+
+/* ---------- pagination ---------- */
+
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 24px;
+  padding: 14px 2px 6px;
+  border-top: 1px solid var(--line);
+}
+
+.pager-info {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.pager-info b {
+  color: var(--text);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pager-info span {
+  color: var(--faint);
+}
+
+.pager-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pager-btn {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.pager-btn:hover:not(:disabled) {
+  color: var(--text);
+  border-color: rgba(138, 182, 255, 0.35);
+  background: rgba(138, 182, 255, 0.08);
+}
+
+.pager-btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.pager-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--faint);
+  font-size: 11.5px;
+}
+
+.pager-jump input {
+  width: 48px;
+  height: 30px;
+  padding: 0 5px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text);
+  font-size: 12px;
+  text-align: center;
+  outline: none;
+}
+
+.pager-jump input:focus {
+  border-color: rgba(138, 182, 255, 0.5);
 }
 
 /* ---------- empty / folder chip ---------- */
@@ -1972,6 +2081,33 @@ select {
   border-color: var(--line);
 }
 
+.lightbox-btn.is-favorite {
+  color: #ffb0c8;
+  background: rgba(110, 24, 55, 0.28);
+  border-color: rgba(255, 150, 185, 0.25);
+}
+
+.lightbox-btn.is-favorite:hover {
+  color: #ffd4e2;
+  background: rgba(140, 30, 70, 0.4);
+}
+
+.lightbox-btn.is-danger:hover {
+  color: #ffb7c1;
+  background: rgba(150, 32, 52, 0.25);
+  border-color: rgba(220, 90, 110, 0.35);
+}
+
+.lightbox-action-error {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  color: #ffadb9;
+  font-size: 11.5px;
+}
+
 .lightbox-stage {
   position: relative;
   flex: 1;
@@ -2069,6 +2205,12 @@ select {
 
 .lightbox-nav:hover {
   background: rgba(255, 255, 255, 0.12);
+}
+
+.lightbox-nav:disabled {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
 }
 
 .lightbox-nav.is-prev {
@@ -2958,6 +3100,13 @@ select {
     overflow-x: auto;
     scrollbar-width: none;
   }
+  .pager-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .pager-jump {
+    margin-left: auto;
+  }
   .view-tabs button {
     flex: 1;
     justify-content: center;
@@ -3189,6 +3338,8 @@ html.light .search-box,
 html.light .sort-box,
 html.light .column-control,
 html.light .scan-stats,
+html.light .pager-btn,
+html.light .pager-jump input,
 html.light .reader-toolbar,
 html.light .detail-placeholder {
   background: var(--surface);

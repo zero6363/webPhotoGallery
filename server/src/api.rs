@@ -113,6 +113,11 @@ struct FfmpegPayload {
     path: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct FavoritePayload {
+    favorite: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct TreeNode {
     name: String,
@@ -138,6 +143,10 @@ struct SettingsView {
     thumb_size: u32,
     preview_size: u32,
     thumb_quality: u8,
+    thumb_cache_dir: String,
+    zip_cache_dir: String,
+    trash_dir: String,
+    favorite_dir: String,
     ffmpeg_path: String,
     ffmpeg_version: Option<String>,
     has_ffmpeg: bool,
@@ -160,6 +169,10 @@ struct SettingsUpdate {
     thumb_size: Option<u32>,
     preview_size: Option<u32>,
     thumb_quality: Option<u8>,
+    thumb_cache_dir: Option<String>,
+    zip_cache_dir: Option<String>,
+    trash_dir: Option<String>,
+    favorite_dir: Option<String>,
     ffmpeg_path: Option<String>,
     autostart: Option<bool>,
     close_to_tray: Option<bool>,
@@ -203,6 +216,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{id}/thumb", get(media_thumb))
         .route("/api/media/{id}/preview", get(media_preview))
         .route("/api/media/{id}/file", get(media_file))
+        .route("/api/media/{id}/favorite", post(set_media_favorite))
+        .route("/api/media/{id}/delete", post(delete_media_item))
         .route("/api/scan", post(scan_start))
         .route("/api/scan/status", get(scan_status))
         .route("/api/settings", get(get_settings).put(put_settings))
@@ -411,7 +426,14 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
         "image" => clauses.push("kind = 'image' AND is_live = 0".into()),
         "video" => clauses.push("kind = 'video'".into()),
         "live" => clauses.push("is_live = 1".into()),
-        "favorite" | "groups" => clauses.push("1 = 0".into()),
+        "favorite" => clauses.push(
+            "EXISTS (SELECT 1 FROM collection_items ci
+                      JOIN collections c ON c.id = ci.collection_id
+                      WHERE c.kind = 'favorite'
+                        AND ci.item_key = 'media:' || media.path)"
+                .into(),
+        ),
+        "groups" => clauses.push("1 = 0".into()),
         _ => {}
     }
     if let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -474,7 +496,11 @@ async fn photos(
         |r| r.get(0),
     )?;
     let sql = format!(
-        "SELECT id, name, folder, kind, is_live, width, height, size, mtime, taken_at, duration, COALESCE(thumb_key,'')
+        "SELECT id, name, folder, kind, is_live, width, height, size, mtime, taken_at, duration, COALESCE(thumb_key,''),
+                EXISTS (SELECT 1 FROM collection_items ci
+                        JOIN collections c ON c.id = ci.collection_id
+                        WHERE c.kind = 'favorite'
+                          AND ci.item_key = 'media:' || media.path) AS is_favorite
          FROM media WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
         where_sql, order
     );
@@ -497,6 +523,7 @@ async fn photos(
             taken_at: r.get(9)?,
             duration: r.get(10)?,
             thumb_key: r.get(11)?,
+            is_favorite: r.get::<_, i64>(12)? != 0,
         })
     })?;
     let items: Vec<MediaItem> = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1083,6 +1110,136 @@ async fn media_file(
     response
 }
 
+fn media_item_key(path: &str) -> String {
+    format!("media:{}", path)
+}
+
+fn unique_target(dir: &Path, name: &str) -> PathBuf {
+    let name = Path::new(name)
+        .file_name()
+        .map(|v| v.to_string_lossy().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "image".to_string());
+    let first = dir.join(&name);
+    if !first.exists() {
+        return first;
+    }
+    let path = Path::new(&name);
+    let stem = path
+        .file_stem()
+        .map(|v| v.to_string_lossy().to_string())
+        .unwrap_or_else(|| "image".to_string());
+    let ext = path
+        .extension()
+        .map(|v| format!(".{}", v.to_string_lossy()))
+        .unwrap_or_default();
+    for i in 1..10000 {
+        let candidate = dir.join(format!("{} ({}){}", stem, i, ext));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    first
+}
+
+fn copy_to_dir(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    if src.parent() == Some(dir) {
+        return Ok(src.to_path_buf());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建收藏目录失败: {e}"))?;
+    let dest = unique_target(dir, name);
+    std::fs::copy(src, &dest).map_err(|e| format!("复制到收藏目录失败: {e}"))?;
+    Ok(dest)
+}
+
+fn move_to_dir(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建删除目录失败: {e}"))?;
+    let dest = unique_target(dir, name);
+    if std::fs::rename(src, &dest).is_ok() {
+        return Ok(dest);
+    }
+    std::fs::copy(src, &dest).map_err(|e| format!("移动到删除目录失败: {e}"))?;
+    std::fs::remove_file(src).map_err(|e| format!("删除原文件失败: {e}"))?;
+    Ok(dest)
+}
+
+async fn set_media_favorite(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<FavoritePayload>,
+) -> ApiResult<Json<JsonValue>> {
+    let Some(item) = state.db.media_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"));
+    };
+    let key = media_item_key(&item.path);
+    if !payload.favorite {
+        state.db.set_favorite(&key, false)?;
+        return Ok(Json(json!({"ok": true, "favorite": false})));
+    }
+    if state.db.is_favorite(&key) {
+        return Ok(Json(json!({"ok": true, "favorite": true, "copy": null})));
+    }
+    let src = PathBuf::from(&item.path);
+    if !src.is_file() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "文件不存在"));
+    }
+    let cfg = state.config();
+    let folder = if cfg.favorite_dir.trim().is_empty() {
+        "收藏".to_string()
+    } else {
+        cfg.favorite_dir.clone()
+    };
+    let dir = cfg.path(&state.base, &folder);
+    let name = item.name.clone();
+    let copy = tokio::task::spawn_blocking(move || copy_to_dir(&src, &dir, &name))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Err(err) = state.db.set_favorite(&key, true) {
+        let _ = std::fs::remove_file(&copy);
+        return Err(err.into());
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "favorite": true,
+        "copy": util::path_string(&copy),
+    })))
+}
+
+async fn delete_media_item(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    let Some(item) = state.db.media_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"));
+    };
+    let src = PathBuf::from(&item.path);
+    if !src.is_file() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "文件不存在"));
+    }
+    let cfg = state.config();
+    let folder = if cfg.trash_dir.trim().is_empty() {
+        "trash".to_string()
+    } else {
+        cfg.trash_dir.clone()
+    };
+    let dir = cfg.path(&state.base, &folder);
+    let name = item.name.clone();
+    let moved = tokio::task::spawn_blocking(move || move_to_dir(&src, &dir, &name))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let key = media_item_key(&item.path);
+    state.db.delete_media(id)?;
+    state.db.remove_collection_items(&key)?;
+    thumbs::drop_cache_for_key(&state, &item.thumb_key);
+    state.refresh_scan_counts();
+    Ok(Json(json!({
+        "ok": true,
+        "trash": util::path_string(&moved),
+    })))
+}
+
 async fn scan_start(State(state): State<AppState>) -> impl IntoResponse {
     let started = scan::start_scan(&state);
     Json(json!({"started": started, "status": scan::status(&state)}))
@@ -1096,6 +1253,17 @@ fn settings_view(state: &AppState) -> SettingsView {
     let cfg = state.config();
     let ffmpeg = state.ffmpeg_path();
     let version = ffmpeg.as_ref().and_then(|p| ffmpeg_version(p));
+    let cache_root = cfg.cache_dir.trim_end_matches(['\\', '/']);
+    let thumb_cache_dir = if cfg.thumb_cache_dir.trim().is_empty() {
+        format!("{cache_root}/thumbs")
+    } else {
+        cfg.thumb_cache_dir.clone()
+    };
+    let zip_cache_dir = if cfg.zip_cache_dir.trim().is_empty() {
+        format!("{cache_root}/archives")
+    } else {
+        cfg.zip_cache_dir.clone()
+    };
     SettingsView {
         host: cfg.host,
         port: cfg.port,
@@ -1106,6 +1274,10 @@ fn settings_view(state: &AppState) -> SettingsView {
         thumb_size: cfg.thumb_size,
         preview_size: cfg.preview_size,
         thumb_quality: cfg.thumb_quality,
+        thumb_cache_dir,
+        zip_cache_dir,
+        trash_dir: cfg.trash_dir,
+        favorite_dir: cfg.favorite_dir,
         ffmpeg_path: ffmpeg
             .as_ref()
             .map(|p| util::path_string(p))
@@ -1191,6 +1363,26 @@ async fn put_settings(
     if let Some(v) = payload.thumb_quality {
         cfg.thumb_quality = v.clamp(50, 95);
     }
+    if let Some(v) = payload.thumb_cache_dir {
+        cfg.thumb_cache_dir = v.trim().to_string();
+    }
+    if let Some(v) = payload.zip_cache_dir {
+        cfg.zip_cache_dir = v.trim().to_string();
+    }
+    if let Some(v) = payload.trash_dir {
+        cfg.trash_dir = if v.trim().is_empty() {
+            "trash".to_string()
+        } else {
+            v.trim().to_string()
+        };
+    }
+    if let Some(v) = payload.favorite_dir {
+        cfg.favorite_dir = if v.trim().is_empty() {
+            "收藏".to_string()
+        } else {
+            v.trim().to_string()
+        };
+    }
     if let Some(v) = payload.ffmpeg_path {
         cfg.ffmpeg_path = v;
     }
@@ -1204,6 +1396,7 @@ async fn put_settings(
         cfg.start_minimized = v;
     }
 
+    cfg.ensure_dirs(&state.base)?;
     cfg.save(&state.base)?;
     let detected = detect_ffmpeg(&cfg);
     *state.config.write().unwrap() = cfg.clone();

@@ -2,7 +2,7 @@
 
 Rust + Nuxt 4 + Nuxt UI 的本地图库桌面应用。一次扫描同时发现**文件夹里的照片/视频**和**压缩包相册**，在顶部切换两个独立视图：
 
-- **文件夹图库**：瀑布流、时间线、目录树、视频/实况、灯箱、手机网页访问。
+- **文件夹图库**：瀑布流分页、页码跳转、时间线、目录树、视频/实况、收藏视图、灯箱上下张、下载/删除/收藏、手机网页访问。
 - **压缩包图库**：书架、缩略图网格、单页 / 双页 / 条漫阅读、阅读进度、当前页下载。
 
 桌面客户端窗口只显示**应用设置**，不内嵌图库页面；图库由托盘菜单或设置页的「打开图库」调用系统浏览器打开。浅色 / 深色主题可在右上角切换。
@@ -66,11 +66,13 @@ output\光影库.exe
 ```
 config.json     配置
 gallery.db      SQLite 索引
-cache/thumbs    缩略图 / 预览缓存
-cache/thumbs/archive  压缩包缩略图
+cache/thumbs    缩略图 / 预览缓存（可在设置中改到其他位置）
+cache/archives  压缩包封面和内页缩略图缓存（可在设置中改到其他位置）
+收藏/           收藏图片副本（可配置）
+trash/          删除图片的回收目录（可配置）
 ```
 
-`config.json` 主要字段：`host`、`port`、`password`、`scan_roots`、`scan_photos`、`scan_archives`、`thumb_size`、`preview_size`、`page_size`、`ffmpeg_path`、`autostart`、`close_to_tray`、`start_minimized`。
+`config.json` 主要字段：`host`、`port`、`password`、`scan_roots`、`scan_photos`、`scan_archives`、`thumb_size`、`preview_size`、`page_size`、`thumb_cache_dir`、`zip_cache_dir`、`trash_dir`、`favorite_dir`、`ffmpeg_path`、`autostart`、`close_to_tray`、`start_minimized`。目录字段支持相对路径（按数据目录解析）或绝对路径。
 
 手机访问：把 `host` 设为 `0.0.0.0`，手机与电脑同一局域网，访问 `http://电脑IP:端口`。建议设置访问密码。
 
@@ -92,7 +94,7 @@ cache/thumbs/archive  压缩包缩略图
 
 - v1：`zip` / `cbz`，支持 GBK 文件名、过滤 `__MACOSX` / `.DS_Store` / `Thumbs.db`。
 - 扫描时记录 `rar` / `7z` / `cbr` / `cb7` 档案，但暂不解析条目；后续可接 7-Zip / UnRAR 后端。
-- 压缩包缩略图按条目懒生成，缓存在 `cache/thumbs/archive`；清除缓存会一起删除。
+- 压缩包缩略图按条目懒生成，默认缓存在 `cache/archives`；可在设置中改到自定义目录，清除缓存会同时清理缩略图和压缩包缓存。
 - 阅读进度按压缩包保存；移动压缩包后按路径重新匹配。
 
 ## 旧数据迁移
@@ -130,5 +132,7 @@ output\gallery-migrate-debug-0.1.0.exe `
 
 - HEIC：依赖系统 HEIF 解码能力；当前版本不会随 exe 释放 libheif。浏览器不支持 HEIC 时会显示“无法预览”，可下载原图。AVIF 由 `image` / 浏览器原生支持。
 - rar / 7z 尚未解析。
-- 虚拟收藏 / 分组、批量移动 / 导出还未接入前端；Gally 单图收藏已写入 `collections` 表，等待后续页面。
+- 收藏采用“虚拟收藏 + 收藏目录副本”：收藏视图来自 SQLite 集合，同时复制一份原文件到收藏目录；取消收藏只移除集合记录，不删除收藏目录里的副本。
+- 删除采用软删除：文件移动到删除目录，数据库记录、收藏引用和缩略图缓存一并清理。
+- 灯箱的上一张 / 下一张在当前筛选结果中跨分页连续浏览，到首尾会回到另一端。
 - 旧 Python `app.py` 仍保留在根目录作对照，不参与新构建。
