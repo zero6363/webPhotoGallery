@@ -66,6 +66,7 @@ fn main() {
             .map_err(|err| -> Box<dyn std::error::Error> { err.to_string().into() })?;
 
             let url = running.local_url();
+            let client_token = running.state.client_token.clone();
             let config = running.config.clone();
             let state = running.state.clone();
             let base = running.base.clone();
@@ -87,7 +88,9 @@ fn main() {
             let window = WebviewWindowBuilder::new(
                 app,
                 "main",
-                WebviewUrl::External(url::Url::parse(&format!("{url}/desktop"))?),
+                WebviewUrl::External(url::Url::parse(&format!(
+                    "{url}/desktop?token={client_token}"
+                ))?),
             )
             .title("光影库 · 客户端设置")
             .inner_size(900.0, 780.0)

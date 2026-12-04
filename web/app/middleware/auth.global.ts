@@ -1,5 +1,12 @@
 export default defineNuxtRouteMiddleware(async (to) => {
   if (!import.meta.client) return
+
+  const desktopToken = typeof to.query.token === 'string' ? to.query.token : ''
+  if (desktopToken && (to.path === '/desktop' || to.path === '/desktop/')) {
+    localStorage.setItem('gallery.client_token', desktopToken)
+    return navigateTo('/desktop', { replace: true })
+  }
+
   const auth = useAuth()
   await auth.refresh()
 

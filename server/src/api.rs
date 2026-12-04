@@ -304,7 +304,12 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     let cfg = state.config();
-    if auth::is_authed(&state.db, &cfg.password, req.headers()) {
+    if auth::is_authed_with_client(
+        &state.db,
+        &cfg.password,
+        req.headers(),
+        &state.client_token,
+    ) {
         next.run(req).await
     } else {
         (
@@ -320,7 +325,13 @@ async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> impl 
     let required = !cfg.password.is_empty();
     Json(json!({
         "required": required,
-        "authed": !required || auth::is_authed(&state.db, &cfg.password, &headers),
+        "authed": !required
+            || auth::is_authed_with_client(
+                &state.db,
+                &cfg.password,
+                &headers,
+                &state.client_token,
+            ),
         "version": state.version,
     }))
 }

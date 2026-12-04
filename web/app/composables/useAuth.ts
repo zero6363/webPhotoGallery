@@ -10,8 +10,12 @@ export function useAuth() {
     if (!import.meta.client) return
     if (checked.value && !force) return
     try {
+      const headers = new Headers()
+      const token = localStorage.getItem('gallery.client_token')
+      if (token) headers.set('x-gallery-client', token)
       const data = await $fetch<{ required: boolean; authed: boolean; version: string }>(
-        '/api/auth/status'
+        '/api/auth/status',
+        { headers }
       )
       required.value = data.required
       authed.value = data.authed

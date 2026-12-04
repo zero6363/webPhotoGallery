@@ -55,6 +55,7 @@ pub struct AppState {
     pub ffmpeg: Arc<RwLock<Option<PathBuf>>>,
     pub started_at: String,
     pub version: &'static str,
+    pub client_token: String,
 }
 
 impl AppState {
@@ -73,6 +74,11 @@ impl AppState {
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
             started_at: crate::util::now_local_string(),
             version: APP_VERSION,
+            client_token: format!(
+                "{:016x}{:016x}",
+                rand::random::<u64>(),
+                rand::random::<u64>()
+            ),
         };
         state.refresh_scan_counts();
         Ok(state)

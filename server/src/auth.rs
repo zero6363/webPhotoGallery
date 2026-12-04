@@ -3,6 +3,7 @@ use crate::util::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 use axum::http::HeaderMap;
 
 pub const COOKIE_NAME: &str = "gallery_auth";
+pub const CLIENT_TOKEN_HEADER: &str = "x-gallery-client";
 const SESSION_DAYS: i64 = 30;
 
 pub fn auth_key(db: &Db, password: &str) -> String {
@@ -54,6 +55,30 @@ pub fn is_authed(db: &Db, password: &str, headers: &HeaderMap) -> bool {
         return false;
     };
     verify_token(&auth_key(db, password), &token)
+}
+
+/// 桌面客户端启动时拿到的一次性令牌，仅用于让本机设置窗口免密工作。
+/// 浏览器没有这个请求头，仍然必须走密码登录。
+pub fn is_client_request(headers: &HeaderMap, client_token: &str) -> bool {
+    if client_token.is_empty() {
+        return false;
+    }
+    let Some(value) = headers.get(CLIENT_TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    constant_time_eq(value, client_token)
+}
+
+pub fn is_authed_with_client(
+    db: &Db,
+    password: &str,
+    headers: &HeaderMap,
+    client_token: &str,
+) -> bool {
+    if is_client_request(headers, client_token) {
+        return true;
+    }
+    is_authed(db, password, headers)
 }
 
 pub fn set_cookie_header(key: &str) -> String {

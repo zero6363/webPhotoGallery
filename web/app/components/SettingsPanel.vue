@@ -439,7 +439,7 @@ onMounted(async () => {
           <div class="settings-row">
             <div class="settings-label">
               <strong>访问密码</strong>
-              <span>{{ settings?.password_required ? '当前已启用密码保护' : '当前无需密码即可访问' }}</span>
+              <span>{{ settings?.password_required ? '浏览器访问需要密码，客户端设置不需要' : '浏览器当前无需密码即可访问' }}</span>
             </div>
             <ToggleSwitch v-model="passwordEnabled" label="启用访问密码" />
           </div>
@@ -454,7 +454,7 @@ onMounted(async () => {
                 :placeholder="settings?.password_required ? '留空则保持当前密码' : '输入访问密码'"
                 autocomplete="new-password"
               />
-              <small>密码只保存在本机配置文件中；修改后已登录的设备需要重新登录。</small>
+              <small>密码只保护浏览器访问；本机客户端设置窗始终可以直接打开，修改后已登录的浏览器需要重新登录。</small>
             </label>
           </div>
           <p v-if="form.host === '0.0.0.0' && !passwordEnabled && !settings?.password_required" class="settings-warning">
