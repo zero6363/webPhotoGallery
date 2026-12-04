@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>相册</title>
+<link rel="stylesheet" href="/static/style.css?v={{ sv }}">
+</head>
+<body>
+<header class="topbar" id="topbar">
+  <div class="tb-row tb-main">
+    <button id="sbToggle" class="icon-btn" title="目录树">☰</button>
+    <div class="brand">相册</div>
+    <nav class="tabs" id="tabs">
+      <button data-view="all" class="active">全部</button>
+      <button data-view="image">图片</button>
+      <button data-view="video">视频</button>
+      <button data-view="live">实况</button>
+      <button data-view="favorite">收藏</button>
+      <button data-view="groups">分组</button>
+      <button data-view="timeline">时间线</button>
+    </nav>
+    <button id="barToggle" class="icon-btn bar-toggle" title="收起筛选栏（只保留翻页）">筛选 ▴</button>
+  </div>
+  <div class="tb-row tb-tools" id="tbTools">
+    <div class="search-box">
+      <input id="searchInput" type="search" placeholder="搜索文件名..." autocomplete="off">
+      <button id="searchClear" class="search-clear hidden" title="清除">✕</button>
+    </div>
+    <div class="col-ctl" title="每行列数">
+      <span class="col-label" id="colLabel">5 列</span>
+      <input id="colSlider" type="range" min="2" max="10" step="1" value="5">
+    </div>
+    <select id="sortSel" class="sort-sel" title="排序方式">
+      <option value="mtime">按修改时间</option>
+      <option value="name">按文件名</option>
+      <option value="size">按文件大小</option>
+    </select>
+    <button id="sortDir" class="sort-dir" title="切换升序/降序">降序 ▾</button>
+    <label class="chk" title="目录树点击时是否包含子文件夹内的内容">
+      <input type="checkbox" id="treeChk" checked>含子目录
+    </label>
+    <div class="pager" id="pager">
+      <button id="pgPrev" class="pg-btn" title="上一页">‹</button>
+      <span id="pgInfo" class="pg-info">1 / 1</span>
+      <button id="pgNext" class="pg-btn" title="下一页">›</button>
+    </div>
+    <span id="dbCount" class="db-count"></span>
+    <button id="selToggle" class="sel-toggle" title="批量选择">多选</button>
+    <button id="scanBtn" class="scan-btn"><span class="spin hidden"></span>扫描</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-head">
+      <span class="sb-title">目录</span>
+      <button id="sbClose" class="icon-btn small" title="收起">✕</button>
+    </div>
+    <div class="tree" id="tree"><div class="tree-empty">暂无目录，请先扫描</div></div>
+  </aside>
+  <div id="sbBackdrop" class="sb-backdrop hidden"></div>
+
+  <main class="content" id="main">
+    <div id="folderBar" class="folder-bar hidden">
+      <span id="folderName" class="folder-chip"></span>
+      <button id="folderClear" class="chip-btn" title="清除筛选">✕ 清除</button>
+    </div>
+    <div id="tlBar" class="tl-bar hidden">
+      <span class="tl-bar-label">分组</span>
+      <select id="tlGroup" title="时间线分组粒度">
+        <option value="day">按日</option>
+        <option value="month">按月</option>
+        <option value="year">按年</option>
+      </select>
+      <span class="tl-bar-label">跳转到</span>
+      <select id="tlYear"><option value="">全部年份</option></select>
+      <select id="tlMonthSel"><option value="">整年</option></select>
+      <button id="tlLatest" class="chip-btn">回到最新</button>
+    </div>
+    <div id="grid" class="masonry"></div>
+    <div id="sentinel" class="sentinel"></div>
+    <div id="empty" class="empty hidden">没有内容 —— 请点击右上角「扫描」，或检查 paths.txt 中的路径</div>
+  </main>
+</div>
+
+<!-- 扫描进度弹窗 -->
+<div id="scanModal" class="overlay hidden">
+  <div class="modal" onclick="event.stopPropagation()">
+    <h3>正在扫描媒体库</h3>
+    <div class="progress"><div class="bar" id="scanBar"></div></div>
+    <div class="scan-stats" id="scanStats"></div>
+    <div class="scan-current" id="scanCurrent"></div>
+    <div class="modal-foot">
+      <button class="btn" id="scanHide">后台运行</button>
+    </div>
+  </div>
+</div>
+
+<!-- 灯箱 -->
+<div id="lightbox" class="lightbox hidden">
+  <div class="lb-media" id="lbMedia"></div>
+  <button class="lb-nav prev" id="lbPrev" title="上一张">‹</button>
+  <button class="lb-nav next" id="lbNext" title="下一张">›</button>
+  <div class="lb-top">
+    <button id="lbLive" class="lb-live hidden" title="播放实况">实况 ▶</button>
+    <div class="lb-actions">
+      <select id="lbRate" class="lb-rate hidden" title="播放速度（记住上次选择）">
+        <option value="0.5">0.5x</option>
+        <option value="0.75">0.75x</option>
+        <option value="1">1x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="2">2x</option>
+        <option value="3">3x</option>
+      </select>
+      <button id="lbZoomOut" class="lb-btn hidden" title="缩小">－</button>
+      <button id="lbZoomIn" class="lb-btn hidden" title="放大">＋</button>
+      <button id="lbZoomReset" class="lb-btn hidden" title="恢复为适应窗口大小">100%</button>
+      <a id="lbDownload" class="lb-btn" download>下载原图</a>
+      <button id="lbFav" class="lb-btn fav">收藏</button>
+      <button id="lbDelete" class="lb-btn danger">删除</button>
+      <button id="lbClose" class="lb-btn">✕</button>
+    </div>
+  </div>
+  <div class="lb-info" id="lbInfo"></div>
+</div>
+
+<!-- 批量操作栏 -->
+<div id="selBar" class="sel-bar hidden">
+  <span id="selCount" class="sel-count">已选 0</span>
+  <button id="selFav" class="btn">收藏</button>
+  <button id="selGroup" class="btn">移入分组</button>
+  <button id="selRegen" class="btn" title="重新生成所选内容的缩略图缓存（用于修复显示异常的缩略图）">重做缩略图</button>
+  <button id="selDel" class="btn danger">删除</button>
+  <button id="selCancel" class="btn">完成</button>
+</div>
+
+<!-- 移入分组弹窗 -->
+<div id="groupModal" class="overlay hidden">
+  <div class="modal" onclick="event.stopPropagation()">
+    <h3>移入分组</h3>
+    <div id="groupList" class="group-list"></div>
+    <div class="new-group-row">
+      <input id="newGroupName" type="text" placeholder="新建分组名称" autocomplete="off">
+      <button class="btn" id="newGroupGo">新建并移入</button>
+    </div>
+    <div class="modal-foot"><button class="btn" id="groupCancel">取消</button></div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js?v={{ sv }}"></script>
+</body>
+</html>

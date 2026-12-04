@@ -1,0 +1,7 @@
+flask>=2.2
+pillow>=9.5
+pillow-heif>=0.13
+waitress>=2.1
+
+# 打包（build.bat 用，可手动安装）
+# pyinstaller
