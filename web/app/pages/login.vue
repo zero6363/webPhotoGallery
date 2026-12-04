@@ -3,16 +3,29 @@ definePageMeta({ layout: 'blank' })
 useHead({ title: '登录 · 光影库' })
 
 const auth = useAuth()
+const route = useRoute()
+const colorMode = useColorMode()
+const isDark = computed(() => colorMode.value !== 'light')
 const password = ref('')
 const show = ref(false)
 const submitting = ref(false)
+
+function toggleTheme() {
+  colorMode.preference = isDark.value ? 'light' : 'dark'
+}
+
+function targetAfterLogin() {
+  const redirect = route.query.redirect
+  if (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')) return redirect
+  return '/'
+}
 
 async function submit() {
   if (!password.value || submitting.value) return
   submitting.value = true
   try {
     await auth.login(password.value)
-    await navigateTo('/')
+    await navigateTo(targetAfterLogin())
   } catch {
     // 错误信息由 useAuth 提供
   } finally {
@@ -23,6 +36,11 @@ async function submit() {
 
 <template>
   <div class="login-page">
+    <UTooltip :text="isDark ? '切换到浅色主题' : '切换到深色主题'">
+      <button class="icon-btn login-theme" type="button" :aria-label="isDark ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
+        <UIcon :name="isDark ? 'i-lucide-sun' : 'i-lucide-moon'" />
+      </button>
+    </UTooltip>
     <form class="login-card" @submit.prevent="submit">
       <div class="login-logo">
         <UIcon name="i-lucide-aperture" />

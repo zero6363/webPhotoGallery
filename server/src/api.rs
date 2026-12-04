@@ -209,6 +209,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ffmpeg/test", post(ffmpeg_test))
         .route("/api/cache", get(cache_info))
         .route("/api/cache/clear", post(cache_clear))
+        .route("/api/app/open-browser", post(open_browser))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -1267,4 +1268,10 @@ async fn cache_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(json!({"ok": true, "freed_bytes": freed})))
+}
+
+async fn open_browser(State(state): State<AppState>) -> impl IntoResponse {
+    let url = format!("http://127.0.0.1:{}", state.config().port);
+    crate::open_in_browser(&url);
+    Json(json!({"ok": true, "url": url}))
 }

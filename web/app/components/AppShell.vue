@@ -4,6 +4,12 @@ const currentPath = computed(() => route.path.replace(/\/+$/, '') || '/')
 const api = useApi()
 const { required, logout } = useAuth()
 const { status: scanStatus, openModal, ensure, generation } = useScan()
+const colorMode = useColorMode()
+const isDark = computed(() => colorMode.value !== 'light')
+
+function toggleTheme() {
+  colorMode.preference = isDark.value ? 'light' : 'dark'
+}
 
 const summary = useState('shell.summary', () => ({
   photos: 0,
@@ -90,6 +96,12 @@ watch(
           />
           <span class="scan-label">{{ scanStatus.running ? '扫描中' : '扫描' }}</span>
         </UButton>
+
+        <UTooltip :text="isDark ? '切换到浅色主题' : '切换到深色主题'">
+          <button class="icon-btn" type="button" :aria-label="isDark ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
+            <UIcon :name="isDark ? 'i-lucide-sun' : 'i-lucide-moon'" />
+          </button>
+        </UTooltip>
 
         <UTooltip text="设置">
           <NuxtLink to="/settings" class="icon-btn" aria-label="设置">

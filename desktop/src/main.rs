@@ -87,11 +87,11 @@ fn main() {
             let window = WebviewWindowBuilder::new(
                 app,
                 "main",
-                WebviewUrl::External(url::Url::parse(&url)?),
+                WebviewUrl::External(url::Url::parse(&format!("{url}/desktop"))?),
             )
-            .title("光影库")
-            .inner_size(1280.0, 860.0)
-            .min_inner_size(900.0, 600.0)
+            .title("光影库 · 客户端设置")
+            .inner_size(900.0, 780.0)
+            .min_inner_size(620.0, 540.0)
             .center()
             .visible(false)
             .build()?;
@@ -128,21 +128,15 @@ fn main() {
                 last_autostart = cfg.autostart;
             });
 
-            let show_item = MenuItem::with_id(app, "show", "打开界面", true, None::<&str>)?;
-            let browser_item =
-                MenuItem::with_id(app, "browser", "在浏览器打开", true, None::<&str>)?;
+            let gallery_item =
+                MenuItem::with_id(app, "gallery", "打开图库", true, None::<&str>)?;
             let scan_item = MenuItem::with_id(app, "scan", "立即扫描", true, None::<&str>)?;
-            let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+            let settings_item =
+                MenuItem::with_id(app, "settings", "客户端设置", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[
-                    &show_item,
-                    &browser_item,
-                    &scan_item,
-                    &settings_item,
-                    &quit_item,
-                ],
+                &[&gallery_item, &scan_item, &settings_item, &quit_item],
             )?;
 
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
@@ -152,8 +146,7 @@ fn main() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show_main(app),
-                    "browser" => {
+                    "gallery" => {
                         if let Some(data) = app.try_state::<AppData>() {
                             gallery_server::open_in_browser(&data.url);
                         }
@@ -163,12 +156,7 @@ fn main() {
                             gallery_server::scan::start_scan(&data.state);
                         }
                     }
-                    "settings" => {
-                        if let Some(data) = app.try_state::<AppData>() {
-                            let url = format!("{}/settings", data.url);
-                            gallery_server::open_in_browser(&url);
-                        }
-                    }
+                    "settings" => show_main(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
