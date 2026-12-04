@@ -408,7 +408,7 @@ Rust 侧候选：
 
 - `axum` + `tokio` + `tower-http`（静态资源、Range、压缩）
 - `rusqlite`（bundled）+ WAL；写操作用单写连接/互斥
-- `image` + `kamadak-exif`；HEIC/AVIF 用 `libheif`（嵌入 DLL 方案）
+- `image` + `kamadak-exif`；AVIF 走 `image` 原生解码；HEIC 在 Windows 上走系统 WIC / HEIF 扩展，缺失时可再补 libheif DLL
 - `zip`、`unrar`、`sevenz-rust`；`walkdir`；`sha2` / `hmac` / `cookie`
 - `rust-embed` 嵌入前端；`tracing` 日志；`serde` 配置
 - `tauri` 2 + 托盘/单实例/自启动插件
@@ -428,9 +428,9 @@ Rust 侧候选：
 
 ## 14. 里程碑
 
-- **M0 基础**：仓库布局、配置/DB schema、鉴权、扫描根目录、文件夹图库 API + Nuxt 外壳；文件夹图库功能对齐。
-- **M1 压缩包核心**：zip/cbz 后端、entry 列表、懒缩略图、压缩包图库/阅读器三模式、进度/最近、单包/全量缓存。
-- **M2 统一集合**：虚拟收藏/分组、跨库收藏页、搜索、迁移工具（三代旧数据）。
-- **M3 桌面与增强**：Tauri 托盘/单实例/自启动、HEIC、rar/7z 可选后端、性能与移动端打磨。
+- **M0 基础**：已完成。仓库布局、配置/DB schema、鉴权、扫描根目录、文件夹图库 API + Nuxt 外壳。
+- **M1 压缩包核心**：已完成。zip/cbz 后端、entry 列表、懒缩略图、书架/详情、缩略图/单页/双页/条漫、进度。
+- **M2 统一集合**：进行中。迁移 CLI 已完成（album.db / gallery.db / gally.db）；虚拟收藏/分组页面待接。
+- **M3 桌面与增强**：已完成桌面壳（Tauri 托盘/单实例/自启动/关闭到托盘）与 HEIC WIC；rar/7z、收藏页、移动端继续打磨。
 
 每个里程碑结束都产出可运行的 debug exe，放 `output/`，并在虚拟桌面做冒烟测试，避免干扰主桌面。

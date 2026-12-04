@@ -15,6 +15,7 @@ paths.txt
 cache/
 收藏/
 分组/
+trash/
 recycle/
 thumbnails/
 
@@ -22,6 +23,8 @@ thumbnails/
 build/
 dist/
 target/
+desktop/gen/
+output/
 node_modules/
 .nuxt/
 .output/

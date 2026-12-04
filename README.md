@@ -1,85 +1,127 @@
-# Web 瀑布流相册
+# 光影库 · 本地双图库
 
-Python + Flask + SQLite 实现的本地相册，支持图片 / 视频 / 安卓实况图（动态照片）浏览，
-桌面端与手机端自适应，可打包为 exe 单文件运行。
+Rust + Nuxt 4 + Nuxt UI 的本地图库桌面应用。一次扫描同时发现**文件夹里的照片/视频**和**压缩包相册**，在顶部切换两个独立视图：
 
-## 启动
+- **文件夹图库**：瀑布流、时间线、目录树、视频/实况、灯箱、手机网页访问。
+- **压缩包图库**：书架、缩略图网格、单页 / 双页 / 条漫阅读、阅读进度、当前页下载。
 
-```bash
-pip install -r requirements.txt
-python app.py
-```
+旧的 Python 版本（`app.py`、`galleryZip/`）保留作迁移参考；新实现不依赖旧数据格式。
 
-或直接双击 **`start.bat`**（检查依赖并启动，无需虚拟环境）。
+## 技术栈
 
-- 首次运行自动生成 `config.json` / `paths.txt`，并**自动执行一次全量扫描**；之后启动不再自动扫描，需在页面右上角点击「扫描」手动触发
-- 默认地址 `http://127.0.0.1:8765`，访问密码默认 **6666**
-- 服务默认使用 waitress（生产级 WSGI 服务器），未安装时回退 Flask 开发服务器
-
-可选参数：`python app.py --config 其他配置.json`
-
-### 打包为 exe
-
-双击 **`build.bat`**，产出 `dist\GalleryApp.exe`（单文件，内置前端资源）。数据库 / 缓存 / 配置在 exe 同目录生成。
-
-## 配置 config.json
-
-| 键 | 说明 |
+| 层 | 实现 |
 |---|---|
-| `host` / `port` | 监听地址与端口 |
-| `auto_open_browser` | 启动后自动打开浏览器 |
-| `password_enabled` / `password` | 访问密码开关与密码（默认开启，`6666`） |
-| `paths_file` | 扫描路径清单文件（见下） |
-| `db_path` | SQLite 数据库文件位置 |
-| `thumb_dir` | 缓存根目录，按 `{随机8位}_{微秒时间戳}_thumb` 命名、存放在 token 前两位的子目录中（如 `cache/thumbs/0n/0n00iw_1785201474883991_thumb.jpg`），映射关系存在数据库 thumb_token 字段 |
-| `trash_dir` | 删除时文件移动到的回收文件夹 |
-| `favorite_dir` | 收藏文件夹：点「收藏」后文件（实况图连同视频）**移动**到这里，并出现在「收藏」标签页 |
-| `groups_dir` | 分组文件夹：每个分组是它下面的一个子文件夹；「新建分组」即在此创建子文件夹，多选「移入分组」相当于剪切到 `分组/分组名/` |
-| `thumb_size` | 网格缩略图最长边（px，默认 1024） |
-| `preview_size` | 详情页预览图最长边（仅用于 HEIC/TIFF 等浏览器无法直接显示的格式；常见格式详情页直接原图预览） |
-| `thumb_min_size_mb` | 图片缓存阈值：**大于该大小（默认 3MB）才生成缓存缩略图，小图直接返回原图** |
-| `page_size` | 每页加载数量（默认 50，滚动到底自动加载下一页） |
-| `server_threads` | waitress 线程数（默认 1，最低资源） |
-| `scan_workers` | 扫描并发线程数（默认 1，最低资源） |
-| `exclude_dirs` | 扫描时排除的目录名 |
-| `image_exts` / `video_exts` | 识别的扩展名 |
+| 服务端 | Rust / axum / SQLite（rusqlite bundled）/ image / zip |
+| 前端 | Nuxt 4、@nuxt/ui、Tailwind、lucide |
+| 桌面壳 | Tauri 2（托盘、单实例、自启动、关闭到托盘） |
+| 打包 | 前端通过 `rust-embed` 编进服务端，最终单 exe |
 
-### paths.txt
+## 开发与构建
 
-一行一个 Windows 路径，`#` 开头为注释，路径不存在时会在扫描结果中提示：
+```powershell
+# 1. 前端（必须先构建，Rust 编译时会嵌入产物）
+cd web
+npm install
+npm run generate
 
-```
-D:\Photos
-E:\手机备份\DCIM
+# 2. 服务端（独立运行 / 调试）
+cd ..\server
+cargo build
+.\target\debug\gallery-server.exe --base D:\code\webPhotoGallery\devdata --no-open
+
+# 3. 桌面版（含托盘）
+cd ..\desktop
+cargo build
+.\target\debug\gallery-desktop.exe
 ```
 
-## 界面与功能
+> `cargo` 不在 PATH 时使用 `C:\Users\<用户>\.cargo\bin\cargo.exe`。
+> 修改前端后需要重新 `npm run generate`，再重新编译 Rust；否则 exe 里仍是旧页面。
 
-- **视图**：全部 / 图片 / 视频 / 实况 / **收藏** / 时间线（按拍摄日期分组）/ 分组（按文件夹卡片）
-- **分组**：分组 = `groups_dir` 下的子文件夹。「分组」页可**新建分组**（创建子文件夹）并浏览各分组卡片；多选「**移入分组**」相当于剪切到 `分组/分组名/`（移动前后校验大小，实况图连同视频，确保文件安全）
-- **收藏与批量操作**：
-  - 列表点「多选」进入选择模式，点选卡片（可跨页累计），底部浮动栏「收藏 / 移入分组 / 删除 / 完成」批量执行；时间线模式下每个日期分组有「全选本组」
-  - 详情页有单张「收藏」按钮；收藏、移入分组、删除都是把文件移动到对应文件夹（`favorite_dir` / `groups_dir/分组名` / `trash_dir`），实况图连同视频一起移动
-  - 「收藏」标签页专门浏览收藏夹内容
-- **左侧目录树**：按文件夹构建，点击按目录（含子目录）筛选；可整栏收起，手机端为抽屉式
-- **顶栏**：
-  - 分类标签可收起（「筛选 ▴」），收起后保留分类 + 翻页 + 扫描，刷新页面恢复
-  - 文件名搜索框（实时过滤，可与目录/分类叠加）
-  - 列数滑块（2~10 列，控制瀑布流每行列数，记忆偏好）
-  - 排序切换：按修改时间（默认）/ 按文件名；时间线视图固定按拍摄时间
-- **翻页**：默认 50 张/页，滚动到底自动加载下一页（时间线/图片/视频等所有列表视图一致），翻页器可手动跳页
-- **时间线跳转**：年 / 月下拉框（显示数量）直接跳到某年某月，「回到最新」复位
-- **扫描**：增量扫描（文件未变化时跳过），清理已不存在文件的记录与孤儿缩略图缓存，为新文件生成缓存；扫描中弹窗显示实时进度，「后台运行」可关闭弹窗（扫描继续），结束后自动刷新界面；空闲时前端不轮询
-- **实况图（安卓动态照片）**：
-  - 老版 Pixel `MVIMG_xxx.jpg`（XMP MicroVideo / GCamera:MicroVideoOffset）
-  - 新版 GCamera MotionPhoto / 三星 SEF（JPEG 内嵌 MP4，自动定位提取）
-  - 同名成对文件 `xxx.jpg + xxx.mp4`（部分厂商 / iPhone 导出）
-  - 详情页点击「实况 ▶」播放动态部分
-- **详情页（灯箱）**：点击卡片打开；点击空白处或 `Esc` 关闭；左右滑动 / 方向键 / 两侧箭头切换；「下载原图」保存原始文件；「删除」将文件（实况图连同视频）移动到 `trash_dir`
-- **手机端**：响应式布局（窄屏 2~3 列）、目录树抽屉、触控目标加大、灯箱滑动切换；输入框 ≥16px 避免 iOS 聚焦放大
-- **HEIC/HEIF/AVIF**：通过 pillow-heif 支持
-- **ffmpeg 自动检测**：无需配置。系统装有 ffmpeg 时自动生成视频封面与时长；未安装则启动时和页面中都会提示（图片浏览不受影响），装好后再点扫描即可补齐
+### 产物
 
-## 资源占用
+按项目约定输出到根目录 `output/`，单文件、同名覆盖、不打 zip：
 
-`scan_workers: 1`（扫描单线程）+ `server_threads: 1`（服务单线程），默认按最低资源模式运行，慢但省内存/CPU；机器空闲时可在 config.json 调大提速。
+```powershell
+# 调试版
+output\光影库-debug-0.1.0.exe
+output\gallery-migrate-debug-0.1.0.exe
+
+# 正式版（需要 release 时）
+output\光影库.exe
+```
+
+## 数据目录
+
+优先级：
+
+1. 环境变量 `GALLERY_HOME`
+2. exe 同目录（可写时，便携模式）
+3. `%LOCALAPPDATA%\Gallery`
+
+目录内包含：
+
+```
+config.json     配置
+gallery.db      SQLite 索引
+cache/thumbs    缩略图 / 预览缓存
+cache/thumbs/archive  压缩包缩略图
+```
+
+`config.json` 主要字段：`host`、`port`、`password`、`scan_roots`、`scan_photos`、`scan_archives`、`thumb_size`、`preview_size`、`page_size`、`ffmpeg_path`、`autostart`、`close_to_tray`、`start_minimized`。
+
+手机访问：把 `host` 设为 `0.0.0.0`，手机与电脑同一局域网，访问 `http://电脑IP:端口`。建议设置访问密码。
+
+## 桌面版行为
+
+- **单实例**：再次启动会唤起已有窗口，不会起第二个服务。
+- **关闭到托盘**：默认开启；关闭按钮隐藏窗口，服务和扫描继续运行。托盘菜单：打开界面 / 在浏览器打开 / 立即扫描 / 设置 / 退出。
+- **开机自启**：设置页开关保存后，桌面壳会轮询配置并写/删注册表 `HKCU\...\Run`，启动参数带 `--minimized`。
+- **启动最小化**：开机自启时不弹窗，只显示托盘图标。
+- **ffmpeg**：启动时检测 PATH / 常见安装目录；设置页可手动指定 `ffmpeg.exe` 并测试。没有 ffmpeg 不影响图片浏览，只影响视频缩略图和时长。
+- **端口/监听地址**：修改后需要重启应用；桌面窗口的 URL 在启动时确定。
+
+## 压缩包支持
+
+- v1：`zip` / `cbz`，支持 GBK 文件名、过滤 `__MACOSX` / `.DS_Store` / `Thumbs.db`。
+- 扫描时记录 `rar` / `7z` / `cbr` / `cb7` 档案，但暂不解析条目；后续可接 7-Zip / UnRAR 后端。
+- 压缩包缩略图按条目懒生成，缓存在 `cache/thumbs/archive`；清除缓存会一起删除。
+- 阅读进度按压缩包保存；移动压缩包后按路径重新匹配。
+
+## 旧数据迁移
+
+迁移工具会识别三类旧库：
+
+| 旧应用 | 文件 | 迁移内容 |
+|---|---|---|
+| 早期相册 | `album.db`（`photos` 表） | 路径、文件名、目录、尺寸、拍摄时间 |
+| Python 版 webPhotoGallery | `gallery.db`（`media` 表，`type` 列） | 媒体、实况配对、视频时长、拍摄时间 |
+| Gally 压缩包浏览器 | `gally.db`（`archives` 表） | 压缩包、阅读进度、单图收藏 |
+
+```powershell
+# 预演：只统计，不写新库
+output\gallery-migrate-debug-0.1.0.exe `
+  --source D:\code\webPhotoGallery\dist `
+  --base D:\GalleryData `
+  --dry-run
+
+# 正式迁移（默认跳过源文件已不存在的记录）
+output\gallery-migrate-debug-0.1.0.exe `
+  --source D:\code\webPhotoGallery\dist `
+  --base D:\GalleryData
+```
+
+选项：
+
+- `--keep-missing`：连源文件已不存在的旧记录也导入（标记 `missing=1`，不会出现在图库中）。
+- `--no-config`：不把旧 `SCAN_PATHS` / `dirs.txt` 合并进新配置。
+- `--dry-run`：只输出统计。
+
+迁移完成后启动桌面版，到设置页确认扫描目录，点一次「扫描」重建索引和缩略图。旧缩略图不复制，按新尺寸重新生成。
+
+## 当前限制
+
+- HEIC：依赖系统 HEIF 解码能力；当前版本不会随 exe 释放 libheif。浏览器不支持 HEIC 时会显示“无法预览”，可下载原图。AVIF 由 `image` / 浏览器原生支持。
+- rar / 7z 尚未解析。
+- 虚拟收藏 / 分组、批量移动 / 导出还未接入前端；Gally 单图收藏已写入 `collections` 表，等待后续页面。
+- 旧 Python `app.py` 仍保留在根目录作对照，不参与新构建。

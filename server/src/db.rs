@@ -4,7 +4,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
 
 pub struct Db {
     conn: Mutex<Connection>,

@@ -408,7 +408,7 @@ onMounted(async () => {
             <label class="field">
               <span>端口</span>
               <input v-model.number="form.port" type="number" min="1" max="65535" class="field-input" />
-              <small>默认 8080，修改后重启生效。</small>
+              <small>默认 55000，修改后重启生效。</small>
             </label>
           </div>
 
@@ -433,6 +433,9 @@ onMounted(async () => {
               <small>密码只保存在本机配置文件中；修改后已登录的设备需要重新登录。</small>
             </label>
           </div>
+          <p v-if="form.host === '0.0.0.0' && !passwordEnabled && !settings?.password_required" class="settings-warning">
+            <UIcon name="i-lucide-triangle-alert" /> 当前监听所有网卡且没有访问密码，同一局域网内的设备可以直接打开图库。
+          </p>
           <p v-else-if="settings?.password_required" class="settings-warning">
             <UIcon name="i-lucide-unlock" /> 保存后会清除密码，局域网内任何人都可以访问。
           </p>

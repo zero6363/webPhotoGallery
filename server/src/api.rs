@@ -6,7 +6,7 @@ use crate::thumbs;
 use crate::util;
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -104,11 +104,6 @@ struct LoginPayload {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct ThumbQuery {
-    v: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
 struct FileQuery {
     dl: Option<i32>,
 }
@@ -171,6 +166,10 @@ struct SettingsUpdate {
     start_minimized: Option<bool>,
 }
 
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../web/.output/public"]
+struct EmbeddedAssets;
+
 pub fn router(state: AppState) -> Router {
     let public = Router::new()
         .route("/api/auth/status", get(auth_status))
@@ -221,13 +220,54 @@ pub fn router(state: AppState) -> Router {
             let index = dir.join("index.html");
             app.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
         }
-        None => app.fallback(|| async {
-            (
-                StatusCode::OK,
-                "前端尚未构建。开发模式请访问 http://127.0.0.1:3000（Nuxt dev），或先构建 web/。",
-            )
-        }),
+        None => app.fallback(embedded_static),
     }
+}
+
+async fn embedded_static(uri: Uri) -> Response {
+    let raw = uri.path().trim_start_matches('/');
+    let mut candidates: Vec<String> = Vec::new();
+    if raw.is_empty() {
+        candidates.push("index.html".into());
+    } else {
+        candidates.push(raw.to_string());
+        if raw.ends_with('/') {
+            candidates.push(format!("{}index.html", raw));
+        } else {
+            candidates.push(format!("{}/index.html", raw));
+        }
+        candidates.push("200.html".into());
+        candidates.push("index.html".into());
+    }
+
+    for candidate in candidates {
+        if let Some(file) = EmbeddedAssets::get(&candidate) {
+            let mime = mime_guess::from_path(&candidate)
+                .first_or_octet_stream()
+                .to_string();
+            let mut response = Response::new(Body::from(file.data.into_owned()));
+            if let Ok(value) = HeaderValue::from_str(&mime) {
+                response.headers_mut().insert(header::CONTENT_TYPE, value);
+            }
+            let cache = if candidate.starts_with("_nuxt/") {
+                "public, max-age=31536000, immutable"
+            } else if candidate.ends_with(".html") {
+                "no-cache"
+            } else {
+                "public, max-age=3600"
+            };
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+            return response;
+        }
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        "前端资源未找到，请重新构建 web/ 后再编译服务端。",
+    )
+        .into_response()
 }
 
 fn pick_static_dir(base: &Path) -> Option<PathBuf> {
@@ -801,6 +841,7 @@ async fn archive_cover(State(state): State<AppState>, AxumPath(id): AxumPath<i64
     let path = archive.path.clone();
     let fingerprint = archive.fingerprint.clone();
     let name = entry.name.clone();
+    let _permit = state.archive_thumb_limit.acquire().await.ok();
     let result = tokio::task::spawn_blocking(move || {
         thumbs::ensure_archive_thumb(&st, id, &path, &fingerprint, idx, &name)
     })
@@ -843,6 +884,7 @@ async fn archive_entry_thumb(
     let path = archive.path.clone();
     let fingerprint = archive.fingerprint.clone();
     let name = entry.name.clone();
+    let _permit = state.archive_thumb_limit.acquire().await.ok();
     let result = tokio::task::spawn_blocking(move || {
         thumbs::ensure_archive_thumb(&st, id, &path, &fingerprint, idx, &name)
     })

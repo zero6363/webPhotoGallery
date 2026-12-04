@@ -94,13 +94,28 @@ fn generate(state: &AppState, item: &MediaFull, _kind: &str, size: u32, dest: &P
     }
 }
 
-fn make_image_thumb(src: &str, size: u32, quality: u8, dest: &Path) -> Result<()> {
-    let path = Path::new(src);
-    let img = image::ImageReader::open(path)
-        .with_context(|| format!("打开图片失败: {}", src))?
+fn decode_image_file(path: &Path, label: &str) -> Result<image::DynamicImage> {
+    let result = image::ImageReader::open(path)
+        .with_context(|| format!("打开图片失败: {}", label))?
         .with_guessed_format()?
         .decode()
-        .with_context(|| format!("解码图片失败: {}", src))?;
+        .with_context(|| format!("解码图片失败: {}", label));
+    match result {
+        Ok(img) => Ok(img),
+        Err(err) => {
+            #[cfg(windows)]
+            if crate::heic::is_heif_path(path) {
+                return crate::heic::decode(path)
+                    .with_context(|| format!("系统 HEIF 解码失败: {}", label));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn make_image_thumb(src: &str, size: u32, quality: u8, dest: &Path) -> Result<()> {
+    let path = Path::new(src);
+    let img = decode_image_file(path, src)?;
     let orientation = crate::media::orientation(path).unwrap_or(1);
     let img = apply_orientation(img, orientation);
     let (w, h) = (img.width(), img.height());
@@ -237,8 +252,20 @@ fn generate_archive(
 ) -> Result<ArchiveThumb> {
     let bytes = read_zip_entry(archive_path, idx)?;
     let orientation = exif_orientation_bytes(&bytes);
-    let img = image::load_from_memory(&bytes)
-        .with_context(|| format!("解码压缩包图片失败: {}", entry_name))?;
+    let decoded = image::load_from_memory(&bytes);
+    let img = match decoded {
+        Ok(img) => img,
+        Err(err) => {
+            #[cfg(windows)]
+            if crate::heic::is_heif_path(Path::new(entry_name)) {
+                crate::heic::decode_bytes(&bytes, entry_name)?
+            } else {
+                return Err(err).with_context(|| format!("解码压缩包图片失败: {}", entry_name));
+            }
+            #[cfg(not(windows))]
+            return Err(err).with_context(|| format!("解码压缩包图片失败: {}", entry_name));
+        }
+    };
     let img = apply_orientation(img, orientation);
     let (src_w, src_h) = (img.width(), img.height());
     let img = if src_w.max(src_h) > size {

@@ -2905,6 +2905,10 @@ select {
     border-radius: 18px;
     font-size: 28px;
   }
+  .reader-head .page-sub {
+    overflow-wrap: anywhere;
+    word-break: break-all;
+  }
   .reader-toolbar {
     gap: 6px;
     padding: 6px;
@@ -2916,6 +2920,13 @@ select {
     padding: 0;
   }
   .reader-mode span {
+    display: none;
+  }
+  .reader-mode span.iconify {
+    display: inline-block;
+    font-size: 14px;
+  }
+  .reader-mode > span:last-child {
     display: none;
   }
   .reader-nav {

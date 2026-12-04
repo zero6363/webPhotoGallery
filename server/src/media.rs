@@ -33,6 +33,13 @@ pub fn probe_image(path: &Path, mtime: i64) -> Probe {
             }
         }
     }
+    #[cfg(windows)]
+    if probe.width == 0 && crate::heic::is_heif_path(path) {
+        if let Ok((w, h)) = crate::heic::dimensions(path) {
+            probe.width = w;
+            probe.height = h;
+        }
+    }
     if let Ok(file) = File::open(path) {
         let mut buf = BufReader::new(file);
         if let Ok(exif) = Reader::new().read_from_container(&mut buf) {
