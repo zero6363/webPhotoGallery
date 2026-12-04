@@ -1,0 +1,50 @@
+export function useAuth() {
+  const required = useState<boolean>('auth.required', () => false)
+  const authed = useState<boolean>('auth.authed', () => true)
+  const checked = useState<boolean>('auth.checked', () => false)
+  const version = useState<string>('auth.version', () => '')
+  const error = useState<string>('auth.error', () => '')
+  const api = useApi()
+
+  async function refresh(force = false) {
+    if (!import.meta.client) return
+    if (checked.value && !force) return
+    try {
+      const data = await $fetch<{ required: boolean; authed: boolean; version: string }>(
+        '/api/auth/status'
+      )
+      required.value = data.required
+      authed.value = data.authed
+      version.value = data.version
+    } catch {
+      required.value = true
+      authed.value = false
+    } finally {
+      checked.value = true
+    }
+  }
+
+  async function login(password: string) {
+    error.value = ''
+    try {
+      await $fetch('/api/auth/login', { method: 'POST', body: { password } })
+      authed.value = true
+      required.value = true
+      checked.value = true
+    } catch (e: any) {
+      error.value = e?.data?.message || e?.message || '登录失败'
+      throw e
+    }
+  }
+
+  async function logout() {
+    try {
+      await api('/api/auth/logout', { method: 'POST' })
+    } finally {
+      authed.value = false
+      await navigateTo('/login')
+    }
+  }
+
+  return { required, authed, checked, version, error, refresh, login, logout }
+}
