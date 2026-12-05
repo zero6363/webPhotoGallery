@@ -30,6 +30,7 @@ pub struct MediaItem {
 pub struct MediaFull {
     pub id: i64,
     pub path: String,
+    pub source: String,
     pub name: String,
     pub kind: String,
     pub thumb_key: String,
@@ -40,6 +41,7 @@ pub struct MediaFull {
 #[derive(Debug, Clone)]
 pub struct MediaUpsert {
     pub path: String,
+    pub source: String,
     pub name: String,
     pub folder: String,
     pub kind: String,
@@ -120,6 +122,7 @@ impl Db {
             CREATE TABLE IF NOT EXISTS media (
                 id INTEGER PRIMARY KEY,
                 path TEXT NOT NULL UNIQUE,
+                source TEXT NOT NULL DEFAULT 'library',
                 name TEXT NOT NULL,
                 folder TEXT NOT NULL,
                 kind TEXT NOT NULL,
@@ -195,6 +198,24 @@ impl Db {
             );
             "#,
         )?;
+
+        // 旧库没有 source 列：默认把已有媒体归入文件夹图库。
+        let has_source = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "source")
+        };
+        if !has_source {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN source TEXT NOT NULL DEFAULT 'library'",
+                [],
+            )?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_source ON media(source)",
+            [],
+        )?;
+
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', '1')
              ON CONFLICT(key) DO NOTHING",
@@ -246,18 +267,19 @@ impl Db {
     pub fn media_by_id(&self, id: i64) -> Option<MediaFull> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT id, path, name, kind, COALESCE(thumb_key, ''), size, mtime
+            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime
              FROM media WHERE id = ?1",
             [id],
             |r| {
                 Ok(MediaFull {
                     id: r.get(0)?,
                     path: r.get(1)?,
-                    name: r.get(2)?,
-                    kind: r.get(3)?,
-                    thumb_key: r.get(4)?,
-                    size: r.get(5)?,
-                    mtime: r.get(6)?,
+                    source: r.get(2)?,
+                    name: r.get(3)?,
+                    kind: r.get(4)?,
+                    thumb_key: r.get(5)?,
+                    size: r.get(6)?,
+                    mtime: r.get(7)?,
                 })
             },
         )
@@ -266,12 +288,12 @@ impl Db {
         .flatten()
     }
 
-    pub fn existing_fingerprint(&self, path: &str) -> Option<(i64, i64, String)> {
+    pub fn existing_fingerprint(&self, path: &str) -> Option<(i64, i64, String, String)> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT size, mtime, COALESCE(thumb_key, '') FROM media WHERE path = ?1",
+            "SELECT size, mtime, COALESCE(thumb_key, ''), source FROM media WHERE path = ?1",
             [path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .ok()
@@ -282,9 +304,10 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             r#"INSERT INTO media
-               (path, name, folder, kind, size, mtime, taken_at, width, height, duration, thumb_key, missing, indexed_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, datetime('now','localtime'))
+               (path, source, name, folder, kind, size, mtime, taken_at, width, height, duration, thumb_key, missing, indexed_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, datetime('now','localtime'))
                ON CONFLICT(path) DO UPDATE SET
+                 source = excluded.source,
                  name = excluded.name,
                  folder = excluded.folder,
                  kind = excluded.kind,
@@ -299,6 +322,7 @@ impl Db {
                  indexed_at = excluded.indexed_at"#,
             params![
                 item.path,
+                item.source,
                 item.name,
                 item.folder,
                 item.kind,
@@ -333,12 +357,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn all_media_paths(&self) -> Vec<(i64, String, i64, i64, String)> {
+    pub fn all_media_paths(&self) -> Vec<(i64, String, i64, i64, String, String)> {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, path, size, mtime, COALESCE(thumb_key, '') FROM media",
+            "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source FROM media",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -350,6 +374,7 @@ impl Db {
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         });
         match rows {
@@ -656,15 +681,35 @@ impl Db {
             return (0, 0, 0);
         };
         let photos: i64 = conn
-            .query_row("SELECT COUNT(*) FROM media WHERE kind='image' AND is_live=0", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM media WHERE source='library' AND kind='image' AND is_live=0",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         let videos: i64 = conn
-            .query_row("SELECT COUNT(*) FROM media WHERE kind='video'", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM media WHERE source='library' AND kind='video'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         let archives: i64 = conn
             .query_row("SELECT COUNT(*) FROM archives WHERE missing=0", [], |r| r.get(0))
             .unwrap_or(0);
         (photos, videos, archives)
+    }
+
+    pub fn favorite_count(&self) -> i64 {
+        let Ok(conn) = self.conn.lock() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM media WHERE source='favorite' AND missing=0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
     }
 
     pub fn last_scan_at(&self) -> Option<String> {

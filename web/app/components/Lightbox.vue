@@ -5,6 +5,7 @@ const props = defineProps<{
   index: number
   total?: number
   navigating?: boolean
+  showFavorite?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -130,6 +131,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="lightbox-actions">
             <button
+              v-if="showFavorite !== false"
               type="button"
               class="lightbox-btn"
               :class="{ 'is-favorite': current.is_favorite }"

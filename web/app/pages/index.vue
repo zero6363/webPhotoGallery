@@ -17,7 +17,6 @@ const views = [
   { value: 'image', label: '照片', icon: 'i-lucide-image' },
   { value: 'video', label: '视频', icon: 'i-lucide-clapperboard' },
   { value: 'live', label: '实况', icon: 'i-lucide-radio' },
-  { value: 'favorite', label: '收藏', icon: 'i-lucide-heart' },
   { value: 'timeline', label: '时间线', icon: 'i-lucide-calendar-days' }
 ] as const
 

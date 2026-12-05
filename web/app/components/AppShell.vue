@@ -16,6 +16,7 @@ const summary = useState('shell.summary', () => ({
   videos: 0,
   live: 0,
   archives: 0,
+  favorites: 0,
   total: 0
 }))
 const mobileOpen = ref(false)
@@ -78,6 +79,16 @@ watch(
           <UIcon name="i-lucide-archive" />
           <span class="mode-label">压缩包图库</span>
           <em>{{ summary.archives }}</em>
+        </NuxtLink>
+        <NuxtLink
+          to="/favorites"
+          class="mode-link"
+          :class="{ 'is-active': currentPath === '/favorites' }"
+          aria-label="收藏目录"
+        >
+          <UIcon name="i-lucide-heart" />
+          <span class="mode-label">收藏目录</span>
+          <em>{{ summary.favorites }}</em>
         </NuxtLink>
       </nav>
 

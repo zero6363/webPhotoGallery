@@ -73,6 +73,7 @@ struct TreeQuery {
 
 #[derive(Debug, Deserialize, Default)]
 struct PhotosQuery {
+    source: Option<String>,
     view: Option<String>,
     folder: Option<String>,
     tree: Option<i32>,
@@ -386,18 +387,20 @@ async fn summary(State(state): State<AppState>) -> impl IntoResponse {
     let live = {
         let conn = state.db.conn();
         conn.query_row(
-            "SELECT COUNT(*) FROM media WHERE is_live = 1 AND missing = 0",
+            "SELECT COUNT(*) FROM media WHERE source='library' AND is_live = 1 AND missing = 0",
             [],
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0)
     };
+    let favorites = state.db.favorite_count();
     let status = scan::status(&state);
     Json(json!({
         "photos": photos,
         "videos": videos,
         "live": live,
         "archives": archives,
+        "favorites": favorites,
         "total": photos + videos,
         "scanning": status.running,
         "last_scan_at": state.db.last_scan_at(),
@@ -422,6 +425,13 @@ async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
 fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
+    let source = if q.source.as_deref() == Some("favorite") {
+        "favorite"
+    } else {
+        "library"
+    };
+    clauses.push("source = ?".into());
+    params.push(SqlValue::Text(source.to_string()));
     match q.view.as_deref().unwrap_or("all") {
         "image" => clauses.push("kind = 'image' AND is_live = 0".into()),
         "video" => clauses.push("kind = 'video'".into()),
@@ -741,7 +751,7 @@ async fn months(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
     let conn = state.db.conn();
     let mut stmt = conn.prepare(
         "SELECT substr(taken_at,1,7) AS ym, COUNT(*) FROM media
-         WHERE missing = 0 AND taken_at IS NOT NULL AND taken_at <> ''
+         WHERE source='library' AND missing = 0 AND taken_at IS NOT NULL AND taken_at <> ''
          GROUP BY ym ORDER BY ym DESC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -1171,6 +1181,12 @@ async fn set_media_favorite(
     let Some(item) = state.db.media_by_id(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"));
     };
+    if item.source == "favorite" {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "收藏目录里的文件不能再收藏",
+        ));
+    }
     let key = media_item_key(&item.path);
     if !payload.favorite {
         state.db.set_favorite(&key, false)?;

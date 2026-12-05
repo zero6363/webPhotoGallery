@@ -86,7 +86,7 @@
 
 保留现有能力：
 
-- 视图：全部 / 图片 / 视频 / 实况 / 收藏 / 分组 / 时间线。
+- 视图：全部 / 图片 / 视频 / 实况 / 时间线；收藏目录在顶层独立页面浏览。
 - 目录树筛选、含子目录、文件名搜索、列数、排序、服务端分页、页码显示与跳页。
 - 多选批量：收藏、移入分组、重做缩略图、删除。
 - 灯箱：键盘、触摸滑动、倍速、实况播放、下载原图、收藏、删除，以及跨分页的上一张 / 下一张。
@@ -122,6 +122,8 @@
 - `collections`：收藏、分组都是集合；默认有“收藏”。
 - `collection_items`：可以指向文件夹媒体，也可以指向压缩包内页。
 - 文件夹图片收藏时：写入虚拟收藏集合，同时复制一份原文件到可配置的收藏目录；取消收藏只删集合记录，不删除副本。
+- 扫描时把 `favorite_dir` 作为独立来源扫描，媒体表用 `source='library' | 'favorite'` 区分；主图库只查 library，收藏目录页面只查 favorite，即使收藏目录位于普通扫描根目录内也不会混入主图库。
+- 收藏目录页面有独立分页、搜索、排序和灯箱；详情页不再显示“收藏”按钮，避免对副本再次收藏。删除副本只影响收藏目录，不影响文件夹图库里的原图。
 - 收藏/分组不移动原文件；删除媒体时移动到可配置的删除目录，并清理集合引用和缓存。
 - 需要落盘时提供独立动作：
   - 文件夹媒体：`导出副本` / `移动到文件夹`（可选）。
@@ -316,9 +318,11 @@ GET  /api/scan/status           -> 进度
 POST /api/choose-directory      -> 桌面壳原生目录选择（Tauri command）
 
 # 总览 / 文件夹图库
+GET  /api/summary                                -> { photos, videos, archives, favorites, last_scan_at }
 GET  /api/libraries/summary                      -> { photos, videos, archives, last_scan_at }
 GET  /api/tree?library=photos&view=              -> 文件夹树（媒体计数）
-GET  /api/photos?view=&folder=&tree=&search=&ym=&sort=&dir=&offset=&limit=
+GET  /api/photos?view=&folder=&tree=&search=&ym=&sort=&dir=&offset=&limit=&source=
+                                                -> source=library 默认主图库；source=favorite 收藏目录
 GET  /api/months
 GET  /api/groups
 POST /api/batch                 -> favorite | delete | add_to_group | regen_thumb
@@ -438,7 +442,7 @@ Rust 侧候选：
 
 - **M0 基础**：已完成。仓库布局、配置/DB schema、鉴权、扫描根目录、文件夹图库 API + Nuxt 外壳。
 - **M1 压缩包核心**：已完成。zip/cbz 后端、entry 列表、懒缩略图、书架/详情、缩略图/单页/双页/条漫、进度。
-- **M2 统一集合**：进行中。迁移 CLI 已完成（album.db / gallery.db / gally.db）；文件夹图库的收藏视图、灯箱收藏/删除已接入，分组页面待接。
+- **M2 统一集合**：进行中。迁移 CLI 已完成（album.db / gallery.db / gally.db）；文件夹图库的灯箱收藏/删除、收藏目录独立扫描与页面已接入，分组页面待接。
 - **M3 桌面与增强**：已完成桌面壳（Tauri 托盘/单实例/自启动/关闭到托盘）与 HEIC WIC；rar/7z、收藏页、移动端继续打磨。
 
 每个里程碑结束都产出可运行的 debug exe，放 `output/`，并在虚拟桌面做冒烟测试，避免干扰主桌面。

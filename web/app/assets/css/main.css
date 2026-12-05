@@ -434,6 +434,25 @@ select {
   flex-wrap: wrap;
 }
 
+.favorites-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.favorites-source svg {
+  color: #ffb6ce;
+  font-size: 15px;
+}
+
 .search-box {
   display: flex;
   align-items: center;
