@@ -43,7 +43,7 @@ fn write_cache_render_spec(root: &Path, spec: &str) -> std::io::Result<()> {
     fs::write(root.join(RENDER_SPEC_FILE), spec.as_bytes())
 }
 
-fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
+pub(crate) fn remove_dir_all_retry(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
         return Ok(());
     }

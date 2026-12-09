@@ -1546,10 +1546,22 @@ async fn delete_archive_item(
 
     let st = state.clone();
     let cache_archive = archive.clone();
-    let _ = tokio::task::spawn_blocking(move || {
+    let cache_bytes = tokio::task::spawn_blocking(move || {
         archive_cache::drop_archive_cache(&st, &cache_archive)
     })
-    .await;
+    .await
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("清理压缩包缓存失败: {err}"),
+        )
+    })?
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("清理压缩包缓存失败: {err}"),
+        )
+    })?;
 
     let mut trash: Option<String> = None;
     let src = PathBuf::from(&archive.path);
@@ -1574,7 +1586,7 @@ async fn delete_archive_item(
         .db
         .remove_collection_items_prefix(&format!("archive:{}:", id))?;
     state.refresh_scan_counts();
-    Ok(Json(json!({"ok": true, "trash": trash})))
+    Ok(Json(json!({"ok": true, "trash": trash, "cache_bytes": cache_bytes})))
 }
 
 async fn set_archive_progress(

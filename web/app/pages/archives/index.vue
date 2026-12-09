@@ -171,6 +171,92 @@ function jumpToArchiveStart() {
   )
 }
 
+const ARCHIVE_RETURN_KEY = 'archives.return-focus'
+const ARCHIVE_RETURN_TTL = 5 * 60 * 1000
+
+interface ArchiveReturnState {
+  id: number
+  page: number
+  scrollTop: number
+  savedAt: number
+}
+
+function rememberArchiveOpen(archive: ArchiveItem | null) {
+  if (!import.meta.client || !archive) return
+  try {
+    sessionStorage.setItem(
+      ARCHIVE_RETURN_KEY,
+      JSON.stringify({
+        id: archive.id,
+        page: page.value,
+        scrollTop: mainEl.value?.scrollTop ?? 0,
+        savedAt: Date.now()
+      } satisfies ArchiveReturnState)
+    )
+  } catch {
+    // 隐私模式或存储被禁用时不影响正常打开。
+  }
+}
+
+function takeArchiveReturn(): ArchiveReturnState | null {
+  if (!import.meta.client) return null
+  try {
+    const raw = sessionStorage.getItem(ARCHIVE_RETURN_KEY)
+    if (!raw) return null
+    sessionStorage.removeItem(ARCHIVE_RETURN_KEY)
+    const saved = JSON.parse(raw) as Partial<ArchiveReturnState>
+    if (
+      typeof saved.id !== 'number' ||
+      typeof saved.page !== 'number' ||
+      typeof saved.scrollTop !== 'number' ||
+      typeof saved.savedAt !== 'number' ||
+      Date.now() - saved.savedAt > ARCHIVE_RETURN_TTL
+    ) {
+      return null
+    }
+    return {
+      id: saved.id,
+      page: saved.page,
+      scrollTop: saved.scrollTop,
+      savedAt: saved.savedAt
+    }
+  } catch {
+    return null
+  }
+}
+
+async function restoreArchiveFocus() {
+  const container = mainEl.value
+  if (!container) return
+  const saved = takeArchiveReturn()
+  if (!saved) return
+
+  page.value = Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value)
+  pageInput.value = String(page.value)
+  await nextTick()
+
+  let target: HTMLElement | null = null
+  for (let attempt = 0; attempt < 20 && !target; attempt += 1) {
+    target = container.querySelector<HTMLElement>(
+      `[data-archive-id="${saved.id}"]`
+    )
+    if (!target) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 40))
+    }
+  }
+  if (!target) {
+    container.scrollTop = saved.scrollTop
+    return
+  }
+
+  const containerRect = container.getBoundingClientRect()
+  const targetRect = target.getBoundingClientRect()
+  container.scrollTop = Math.max(
+    0,
+    container.scrollTop + targetRect.top - containerRect.top - 12
+  )
+}
+
 async function jumpPage() {
   const parsed = Number.parseInt(pageInput.value, 10)
   if (!Number.isFinite(parsed)) {
@@ -219,6 +305,7 @@ onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
   try {
     await archives.load()
+    await restoreArchiveFocus()
   } catch {
     bootError.value = '无法读取压缩包索引，请确认服务已启动并完成扫描。'
   }
@@ -335,10 +422,11 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-if="items.length">
-      <section v-if="featuredArchive" class="archive-feature-wrap">
+      <section v-if="featuredArchive" class="archive-feature-wrap" :data-archive-id="featuredArchive.id">
         <NuxtLink
           :to="featuredArchive.progress ? `/archives/${featuredArchive.id}?resume=1` : `/archives/${featuredArchive.id}`"
           class="archive-feature"
+          @click="rememberArchiveOpen(featuredArchive)"
         >
           <div class="archive-feature-media" :class="{ 'is-preview-pair': featuredPreviews.length > 1 }">
             <template v-if="featuredPreviews.length">
@@ -413,6 +501,7 @@ onBeforeUnmount(() => {
             :key="preview.index"
             :to="`/archives/${featuredArchive?.id}`"
             class="archive-strip-item"
+            @click="rememberArchiveOpen(featuredArchive)"
           >
             <img :src="preview.src" :alt="preview.alt" loading="lazy" />
           </NuxtLink>
@@ -420,6 +509,7 @@ onBeforeUnmount(() => {
             v-if="featuredRemaining > 0"
             :to="`/archives/${featuredArchive?.id}`"
             class="archive-strip-item is-more"
+            @click="rememberArchiveOpen(featuredArchive)"
           >
             <strong>+{{ featuredRemaining }}</strong>
             <span>查看全部</span>
@@ -438,10 +528,11 @@ onBeforeUnmount(() => {
         :class="{ 'is-single': gridItems.length === 1 }"
         :style="{ '--archive-columns': columns }"
       >
-        <div v-for="archive in gridItems" :key="archive.id" class="archive-card-wrap">
+        <div v-for="archive in gridItems" :key="archive.id" class="archive-card-wrap" :data-archive-id="archive.id">
           <NuxtLink
             :to="`/archives/${archive.id}`"
             class="archive-card"
+            @click="rememberArchiveOpen(archive)"
           >
             <div
               class="archive-cover"
@@ -536,7 +627,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="confirmDelete"
       title="删除这个压缩包？"
-      :message="deleteTarget ? `「${deleteTarget.name}」会从压缩包图库移除，原文件移动到删除目录，可在删除目录中找回。` : ''"
+      :message="deleteTarget ? `「${deleteTarget.name}」会从压缩包图库移除，原文件移动到删除目录，解压缓存和缩略图会一并清除。` : ''"
       confirm-label="移动到删除目录"
       danger
       :busy="deleting"

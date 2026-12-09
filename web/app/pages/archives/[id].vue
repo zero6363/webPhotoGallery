@@ -723,7 +723,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       :open="confirmDeleteArchive"
       title="删除这个压缩包？"
-      :message="archive ? `「${archive.name}」会从压缩包图库移除，原文件移动到删除目录，可在删除目录中找回。` : ''"
+      :message="archive ? `「${archive.name}」会从压缩包图库移除，原文件移动到删除目录，解压缓存和缩略图会一并清除。` : ''"
       confirm-label="移动到删除目录"
       danger
       :busy="deletingArchive"

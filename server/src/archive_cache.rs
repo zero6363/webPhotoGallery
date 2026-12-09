@@ -350,7 +350,7 @@ pub fn drop_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<u64
     let dir = cache_dir(state, archive);
     let bytes = dir_size_bytes(&dir);
     if dir.exists() {
-        fs::remove_dir_all(&dir)
+        thumbs::remove_dir_all_retry(&dir)
             .with_context(|| format!("删除压缩包缓存失败: {}", dir.display()))?;
     }
     let entries = state.db.archive_entries(archive.id, false);
