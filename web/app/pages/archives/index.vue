@@ -1,10 +1,116 @@
 <script setup lang="ts">
-useHead({ title: '压缩包图库 · 光影库' })
+import type { ArchiveItem } from '~/composables/useArchiveGallery'
+
+useHead({ title: '压缩包图库 · 相屿' })
 
 const archives = useArchiveGallery()
-const { folder, search, sort, dir, items, total, loading } = archives
-const { generation } = useScan()
+const api = useApi()
+const gallery = useGallery()
+const { columns } = gallery
+const { folder, search, sort, dir, items, total, loading, recentArchiveId } = archives
+const maxColumns = 16
+const { generation, openModal } = useScan()
 const bootError = ref('')
+const deleteTarget = ref<ArchiveItem | null>(null)
+const confirmDelete = ref(false)
+const deleting = ref(false)
+const deleteError = ref('')
+const coverFailed = ref<Record<number, boolean>>({})
+const coverRatios = ref<Record<number, number>>({})
+const coverLoaded = ref<Record<number, boolean>>({})
+
+function markCoverFailed(id: number) {
+  coverFailed.value[id] = true
+}
+
+function onCoverLoad(id: number, event: Event) {
+  const image = event.target as HTMLImageElement
+  if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+    coverRatios.value[id] = image.naturalWidth / image.naturalHeight
+  }
+  coverLoaded.value[id] = true
+}
+
+function coverStyle(id: number) {
+  const ratio = coverRatios.value[id]
+  return ratio ? { aspectRatio: ratio } : undefined
+}
+
+const featuredArchive = computed<ArchiveItem | null>(() => {
+  if (folder.value || search.value.trim() || !recentArchiveId.value) return null
+  return (
+    items.value.find(
+      (archive) => archive.id === recentArchiveId.value && archive.cache_ready
+    ) || null
+  )
+})
+const gridItems = computed(() => {
+  const featured = featuredArchive.value
+  return featured ? items.value.filter((archive) => archive.id !== featured.id) : items.value
+})
+const featuredReadIndex = computed(() => {
+  const archive = featuredArchive.value
+  if (!archive?.progress) return 0
+  return Math.max(0, Math.min(archive.progress.last_index + 1, archive.image_count))
+})
+const featuredPercent = computed(() => {
+  const count = featuredArchive.value?.image_count || 0
+  return count > 0 ? Math.round((featuredReadIndex.value / count) * 100) : 0
+})
+const featuredActionLabel = computed(() =>
+  featuredArchive.value?.progress ? '继续查看' : '开始浏览'
+)
+const featuredPreviews = computed(() => {
+  const archive = featuredArchive.value
+  if (!archive?.preview_entries?.length) return []
+  return archive.preview_entries.slice(0, 2).map((index, order) => ({
+    index,
+    src: `/api/archives/${archive.id}/entries/${index}/thumb`,
+    alt: `${archive.name} 预览 ${order + 1}`
+  }))
+})
+
+const featuredStrip = computed(() => {
+  const archive = featuredArchive.value
+  if (!archive?.preview_entries?.length) return []
+  return archive.preview_entries.slice(0, 5).map((index, order) => ({
+    index,
+    src: `/api/archives/${archive.id}/entries/${index}/thumb`,
+    alt: `${archive.name} 包内预览 ${order + 1}`
+  }))
+})
+
+const featuredRemaining = computed(() => {
+  const archive = featuredArchive.value
+  if (!archive) return 0
+  return Math.max(0, archive.image_count - featuredStrip.value.length)
+})
+
+function requestDelete(archive: ArchiveItem) {
+  deleteTarget.value = archive
+  deleteError.value = ''
+  confirmDelete.value = true
+}
+
+async function deleteArchive() {
+  if (!deleteTarget.value || deleting.value) return
+  deleting.value = true
+  deleteError.value = ''
+  try {
+    await api(`/api/archives/${deleteTarget.value.id}/delete`, { method: 'POST' })
+    confirmDelete.value = false
+    deleteTarget.value = null
+    await archives.load()
+  } catch (e: any) {
+    deleteError.value = e?.data?.message || e?.message || '删除压缩包失败，请稍后重试'
+    confirmDelete.value = false
+  } finally {
+    deleting.value = false
+  }
+}
+
+const showToolbarFilters = computed(() => loading.value || items.value.length > 0 || total.value > 0 || Boolean(search.value.trim()))
+const showEmptyAction = computed(() => Boolean(search.value.trim()) || items.value.length === 0)
 
 const sortItems = [
   { value: 'name', label: '按文件名' },
@@ -12,7 +118,22 @@ const sortItems = [
   { value: 'size', label: '按文件大小' }
 ]
 
-const imageTotal = computed(() => items.value.reduce((sum, a) => sum + (a.image_count || 0), 0))
+const imageTotal = computed(() =>
+  items.value.reduce((sum, a) => sum + (a.indexed ? a.image_count || 0 : 0), 0)
+)
+const hasUnindexed = computed(() => items.value.some((a) => !a.indexed))
+
+function archiveMetaText(archive: ArchiveItem) {
+  if (archive.indexed) return `${archive.entry_count} 个条目`
+  if (archive.entry_count > 0) return `扫描到 ${archive.entry_count} 个文件 · 待识别图片`
+  return '打开后建立索引'
+}
+
+function archiveCountText(archive: ArchiveItem) {
+  if (archive.indexed) return `${archive.image_count} 张图`
+  if (archive.entry_count > 0) return '未建立索引'
+  return '待预览'
+}
 
 let timer: ReturnType<typeof setTimeout> | null = null
 watch(search, () => {
@@ -36,13 +157,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page">
-    <header class="page-head">
+    <header class="page-head gallery-head">
       <div class="page-heading">
         <p class="page-eyebrow">
-          <UIcon name="i-lucide-archive" />
-          压缩包图库
+          LOCAL LIBRARY / ARCHIVES
         </p>
-        <h1 class="page-title">{{ folder ? '压缩包目录' : '全部压缩包' }}</h1>
+        <h1 class="page-title">{{ folder ? '压缩包目录' : '压缩包图库' }}</h1>
         <p class="page-sub" :title="folder || ''">
           {{ folder || '把 zip / cbz 当成一本可以直接翻阅的相册' }}
         </p>
@@ -53,21 +173,19 @@ onBeforeUnmount(() => {
           <span>压缩包</span>
         </div>
         <div class="figure">
-          <b>{{ imageTotal }}</b>
-          <span>封面图</span>
+          <b>{{ hasUnindexed ? '—' : imageTotal }}</b>
+          <span>包内图片</span>
         </div>
       </div>
     </header>
 
     <div class="toolbar">
-      <div class="view-tabs">
-        <button type="button" class="is-active">
-          <UIcon name="i-lucide-library" />
-          <span>书架</span>
-        </button>
+      <div class="archive-source">
+        <UIcon name="i-lucide-library" />
+        <span>本地书架</span>
       </div>
 
-      <div class="toolbar-right">
+      <div v-if="showToolbarFilters" class="toolbar-right">
         <label class="search-box">
           <UIcon name="i-lucide-search" />
           <input
@@ -88,8 +206,18 @@ onBeforeUnmount(() => {
               {{ entry.label }}
             </option>
           </select>
-          <button type="button" class="sort-dir" :title="dir === 'desc' ? '降序' : '升序'" @click="archives.toggleDir()">
+          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="archives.toggleDir()">
             <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
+          </button>
+        </div>
+
+        <div class="column-control" title="调整列数">
+          <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
+            <UIcon name="i-lucide-minus" />
+          </button>
+          <span>{{ columns }}</span>
+          <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
+            <UIcon name="i-lucide-plus" />
           </button>
         </div>
       </div>
@@ -109,7 +237,173 @@ onBeforeUnmount(() => {
       <button type="button" @click="archives.load()">重试</button>
     </div>
 
-    <div v-if="loading && !items.length" class="archive-grid">
+    <div v-if="deleteError" class="notice-error">
+      <UIcon name="i-lucide-circle-alert" />
+      <span>{{ deleteError }}</span>
+    </div>
+
+    <template v-if="items.length">
+      <section v-if="featuredArchive" class="archive-feature-wrap">
+        <NuxtLink
+          :to="featuredArchive.progress ? `/archives/${featuredArchive.id}?resume=1` : `/archives/${featuredArchive.id}`"
+          class="archive-feature"
+        >
+          <div class="archive-feature-media" :class="{ 'is-preview-pair': featuredPreviews.length > 1 }">
+            <template v-if="featuredPreviews.length">
+              <img
+                v-for="preview in featuredPreviews"
+                :key="preview.index"
+                :src="preview.src"
+                :alt="preview.alt"
+              />
+            </template>
+            <img v-else-if="featuredArchive.cover" :src="featuredArchive.cover" :alt="featuredArchive.name" />
+            <div v-else class="archive-feature-fallback">
+              <UIcon name="i-lucide-file-archive" />
+            </div>
+            <span class="archive-ext">{{ (featuredArchive.name.split('.').pop() || 'zip').toUpperCase() }} · {{ featuredArchive.image_count }} 张</span>
+            <span class="archive-feature-status">
+              <UIcon name="i-lucide-hard-drive-download" />
+              已缓存 · 最近打开
+            </span>
+          </div>
+
+          <div class="archive-feature-body">
+            <div class="archive-feature-kicker">RECENTLY OPENED / READY</div>
+            <h2 class="archive-feature-title" :title="featuredArchive.name">{{ featuredArchive.name }}</h2>
+            <p class="archive-feature-path" :title="featuredArchive.path">{{ featuredArchive.path }}</p>
+            <div class="archive-feature-meta">
+              <span>{{ formatBytes(featuredArchive.size) }}</span>
+              <span>{{ featuredArchive.entry_count }} 个条目</span>
+              <span>{{ featuredArchive.image_count }} 张图</span>
+            </div>
+
+            <div class="archive-feature-progress-row">
+              <span class="archive-feature-count"><b>{{ featuredReadIndex }}</b> / {{ featuredArchive.image_count }} 张</span>
+              <span v-if="featuredArchive.progress">上次看到第 {{ featuredReadIndex }} 张</span>
+              <span v-else>尚未开始阅读</span>
+            </div>
+            <div class="archive-feature-track" aria-hidden="true">
+              <span :style="{ width: `${featuredPercent}%` }" />
+            </div>
+
+            <div class="archive-feature-actions">
+              <span class="archive-feature-primary">
+                {{ featuredActionLabel }}
+                <UIcon name="i-lucide-arrow-right" />
+              </span>
+              <span class="archive-feature-secondary">打开压缩包</span>
+            </div>
+            <p class="archive-feature-note">缓存已就绪；再次打开只读取本地文件，不会重复解压。</p>
+          </div>
+        </NuxtLink>
+
+        <button
+          type="button"
+          class="archive-card-delete archive-feature-delete"
+          :disabled="deleting"
+          :aria-label="`删除压缩包 ${featuredArchive.name}`"
+          title="删除压缩包"
+          @click.prevent.stop="requestDelete(featuredArchive)"
+        >
+          <UIcon name="i-lucide-trash-2" />
+        </button>
+      </section>
+
+      <section v-if="featuredStrip.length >= 4" class="archive-strip">
+        <div class="archive-strip-head">
+          <span>包内预览</span>
+          <span>{{ featuredArchive?.image_count }} 张 · 已缓存</span>
+        </div>
+        <div class="archive-strip-grid">
+          <NuxtLink
+            v-for="preview in featuredStrip"
+            :key="preview.index"
+            :to="`/archives/${featuredArchive?.id}`"
+            class="archive-strip-item"
+          >
+            <img :src="preview.src" :alt="preview.alt" loading="lazy" />
+          </NuxtLink>
+          <NuxtLink
+            v-if="featuredRemaining > 0"
+            :to="`/archives/${featuredArchive?.id}`"
+            class="archive-strip-item is-more"
+          >
+            <strong>+{{ featuredRemaining }}</strong>
+            <span>查看全部</span>
+          </NuxtLink>
+        </div>
+      </section>
+
+      <div v-if="gridItems.length" class="archive-section-head">
+        <span>{{ search.trim() ? '搜索结果' : featuredArchive ? '其他压缩包' : '全部压缩包' }}</span>
+        <em>{{ gridItems.length }}</em>
+      </div>
+
+      <div
+        v-if="gridItems.length"
+        class="archive-grid is-cover-flow"
+        :class="{ 'is-single': gridItems.length === 1 }"
+        :style="{ '--archive-columns': columns }"
+      >
+        <div v-for="archive in gridItems" :key="archive.id" class="archive-card-wrap">
+          <NuxtLink
+            :to="`/archives/${archive.id}`"
+            class="archive-card"
+          >
+            <div
+              class="archive-cover"
+              :style="archive.cover && !coverFailed[archive.id] ? coverStyle(archive.id) : undefined"
+            >
+              <img
+                v-if="archive.cover && !coverFailed[archive.id]"
+                :src="archive.cover"
+                :alt="archive.name"
+                loading="lazy"
+                :class="{ 'is-loaded': coverLoaded[archive.id] }"
+                @load="onCoverLoad(archive.id, $event)"
+                @error="markCoverFailed(archive.id)"
+              />
+              <div v-else class="archive-cover-empty">
+                <UIcon name="i-lucide-file-archive" class="archive-icon" />
+                <span>{{ archive.cache_ready ? '预览不可用' : '打开后生成预览' }}</span>
+              </div>
+              <span class="archive-ext">{{ (archive.name.split('.').pop() || 'zip').toUpperCase() }}</span>
+              <span class="archive-cache" :class="{ 'is-ready': archive.cache_ready }">
+                <UIcon :name="archive.cache_ready ? 'i-lucide-hard-drive-download' : 'i-lucide-hard-drive'" />
+                {{ archive.cache_ready ? '已缓存' : '未缓存' }}
+              </span>
+              <span class="archive-shine" />
+            </div>
+            <div class="archive-body">
+              <strong class="archive-title" :title="archive.name">{{ archive.name }}</strong>
+              <p class="archive-meta">
+                {{ formatBytes(archive.size) }} ·
+                {{ archiveMetaText(archive) }}
+              </p>
+              <div class="archive-foot">
+                <span v-if="archive.indexed"><UIcon name="i-lucide-images" /> {{ archiveCountText(archive) }}</span>
+                <span v-else-if="archive.entry_count > 0"><UIcon name="i-lucide-list" /> {{ archiveCountText(archive) }}</span>
+                <span v-else><UIcon name="i-lucide-clock" /> {{ archiveCountText(archive) }}</span>
+                <span>{{ formatDateTime(new Date(archive.mtime * 1000).toISOString()) }}</span>
+              </div>
+            </div>
+          </NuxtLink>
+          <button
+            type="button"
+            class="archive-card-delete"
+            :disabled="deleting"
+            :aria-label="`删除压缩包 ${archive.name}`"
+            title="删除压缩包"
+            @click.prevent.stop="requestDelete(archive)"
+          >
+            <UIcon name="i-lucide-trash-2" />
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <div v-else-if="loading" class="archive-grid">
       <div v-for="n in 8" :key="n" class="archive-card is-skeleton">
         <div class="archive-cover" />
         <div class="archive-body">
@@ -119,34 +413,43 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else-if="items.length" class="archive-grid">
-      <NuxtLink
-        v-for="archive in items"
-        :key="archive.id"
-        :to="`/archives/${archive.id}`"
-        class="archive-card"
-      >
-        <div class="archive-cover">
-          <img v-if="archive.cover" :src="archive.cover" :alt="archive.name" loading="lazy" />
-          <UIcon v-else name="i-lucide-file-archive" class="archive-icon" />
-          <span class="archive-ext">{{ (archive.name.split('.').pop() || 'zip').toUpperCase() }}</span>
-          <span class="archive-shine" />
-        </div>
-        <div class="archive-body">
-          <strong class="archive-title" :title="archive.name">{{ archive.name }}</strong>
-          <p class="archive-meta">{{ formatBytes(archive.size) }} · {{ archive.entry_count }} 个条目</p>
-          <div class="archive-foot">
-            <span><UIcon name="i-lucide-images" /> {{ archive.image_count }} 张图</span>
-            <span>{{ formatDateTime(new Date(archive.mtime * 1000).toISOString()) }}</span>
-          </div>
-        </div>
-      </NuxtLink>
-    </div>
-
     <div v-else class="empty-state">
       <div class="empty-icon"><UIcon name="i-lucide-archive" /></div>
       <strong>{{ search ? '没有匹配的压缩包' : '还没有发现压缩包' }}</strong>
-      <p>{{ search ? '换个关键词试试。' : '扫描目录里的 zip / cbz 会自动出现在这里。' }}</p>
+      <p>{{ search ? '换个关键词，或清空搜索查看全部压缩包。' : '扫描目录里的 zip / cbz 会自动出现在这里。' }}</p>
+      <div v-if="showEmptyAction" class="empty-actions">
+        <UButton
+          v-if="search"
+          color="neutral"
+          variant="outline"
+          icon="i-lucide-x"
+          class="empty-action"
+          @click="search = ''"
+        >
+          清空搜索
+        </UButton>
+        <UButton
+          v-else
+          color="primary"
+          variant="solid"
+          icon="i-lucide-scan-line"
+          class="empty-action"
+          @click="openModal"
+        >
+          扫描目录
+        </UButton>
+      </div>
     </div>
+
+    <ConfirmDialog
+      :open="confirmDelete"
+      title="删除这个压缩包？"
+      :message="deleteTarget ? `「${deleteTarget.name}」会从压缩包图库移除，原文件移动到删除目录，可在删除目录中找回。` : ''"
+      confirm-label="移动到删除目录"
+      danger
+      :busy="deleting"
+      @cancel="confirmDelete = false"
+      @confirm="deleteArchive"
+    />
   </div>
 </template>

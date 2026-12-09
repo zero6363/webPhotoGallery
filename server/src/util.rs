@@ -5,6 +5,9 @@ use std::path::Path;
 
 type HmacSha256 = Hmac<Sha256>;
 
+const SAFE_NAME_MAX: usize = 180;
+const ASCII_HEADER_NAME_MAX: usize = 120;
+
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -64,7 +67,7 @@ pub fn extension_lower(path: &Path) -> String {
 pub fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "avif" | "heic" | "heif"
+        "jpg" | "jpeg" | "jfif" | "png" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "avif" | "heic" | "heif"
     )
 }
 
@@ -105,6 +108,159 @@ pub fn percent_encode(input: &str) -> String {
     out
 }
 
+/// 只用于写目标目录、下载回退名，不修改数据库里的原始名称。
+pub fn safe_file_name(name: &str) -> String {
+    safe_file_name_with_limit(name, SAFE_NAME_MAX)
+}
+
+pub fn safe_file_name_with_limit(name: &str, max_len: usize) -> String {
+    let leaf = name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let raw = if leaf.is_empty() || leaf == "." || leaf == ".." {
+        "image"
+    } else {
+        leaf
+    };
+    let (mut stem, ext) = split_file_name(raw);
+    stem = sanitize_component(&stem);
+    let ext = sanitize_component(&ext);
+    let ext = if component_len(&ext) > 24 {
+        truncate_component(&ext, 24)
+    } else {
+        ext
+    };
+
+    if stem.is_empty() {
+        stem = "image".to_string();
+    }
+    if is_windows_reserved(&stem) {
+        stem = format!("_{stem}");
+    }
+
+    let ext_part = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{ext}")
+    };
+    if component_len(&stem) + component_len(&ext_part) <= max_len {
+        return format!("{stem}{ext_part}");
+    }
+
+    // 超长时保留扩展名，并在扩展名前加短哈希，降低截断后的重名概率。
+    let suffix = format!("~{}", &sha256_hex(raw)[..8]);
+    let available = max_len
+        .saturating_sub(component_len(&suffix))
+        .saturating_sub(component_len(&ext_part));
+    let stem = truncate_component(&stem, available);
+    let stem = if stem.is_empty() {
+        "image".to_string()
+    } else {
+        stem
+    };
+    format!("{stem}{suffix}{ext_part}")
+}
+
+fn split_file_name(name: &str) -> (String, String) {
+    if let Some(pos) = name.rfind('.') {
+        if pos > 0 && pos + 1 < name.len() {
+            return (name[..pos].to_string(), name[pos + 1..].to_string());
+        }
+        if pos > 0 && pos + 1 == name.len() {
+            return (name[..pos].to_string(), String::new());
+        }
+    }
+    (name.to_string(), String::new())
+}
+
+fn sanitize_component(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c == '\0'
+                || c.is_control()
+                || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.trim_end_matches(|c| c == ' ' || c == '.').to_string()
+}
+
+fn is_windows_reserved(stem: &str) -> bool {
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(|c| c == ' ' || c == '.')
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (base.len() == 4
+            && (base.starts_with("COM") || base.starts_with("LPT"))
+            && matches!(base.as_bytes()[3], b'1'..=b'9'))
+}
+
+fn component_len(input: &str) -> usize {
+    #[cfg(windows)]
+    {
+        input.encode_utf16().count()
+    }
+    #[cfg(not(windows))]
+    {
+        input.len()
+    }
+}
+
+fn truncate_component(input: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in input.chars() {
+        let mut next = out.clone();
+        next.push(ch);
+        if component_len(&next) > max_len {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn ascii_header_name(name: &str) -> String {
+    let safe = safe_file_name_with_limit(name, ASCII_HEADER_NAME_MAX);
+    let mut out = String::with_capacity(safe.len());
+    for ch in safe.chars() {
+        if ch.is_ascii_graphic() && ch != '"' && ch != '\\' {
+            out.push(ch);
+        } else if ch == ' ' {
+            out.push(' ');
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "download".to_string()
+    } else {
+        out
+    }
+}
+
+/// RFC 5987 的 Content-Disposition；超长编码时退回安全 ASCII 名，避免响应头过大。
+pub fn content_disposition(name: &str) -> String {
+    let fallback = ascii_header_name(name);
+    let encoded = percent_encode(name);
+    if encoded.len() <= 1800 {
+        format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    } else {
+        format!("attachment; filename=\"{fallback}\"")
+    }
+}
+
 pub fn path_string(path: &Path) -> String {
     path.to_string_lossy().to_string()
 }
@@ -128,4 +284,34 @@ pub fn is_hidden_dir(name: &str) -> bool {
         || name.eq_ignore_ascii_case("@eaDir")
         || name.eq_ignore_ascii_case("node_modules")
         || name.eq_ignore_ascii_case("target")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_invalid_and_reserved_names() {
+        assert_eq!(safe_file_name("a?b*c.jpg"), "a_b_c.jpg");
+        assert_eq!(safe_file_name("CON.txt"), "_CON.txt");
+        assert_eq!(safe_file_name("  ..  "), "image");
+        assert_eq!(safe_file_name("dir/图片 1.jpg"), "图片 1.jpg");
+    }
+
+    #[test]
+    fn truncates_long_names_and_keeps_extension() {
+        let raw = format!("{}.jpg", "a".repeat(500));
+        let safe = safe_file_name(&raw);
+        assert!(safe.ends_with(".jpg"));
+        assert!(component_len(&safe) <= SAFE_NAME_MAX);
+        assert!(safe.contains('~'));
+    }
+
+    #[test]
+    fn content_disposition_stays_header_safe() {
+        let value = content_disposition("照片 \"<x>\".jpg");
+        assert!(value.contains("filename*=UTF-8''"));
+        assert!(!value.contains('\n'));
+        assert!(!value.contains('\r'));
+    }
 }

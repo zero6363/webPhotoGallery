@@ -36,6 +36,7 @@ pub struct MediaFull {
     pub thumb_key: String,
     pub size: i64,
     pub mtime: i64,
+    pub mtime_ns: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,7 @@ pub struct MediaUpsert {
     pub kind: String,
     pub size: i64,
     pub mtime: i64,
+    pub mtime_ns: i64,
     pub taken_at: Option<String>,
     pub width: u32,
     pub height: u32,
@@ -65,6 +67,11 @@ pub struct ArchiveFull {
     pub entry_count: i64,
     pub image_count: i64,
     pub cover_entry: Option<i64>,
+    /// 扫描阶段是否尝试过快速封面。NULL 表示还没试过；非空表示已试过，
+    /// 失败时不再在每次扫描里重复读取压缩包，等预览时再建立完整索引。
+    pub cover_checked_at: Option<String>,
+    /// 是否已经建立完整条目索引。扫描阶段只读取中央目录统计条目数时为 false。
+    pub indexed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +139,7 @@ impl Db {
                 live_offset INTEGER,
                 size INTEGER NOT NULL DEFAULT 0,
                 mtime INTEGER NOT NULL DEFAULT 0,
+                mtime_ns INTEGER NOT NULL DEFAULT 0,
                 taken_at TEXT,
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
@@ -144,6 +152,11 @@ impl Db {
             CREATE INDEX IF NOT EXISTS idx_media_taken ON media(taken_at);
             CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind, is_live);
 
+            CREATE TABLE IF NOT EXISTS media_name_aliases (
+                path TEXT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS archives (
                 id INTEGER PRIMARY KEY,
                 path TEXT NOT NULL UNIQUE,
@@ -154,6 +167,7 @@ impl Db {
                 entry_count INTEGER NOT NULL DEFAULT 0,
                 image_count INTEGER NOT NULL DEFAULT 0,
                 cover_entry INTEGER,
+                cover_checked_at TEXT,
                 indexed_at TEXT,
                 missing INTEGER NOT NULL DEFAULT 0
             );
@@ -186,6 +200,13 @@ impl Db {
                 added_at TEXT NOT NULL,
                 PRIMARY KEY (collection_id, item_key)
             );
+            CREATE TABLE IF NOT EXISTS favorite_origins (
+                favorite_path TEXT PRIMARY KEY,
+                original_key TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_favorite_origins_key
+                ON favorite_origins(original_key);
 
             CREATE TABLE IF NOT EXISTS progress (
                 archive_id INTEGER PRIMARY KEY,
@@ -210,6 +231,27 @@ impl Db {
                 "ALTER TABLE media ADD COLUMN source TEXT NOT NULL DEFAULT 'library'",
                 [],
             )?;
+        }
+        // 旧库没有 mtime_ns：补 0，下一次扫描会回填纳秒时间但保留旧缓存键。
+        let has_mtime_ns = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "mtime_ns")
+        };
+        if !has_mtime_ns {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // 旧库没有 cover_checked_at：新增后按需在扫描阶段补上。
+        let has_cover_checked = {
+            let mut stmt = conn.prepare("PRAGMA table_info(archives)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "cover_checked_at")
+        };
+        if !has_cover_checked {
+            conn.execute("ALTER TABLE archives ADD COLUMN cover_checked_at TEXT", [])?;
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_media_source ON media(source)",
@@ -267,7 +309,7 @@ impl Db {
     pub fn media_by_id(&self, id: i64) -> Option<MediaFull> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime
+            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime, COALESCE(mtime_ns, 0)
              FROM media WHERE id = ?1",
             [id],
             |r| {
@@ -280,6 +322,7 @@ impl Db {
                     thumb_key: r.get(5)?,
                     size: r.get(6)?,
                     mtime: r.get(7)?,
+                    mtime_ns: r.get(8)?,
                 })
             },
         )
@@ -288,12 +331,12 @@ impl Db {
         .flatten()
     }
 
-    pub fn existing_fingerprint(&self, path: &str) -> Option<(i64, i64, String, String)> {
+    pub fn existing_fingerprint(&self, path: &str) -> Option<(i64, i64, i64, String, String)> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT size, mtime, COALESCE(thumb_key, ''), source FROM media WHERE path = ?1",
+            "SELECT size, mtime, COALESCE(mtime_ns, 0), COALESCE(thumb_key, ''), source FROM media WHERE path = ?1",
             [path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .ok()
@@ -304,8 +347,8 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             r#"INSERT INTO media
-               (path, source, name, folder, kind, size, mtime, taken_at, width, height, duration, thumb_key, missing, indexed_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, datetime('now','localtime'))
+               (path, source, name, folder, kind, size, mtime, mtime_ns, taken_at, width, height, duration, thumb_key, missing, indexed_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now','localtime'))
                ON CONFLICT(path) DO UPDATE SET
                  source = excluded.source,
                  name = excluded.name,
@@ -313,6 +356,7 @@ impl Db {
                  kind = excluded.kind,
                  size = excluded.size,
                  mtime = excluded.mtime,
+                 mtime_ns = excluded.mtime_ns,
                  taken_at = excluded.taken_at,
                  width = excluded.width,
                  height = excluded.height,
@@ -328,6 +372,7 @@ impl Db {
                 item.kind,
                 item.size,
                 item.mtime,
+                item.mtime_ns,
                 item.taken_at,
                 item.width,
                 item.height,
@@ -385,7 +430,56 @@ impl Db {
 
     pub fn delete_media(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let path: Option<String> = conn
+            .query_row("SELECT path FROM media WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
         conn.execute("DELETE FROM media WHERE id = ?1", [id])?;
+        if let Some(path) = path {
+            conn.execute(
+                "DELETE FROM media_name_aliases WHERE path = ?1",
+                [path],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn set_media_name_alias(&self, path: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO media_name_aliases(path, name) VALUES(?1, ?2)
+             ON CONFLICT(path) DO UPDATE SET name = excluded.name",
+            [path, name],
+        )?;
+        Ok(())
+    }
+
+    pub fn media_name_alias(&self, path: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT name FROM media_name_aliases WHERE path = ?1",
+            [path],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn update_media_name_by_path(&self, path: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET name = ?1 WHERE path = ?2",
+            [name, path],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_media_name_alias(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM media_name_aliases WHERE path = ?1",
+            [path],
+        )?;
         Ok(())
     }
 
@@ -439,6 +533,118 @@ impl Db {
         Ok(())
     }
 
+    pub fn remove_collection_items_prefix(&self, prefix: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM collection_items WHERE item_key LIKE ?1 ESCAPE '\\'",
+            [format!("{}%", prefix)],
+        )?;
+        Ok(())
+    }
+
+    pub fn favorite_archive_entry_indices(&self, archive_id: i64) -> Vec<i64> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let prefix = format!("archive:{}:", archive_id);
+        let mut stmt = match conn.prepare(
+            "SELECT ci.item_key FROM collection_items ci
+             JOIN collections c ON c.id = ci.collection_id
+             WHERE c.kind = 'favorite' AND ci.item_key LIKE ?1 ESCAPE '\\'",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([format!("{}%", prefix)], |r| r.get::<_, String>(0));
+        match rows {
+            Ok(iter) => iter
+                .flatten()
+                .filter_map(|key| key.strip_prefix(&prefix)?.parse::<i64>().ok())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn media_by_path(&self, path: &str) -> Option<MediaFull> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime, COALESCE(mtime_ns, 0)
+             FROM media WHERE path = ?1",
+            [path],
+            |r| {
+                Ok(MediaFull {
+                    id: r.get(0)?,
+                    path: r.get(1)?,
+                    source: r.get(2)?,
+                    name: r.get(3)?,
+                    kind: r.get(4)?,
+                    thumb_key: r.get(5)?,
+                    size: r.get(6)?,
+                    mtime: r.get(7)?,
+                    mtime_ns: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn remove_media_by_path(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM media WHERE path = ?1", [path])?;
+        Ok(())
+    }
+
+    pub fn set_favorite_original(&self, favorite_path: &str, original_key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO favorite_origins(favorite_path, original_key, created_at)
+             VALUES(?1, ?2, datetime('now','localtime'))
+             ON CONFLICT(favorite_path) DO UPDATE SET original_key = excluded.original_key",
+            params![favorite_path, original_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn favorite_original_key(&self, favorite_path: &str) -> Option<String> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT original_key FROM favorite_origins WHERE favorite_path = ?1",
+            [favorite_path],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn favorite_paths_for_original(&self, original_key: &str) -> Vec<String> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT favorite_path FROM favorite_origins WHERE original_key = ?1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([original_key], |r| r.get::<_, String>(0));
+        match rows {
+            Ok(iter) => iter.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn remove_favorite_original(&self, favorite_path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM favorite_origins WHERE favorite_path = ?1",
+            [favorite_path],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_archive(
         &self,
         path: &str,
@@ -449,8 +655,8 @@ impl Db {
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            r#"INSERT INTO archives(path, name, size, mtime, fingerprint, missing, indexed_at)
-               VALUES(?1, ?2, ?3, ?4, ?5, 0, datetime('now','localtime'))
+            r#"INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, cover_entry, missing, indexed_at, cover_checked_at)
+               VALUES(?1, ?2, ?3, ?4, ?5, -1, 0, NULL, 0, NULL, NULL)
                ON CONFLICT(path) DO UPDATE SET
                  name = excluded.name,
                  size = excluded.size,
@@ -486,6 +692,7 @@ impl Db {
     pub fn delete_archive(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM archive_entries WHERE archive_id = ?1", [id])?;
+        conn.execute("DELETE FROM progress WHERE archive_id = ?1", [id])?;
         conn.execute("DELETE FROM archives WHERE id = ?1", [id])?;
         Ok(())
     }
@@ -493,7 +700,8 @@ impl Db {
     pub fn archive_by_id(&self, id: i64) -> Option<ArchiveFull> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT id, name, path, size, mtime, fingerprint, entry_count, image_count, cover_entry
+            "SELECT id, name, path, size, mtime, fingerprint, entry_count, image_count, cover_entry, cover_checked_at,
+                    indexed_at IS NOT NULL
              FROM archives WHERE id = ?1",
             [id],
             |r| {
@@ -507,12 +715,53 @@ impl Db {
                     entry_count: r.get(6)?,
                     image_count: r.get(7)?,
                     cover_entry: r.get(8)?,
+                    cover_checked_at: r.get(9)?,
+                    indexed: r.get(10)?,
                 })
             },
         )
         .optional()
         .ok()
         .flatten()
+    }
+
+    pub fn reset_archive_index(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM archive_entries WHERE archive_id = ?1", [id])?;
+        conn.execute(
+            "UPDATE archives
+             SET entry_count = -1, image_count = 0, cover_entry = NULL,
+                 indexed_at = NULL, cover_checked_at = NULL
+             WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// 记录扫描阶段已经尝试过快速封面。idx 为 None 表示包内没有找到第一张图，
+    /// 或快速读取失败；后续不再在每次扫描里重复读取，等预览建立完整索引。
+    pub fn set_archive_cover_attempt(&self, id: i64, idx: Option<i64>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE archives
+             SET cover_entry = ?2, cover_checked_at = datetime('now','localtime')
+             WHERE id = ?1",
+            params![id, idx],
+        )?;
+        Ok(())
+    }
+
+    /// 扫描阶段从中央目录读到的总条目数。它不等于完整索引：图片数量仍然
+    /// 未知，`indexed_at` 保持为空，用户打开预览时再补全条目表和图片数。
+    pub fn set_archive_quick_entry_count(&self, id: i64, count: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE archives
+             SET entry_count = ?2
+             WHERE id = ?1 AND indexed_at IS NULL",
+            params![id, count.max(0)],
+        )?;
+        Ok(())
     }
 
     pub fn replace_archive_entries(
@@ -550,7 +799,11 @@ impl Db {
             }
         }
         tx.execute(
-            "UPDATE archives SET entry_count = ?2, image_count = ?3, cover_entry = ?4 WHERE id = ?1",
+            "UPDATE archives
+             SET entry_count = ?2, image_count = ?3, cover_entry = ?4,
+                 indexed_at = datetime('now','localtime'),
+                 cover_checked_at = datetime('now','localtime')
+             WHERE id = ?1",
             params![archive_id, entry_count, image_count, cover_entry],
         )?;
         tx.commit()?;
@@ -657,6 +910,23 @@ impl Db {
              ON CONFLICT(item_key) DO UPDATE SET viewed_at = excluded.viewed_at",
             [item_key],
         );
+    }
+
+    /// 最近一次打开过的压缩包；只返回 id，是否已有缓存由调用方再判断。
+    pub fn most_recent_archive_id(&self) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT CAST(substr(item_key, 9) AS INTEGER)
+             FROM recent
+             WHERE item_key LIKE 'archive:%'
+             ORDER BY viewed_at DESC, rowid DESC
+             LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn archive_id_by_path(&self, path: &str) -> Option<i64> {

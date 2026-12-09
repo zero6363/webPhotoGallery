@@ -18,10 +18,16 @@ export default defineNuxtConfig({
   },
   app: {
     head: {
-      title: '光影库',
+      htmlAttrs: { lang: 'zh-CN' },
+      title: '相屿',
       meta: [
         { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
-        { name: 'theme-color', content: '#0a0c10' }
+        { name: 'theme-color', content: '#0f1210' }
+      ],
+      link: [
+        { rel: 'icon', type: 'image/svg+xml', href: '/icon.svg' },
+        { rel: 'icon', type: 'image/x-icon', href: '/favicon.ico' },
+        { rel: 'icon', type: 'image/png', href: '/icon.png' }
       ]
     }
   },

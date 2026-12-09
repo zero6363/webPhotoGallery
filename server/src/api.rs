@@ -1,5 +1,10 @@
+use crate::archive_cache;
 use crate::auth;
+use crate::config::ScanRootOption;
 use crate::db::MediaItem;
+use crate::db::MediaFull;
+use crate::db::{ArchiveEntryRow, ArchiveFull};
+use crate::migrate;
 use crate::scan;
 use crate::state::{detect_ffmpeg, ffmpeg_version, AppState};
 use crate::thumbs;
@@ -12,10 +17,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::params_from_iter;
+use rusqlite::OptionalExtension;
 use rusqlite::types::Value as SqlValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
@@ -80,6 +87,9 @@ struct PhotosQuery {
     search: Option<String>,
     ym: Option<String>,
     date: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    exclude: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
     offset: Option<i64>,
@@ -92,6 +102,15 @@ struct ArchiveQuery {
     search: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct TimelineQuery {
+    view: Option<String>,
+    folder: Option<String>,
+    tree: Option<i32>,
+    search: Option<String>,
+    hour: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +129,11 @@ struct FileQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct FsListQuery {
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct FfmpegPayload {
     path: Option<String>,
 }
@@ -117,6 +141,22 @@ struct FfmpegPayload {
 #[derive(Debug, Deserialize)]
 struct FavoritePayload {
     favorite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigratePreviewPayload {
+    source: String,
+    thumb_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MigrateStartPayload {
+    source: String,
+    thumb_dir: Option<String>,
+    target: Option<String>,
+    #[serde(alias = "copy_thumbnails")]
+    move_thumbnails: Option<bool>,
+    keep_missing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -138,12 +178,21 @@ struct SettingsView {
     host: String,
     port: u16,
     scan_roots: Vec<String>,
+    scan_root_options: Vec<ScanRootOption>,
     scan_photos: bool,
     scan_archives: bool,
     page_size: u32,
+    sort_key: String,
+    sort_dir: String,
+    gallery_image_mode: String,
+    image_layout: String,
+    slideshow_interval_ms: u32,
+    slideshow_animation: String,
     thumb_size: u32,
     preview_size: u32,
     thumb_quality: u8,
+    detail_show_original: bool,
+    scan_threads: u32,
     thumb_cache_dir: String,
     zip_cache_dir: String,
     trash_dir: String,
@@ -155,6 +204,16 @@ struct SettingsView {
     autostart: bool,
     close_to_tray: bool,
     start_minimized: bool,
+    show_file_name: bool,
+    show_file_size: bool,
+    show_dimensions: bool,
+    show_taken_at: bool,
+    show_folder: bool,
+    lightbox_show_file_name: bool,
+    lightbox_show_file_size: bool,
+    lightbox_show_dimensions: bool,
+    lightbox_show_taken_at: bool,
+    lightbox_show_folder: bool,
     version: &'static str,
 }
 
@@ -164,12 +223,21 @@ struct SettingsUpdate {
     port: Option<u16>,
     password: Option<String>,
     scan_roots: Option<Vec<String>>,
+    scan_root_options: Option<Vec<ScanRootOption>>,
     scan_photos: Option<bool>,
     scan_archives: Option<bool>,
     page_size: Option<u32>,
+    sort_key: Option<String>,
+    sort_dir: Option<String>,
+    gallery_image_mode: Option<String>,
+    image_layout: Option<String>,
+    slideshow_interval_ms: Option<u32>,
+    slideshow_animation: Option<String>,
     thumb_size: Option<u32>,
     preview_size: Option<u32>,
     thumb_quality: Option<u8>,
+    detail_show_original: Option<bool>,
+    scan_threads: Option<u32>,
     thumb_cache_dir: Option<String>,
     zip_cache_dir: Option<String>,
     trash_dir: Option<String>,
@@ -178,6 +246,16 @@ struct SettingsUpdate {
     autostart: Option<bool>,
     close_to_tray: Option<bool>,
     start_minimized: Option<bool>,
+    show_file_name: Option<bool>,
+    show_file_size: Option<bool>,
+    show_dimensions: Option<bool>,
+    show_taken_at: Option<bool>,
+    show_folder: Option<bool>,
+    lightbox_show_file_name: Option<bool>,
+    lightbox_show_file_size: Option<bool>,
+    lightbox_show_dimensions: Option<bool>,
+    lightbox_show_taken_at: Option<bool>,
+    lightbox_show_folder: Option<bool>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -196,11 +274,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/config", get(public_config))
         .route("/api/tree", get(tree))
         .route("/api/photos", get(photos))
+        .route("/api/timeline", get(timeline_buckets))
         .route("/api/months", get(months))
         .route("/api/groups", get(groups))
         .route("/api/recent", get(recent))
         .route("/api/archives", get(archives))
         .route("/api/archives/{id}", get(archive_detail))
+        .route("/api/archives/{id}/cache/status", get(archive_cache_status))
         .route("/api/archives/{id}/cover", get(archive_cover))
         .route(
             "/api/archives/{id}/entries/{idx}/thumb",
@@ -211,9 +291,26 @@ pub fn router(state: AppState) -> Router {
             get(archive_entry_file),
         )
         .route(
+            "/api/archives/{id}/entries/{idx}/favorite",
+            post(set_archive_entry_favorite),
+        )
+        .route(
             "/api/archives/{id}/progress",
             post(set_archive_progress),
         )
+        .route("/api/archives/{id}/delete", post(delete_archive_item))
+        .route(
+            "/api/archives/{id}/cache/drop",
+            post(archive_cache_drop),
+        )
+        .route(
+            "/api/archives/{id}/reindex",
+            post(archive_reindex),
+        )
+        .route("/api/cache/archives/clear", post(archive_cache_clear))
+        .route("/api/cache/images/clear", post(cache_image_clear))
+        .route("/api/cache/orphans/clear", post(cache_orphan_clear))
+        .route("/api/server", get(server_info))
         .route("/api/media/{id}/thumb", get(media_thumb))
         .route("/api/media/{id}/preview", get(media_preview))
         .route("/api/media/{id}/file", get(media_file))
@@ -221,7 +318,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{id}/delete", post(delete_media_item))
         .route("/api/scan", post(scan_start))
         .route("/api/scan/status", get(scan_status))
+        .route("/api/migrate/preview", post(migrate_preview))
+        .route("/api/migrate/start", post(migrate_start))
+        .route("/api/migrate/status", get(migrate_status))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/fs/list", get(fs_list))
         .route("/api/ffmpeg/test", post(ffmpeg_test))
         .route("/api/cache", get(cache_info))
         .route("/api/cache/clear", post(cache_clear))
@@ -235,14 +336,56 @@ pub fn router(state: AppState) -> Router {
     match pick_static_dir(state.base.as_ref()) {
         Some(dir) => {
             let index = dir.join("index.html");
-            app.fallback_service(ServeDir::new(dir).not_found_service(ServeFile::new(index)))
+            let service = ServeDir::new(dir).fallback(tower::service_fn(move |req: Request| {
+                let index = index.clone();
+                async move { spa_fallback(index, req).await }
+            }));
+            app.fallback_service(service)
         }
         None => app.fallback(embedded_static),
     }
 }
 
+fn is_spa_route(path: &str) -> bool {
+    let api_path = path == "/api" || path.starts_with("/api/");
+    !api_path && Path::new(path).extension().is_none()
+}
+
+async fn spa_fallback(index: PathBuf, req: Request) -> Result<Response, Infallible> {
+    if !is_spa_route(req.uri().path()) {
+        return Ok((StatusCode::NOT_FOUND, "Not Found").into_response());
+    }
+    match tokio::fs::read(&index).await {
+        Ok(bytes) => {
+            let mut response = Response::new(Body::from(bytes));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            Ok(response)
+        }
+        Err(_) => Ok((
+            StatusCode::NOT_FOUND,
+            "前端资源未找到，请重新构建 web/ 后再编译服务端。",
+        )
+            .into_response()),
+    }
+}
+
 async fn embedded_static(uri: Uri) -> Response {
     let raw = uri.path().trim_start_matches('/');
+    if raw == "api" || raw.starts_with("api/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !raw.is_empty()
+        && Path::new(raw).extension().is_some()
+        && EmbeddedAssets::get(raw).is_none()
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let mut candidates: Vec<String> = Vec::new();
     if raw.is_empty() {
         candidates.push("index.html".into());
@@ -320,36 +463,50 @@ async fn require_auth(
     next: Next,
 ) -> Response {
     let cfg = state.config();
-    if auth::is_authed_with_client(
-        &state.db,
-        &cfg.password,
-        req.headers(),
-        &state.client_token,
-    ) {
-        next.run(req).await
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({"error": "unauthorized", "message": "请先登录"})),
-        )
-            .into_response()
+    let cookie_authed = auth::is_authed(&state.db, &cfg.password, req.headers());
+    let client_authed = auth::is_client_request(req.headers(), &state.client_token);
+    if cookie_authed || client_authed {
+        let response = next.run(req).await;
+        if cookie_authed {
+            return with_refreshed_cookie(response, &state, &cfg.password);
+        }
+        return response;
     }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({"error": "unauthorized", "message": "请先登录"})),
+    )
+        .into_response()
 }
 
-async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+fn with_refreshed_cookie(mut response: Response, state: &AppState, password: &str) -> Response {
+    if password.is_empty() {
+        return response;
+    }
+    let key = auth::auth_key(&state.db, password);
+    if let Ok(value) = HeaderValue::from_str(&auth::set_cookie_header(&key)) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
+}
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let cfg = state.config();
     let required = !cfg.password.is_empty();
-    Json(json!({
+    let cookie_authed = auth::is_authed(&state.db, &cfg.password, &headers);
+    let client_authed = auth::is_client_request(&headers, &state.client_token);
+    let authed = !required || cookie_authed || client_authed;
+    let response = Json(json!({
         "required": required,
-        "authed": !required
-            || auth::is_authed_with_client(
-                &state.db,
-                &cfg.password,
-                &headers,
-                &state.client_token,
-            ),
+        "authed": authed,
         "version": state.version,
     }))
+    .into_response();
+    if cookie_authed {
+        with_refreshed_cookie(response, &state, &cfg.password)
+    } else {
+        response
+    }
 }
 
 async fn login(State(state): State<AppState>, Json(payload): Json<LoginPayload>) -> Response {
@@ -413,18 +570,41 @@ async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
     let ffmpeg = state.ffmpeg_path();
     Json(json!({
         "page_size": cfg.page_size,
+        "sort_key": cfg.sort_key,
+        "sort_dir": cfg.sort_dir,
+        "gallery_image_mode": cfg.gallery_image_mode,
+        "image_layout": cfg.image_layout,
+        "slideshow_interval_ms": cfg.slideshow_interval_ms,
+        "slideshow_animation": cfg.slideshow_animation,
         "thumb_size": cfg.thumb_size,
         "preview_size": cfg.preview_size,
         "thumb_quality": cfg.thumb_quality,
+        "thumb_render_version": thumbs::render_spec(&cfg),
+        "detail_show_original": cfg.detail_show_original,
         "has_ffmpeg": ffmpeg.is_some(),
         "ffmpeg_path": ffmpeg.as_ref().map(|p| util::path_string(p)).unwrap_or_default(),
+        "show_file_name": cfg.show_file_name,
+        "show_file_size": cfg.show_file_size,
+        "show_dimensions": cfg.show_dimensions,
+        "show_taken_at": cfg.show_taken_at,
+        "show_folder": cfg.show_folder,
+        "lightbox_show_file_name": cfg.lightbox_show_file_name,
+        "lightbox_show_file_size": cfg.lightbox_show_file_size,
+        "lightbox_show_dimensions": cfg.lightbox_show_dimensions,
+        "lightbox_show_taken_at": cfg.lightbox_show_taken_at,
+        "lightbox_show_folder": cfg.lightbox_show_folder,
         "version": state.version,
     }))
+}
+
+fn timeline_timestamp_expr() -> &'static str {
+    "COALESCE(NULLIF(taken_at, ''), replace(datetime(mtime, 'unixepoch', 'localtime'), ' ', 'T'))"
 }
 
 fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
+    let timeline_ts = timeline_timestamp_expr();
     let source = if q.source.as_deref() == Some("favorite") {
         "favorite"
     } else {
@@ -451,7 +631,9 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
         if q.tree.unwrap_or(0) == 1 {
             clauses.push("(folder = ? OR folder LIKE ? ESCAPE '\\')".into());
             params.push(SqlValue::Text(folder.clone()));
-            params.push(SqlValue::Text(format!("{}\\%", util::escape_like(&folder))));
+            // A literal path separator must be doubled for ESCAPE '\',
+            // while the trailing percent stays an unescaped wildcard.
+            params.push(SqlValue::Text(format!("{}\\\\%", util::escape_like(&folder))));
         } else {
             clauses.push("folder = ?".into());
             params.push(SqlValue::Text(folder));
@@ -469,12 +651,40 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
         clauses.push("substr(taken_at, 1, 10) = ?".into());
         params.push(SqlValue::Text(date.to_string()));
     }
+    if let Some(from) = q.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push(format!("{timeline_ts} >= ?"));
+        params.push(SqlValue::Text(from.to_string()));
+    }
+    if let Some(to) = q.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push(format!("{timeline_ts} < ?"));
+        params.push(SqlValue::Text(to.to_string()));
+    }
+    if let Some(raw) = q.exclude.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // 时间线折叠：客户端传入“开始,结束|开始,结束”的排除区间。
+        // 在 SQL 层直接过滤，避免折叠组继续占用分页 offset 或被加载到内存。
+        for range in raw.split('|').take(64) {
+            let mut ends = range.splitn(2, ',');
+            let (Some(start), Some(end)) = (ends.next(), ends.next()) else {
+                continue;
+            };
+            let start = start.trim();
+            let end = end.trim();
+            if start.is_empty() || end.is_empty() {
+                continue;
+            }
+            clauses.push(format!(
+                "NOT ({timeline_ts} >= ? AND {timeline_ts} < ?)"
+            ));
+            params.push(SqlValue::Text(start.to_string()));
+            params.push(SqlValue::Text(end.to_string()));
+        }
+    }
     (clauses.join(" AND "), params)
 }
 
 fn photo_order(q: &PhotosQuery) -> String {
     if q.view.as_deref() == Some("timeline") {
-        return "(taken_at IS NULL), taken_at DESC, id DESC".into();
+        return format!("{} DESC, id DESC", timeline_timestamp_expr());
     }
     let dir = if q.dir.as_deref() == Some("asc") {
         "ASC"
@@ -507,10 +717,10 @@ async fn photos(
     )?;
     let sql = format!(
         "SELECT id, name, folder, kind, is_live, width, height, size, mtime, taken_at, duration, COALESCE(thumb_key,''),
-                EXISTS (SELECT 1 FROM collection_items ci
+                (media.source = 'favorite' OR EXISTS (SELECT 1 FROM collection_items ci
                         JOIN collections c ON c.id = ci.collection_id
                         WHERE c.kind = 'favorite'
-                          AND ci.item_key = 'media:' || media.path) AS is_favorite
+                          AND ci.item_key = 'media:' || media.path)) AS is_favorite
          FROM media WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
         where_sql, order
     );
@@ -544,6 +754,66 @@ async fn photos(
         "offset": offset,
         "limit": limit,
         "has_more": has_more,
+    })))
+}
+
+async fn timeline_buckets(
+    State(state): State<AppState>,
+    Query(q): Query<TimelineQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    let hour_detail = q.hour.unwrap_or(0) == 1;
+    let pq = PhotosQuery {
+        view: q.view,
+        folder: q.folder,
+        tree: q.tree,
+        search: q.search,
+        ..Default::default()
+    };
+    let (where_sql, params) = photo_where(&pq);
+    let ts = timeline_timestamp_expr();
+    let where_sql = format!("{where_sql} AND {ts} IS NOT NULL");
+    // 当天按小时分组时只拆今天；更早的数据仍按天返回，避免一次生成大量小时桶。
+    let bucket_expr = if hour_detail {
+        format!(
+            "CASE WHEN substr({ts}, 1, 10) = date('now', 'localtime') \
+             THEN substr({ts}, 1, 13) ELSE substr({ts}, 1, 10) END"
+        )
+    } else {
+        format!("substr({ts}, 1, 10)")
+    };
+    let conn = state.db.conn();
+    let sql = format!(
+        "SELECT {bucket_expr} AS bucket, COUNT(*) AS count
+         FROM media WHERE {where_sql}
+         GROUP BY bucket ORDER BY bucket DESC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(params), |r| {
+        Ok(json!({
+            "key": r.get::<_, String>(0)?,
+            "count": r.get::<_, i64>(1)?,
+        }))
+    })?;
+    let items: Vec<JsonValue> = rows.collect::<Result<Vec<_>, _>>()?;
+    let total: i64 = items
+        .iter()
+        .filter_map(|item| item.get("count").and_then(JsonValue::as_i64))
+        .sum();
+    let oldest = items
+        .last()
+        .and_then(|item| item.get("key"))
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+    let newest = items
+        .first()
+        .and_then(|item| item.get("key"))
+        .cloned()
+        .unwrap_or(JsonValue::Null);
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "oldest": oldest,
+        "newest": newest,
     })))
 }
 
@@ -777,8 +1047,9 @@ async fn archives(
     let mut params: Vec<SqlValue> = Vec::new();
     if let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         clauses.push("path LIKE ? ESCAPE '\\'".into());
+        // 路径分隔符需为 ESCAPE '\' 写成两个反斜杠；末尾的百分号仍是通配符。
         params.push(SqlValue::Text(format!(
-            "{}\\%",
+            "{}\\\\%",
             util::escape_like(folder.trim_end_matches(['\\', '/']))
         )));
     }
@@ -796,56 +1067,153 @@ async fn archives(
     } else {
         "ASC"
     };
-    let conn = state.db.conn();
-    let where_sql = clauses.join(" AND ");
-    let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM archives WHERE {}", where_sql),
-        params_from_iter(params.clone()),
-        |r| r.get(0),
-    )?;
-    let sql = format!(
-        "SELECT id, name, path, size, mtime, entry_count, image_count, fingerprint
-         FROM archives WHERE {} ORDER BY {} {}, id DESC",
-        where_sql, order, dir
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |r| {
-        let path: String = r.get(2)?;
-        let image_count: i64 = r.get(6)?;
-        let id: i64 = r.get(0)?;
-        Ok(json!({
-            "id": id,
-            "name": r.get::<_, String>(1)?,
-            "path": path,
-            "folder": Path::new(&path).parent().map(|p| util::path_string(p)).unwrap_or_default(),
-            "size": r.get::<_, i64>(3)?,
-            "mtime": r.get::<_, i64>(4)?,
-            "entry_count": r.get::<_, i64>(5)?,
-            "image_count": image_count,
-            "fingerprint": r.get::<_, String>(7)?,
-            "cover": if image_count > 0 { json!(format!("/api/archives/{}/cover", id)) } else { json!(null) },
-        }))
-    })?;
-    let items: Vec<JsonValue> = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(json!({"items": items, "total": total})))
+    let (total, archives) = {
+        let conn = state.db.conn();
+        let where_sql = clauses.join(" AND ");
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM archives WHERE {}", where_sql),
+            params_from_iter(params.clone()),
+            |r| r.get(0),
+        )?;
+        let sql = format!(
+            "SELECT id, name, path, size, mtime, entry_count, image_count, fingerprint, cover_entry, cover_checked_at,
+                    indexed_at IS NOT NULL
+             FROM archives WHERE {} ORDER BY {} {}, id DESC",
+            where_sql, order, dir
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |r| {
+            Ok(ArchiveFull {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                path: r.get(2)?,
+                size: r.get(3)?,
+                mtime: r.get(4)?,
+                entry_count: r.get(5)?,
+                image_count: r.get(6)?,
+                fingerprint: r.get(7)?,
+                cover_entry: r.get(8)?,
+                cover_checked_at: r.get(9)?,
+                indexed: r.get(10)?,
+            })
+        })?;
+        let archives = rows.collect::<Result<Vec<_>, _>>()?;
+        (total, archives)
+    };
+    let recent_archive_id = state.db.most_recent_archive_id();
+    let cover_version = {
+        let cfg = state.config();
+        format!("{}-{}", cfg.thumb_size, cfg.thumb_quality)
+    };
+    let items: Vec<JsonValue> = archives
+        .iter()
+        .map(|archive| {
+            let cache_ready = archive_cache::is_cached(&state, archive);
+            let progress = state.db.progress_for(archive.id);
+            let preview_entries: Vec<i64> = state
+                .db
+                .archive_entries(archive.id, true)
+                .into_iter()
+                .take(8)
+                .map(|entry| entry.index)
+                .collect();
+            json!({
+                "id": archive.id,
+                "name": archive.name,
+                "path": archive.path,
+                "folder": Path::new(&archive.path).parent().map(|p| util::path_string(p)).unwrap_or_default(),
+                "size": archive.size,
+                "mtime": archive.mtime,
+                "entry_count": archive.entry_count,
+                "image_count": archive.image_count,
+                "indexed": archive.indexed,
+                "fingerprint": archive.fingerprint,
+                "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", archive.id, cover_version)) } else { json!(null) },
+                "preview_entries": preview_entries,
+                "cache_ready": cache_ready,
+                "progress": progress.map(|(last_index, updated_at)| json!({
+                    "last_index": last_index,
+                    "updated_at": updated_at,
+                })),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "recent_archive_id": recent_archive_id,
+    })))
 }
 
 async fn archive_detail(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(mut archive) = state.db.archive_by_id(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
-    let entries = state.db.archive_entries(id, true);
-    let progress = state.db.progress_for(id);
-    state.db.touch_recent(&format!("archive:{}", id));
 
     let ext = Path::new(&archive.name)
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let supported = matches!(ext.as_str(), "zip" | "cbz");
+
+    // 扫描阶段不读取压缩包完整条目，只尝试靠前的第一张图做封面，并从中央
+    // 目录记录总条目数。用户真正打开预览时才在这里建立完整条目索引；完成后
+    // 后续请求直接复用。不能用 entry_count < 0 判断，因为扫描已经填过条目数。
+    if supported && !archive.indexed {
+        let state_for_index = state.clone();
+        let path = PathBuf::from(&archive.path);
+        let archive_id = archive.id;
+        let result = tokio::task::spawn_blocking(move || {
+            crate::scan::index_zip(&state_for_index, archive_id, &path)
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let detail = crate::scan::describe_zip_error(Path::new(&archive.path), &err);
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("压缩包索引失败：{}", detail),
+                ));
+            }
+            Err(err) => {
+                return Err(ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("压缩包索引任务失败：{}", err),
+                ));
+            }
+        }
+        let Some(fresh) = state.db.archive_by_id(id) else {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+        };
+        archive = fresh;
+    }
+
+    let entries = state.db.archive_entries(id, true);
+    let progress = state.db.progress_for(id);
+    state.db.touch_recent(&format!("archive:{}", id));
+
+    // 完整索引已建立，但图片仍未解压。打开详情时先把页面数据返回，
+    // 解压加入全局串行队列，前端轮询 /cache/status 显示排队或解压进度。
+    if supported && !entries.is_empty() && !archive_cache::is_cached(&state, &archive) {
+        archive_cache::enqueue_archive_cache(&state, &archive);
+    }
+
+    let info = archive_cache::cache_info(&state, &archive);
+    let cache_json = json!({
+        "ready": info.ready,
+        "path": util::path_string(&info.path),
+        "files": info.files,
+        "bytes": info.bytes,
+    });
+    let cache_progress = state.archive_progress_for(id);
+    let cache_error = cache_progress
+        .as_ref()
+        .and_then(|progress| progress.error.clone());
+
     let message = if !supported {
         "当前版本先支持 zip / cbz；rar / 7z 需要额外后端"
     } else if entries.is_empty() {
@@ -854,22 +1222,78 @@ async fn archive_detail(
         ""
     };
 
+    let favorite_indices: HashSet<i64> = state
+        .db
+        .favorite_archive_entry_indices(id)
+        .into_iter()
+        .collect();
+    let entries_json: Vec<JsonValue> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "index": entry.index,
+                "name": entry.name,
+                "size": entry.size,
+                "is_image": entry.is_image,
+                "width": entry.width,
+                "height": entry.height,
+                "taken_at": entry.taken_at,
+                "is_favorite": favorite_indices.contains(&entry.index),
+            })
+        })
+        .collect();
+
+    let cover_version = {
+        let cfg = state.config();
+        format!("{}-{}", cfg.thumb_size, cfg.thumb_quality)
+    };
     Ok(Json(json!({
         "id": archive.id,
         "name": archive.name,
         "path": archive.path,
+        "folder": Path::new(&archive.path).parent().map(|p| util::path_string(p)).unwrap_or_default(),
         "size": archive.size,
         "mtime": archive.mtime,
         "entry_count": archive.entry_count,
         "image_count": archive.image_count,
+        "indexed": archive.indexed,
         "fingerprint": archive.fingerprint,
-        "cover": if archive.image_count > 0 { json!(format!("/api/archives/{}/cover", id)) } else { json!(null) },
-        "entries": entries,
+        "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", id, cover_version)) } else { json!(null) },
+        "cache_ready": cache_json.get("ready").and_then(|v| v.as_bool()).unwrap_or(false),
+        "entries": entries_json,
+        "cache": cache_json,
+        "cache_progress": cache_progress,
+        "cache_error": cache_error,
         "progress": progress.map(|(last_index, updated_at)| json!({
             "last_index": last_index,
             "updated_at": updated_at,
         })),
         "message": message,
+    })))
+}
+
+async fn archive_cache_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    let Some(archive) = state.db.archive_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+    };
+    let info = archive_cache::cache_info(&state, &archive);
+    let progress = state.archive_progress_for(id);
+    let error = progress
+        .as_ref()
+        .and_then(|progress| progress.error.clone());
+    Ok(Json(json!({
+        "ready": info.ready,
+        "cache": {
+            "ready": info.ready,
+            "path": util::path_string(&info.path),
+            "files": info.files,
+            "bytes": info.bytes,
+        },
+        "progress": progress,
+        "error": error,
     })))
 }
 
@@ -879,46 +1303,105 @@ async fn archive_cover(State(state): State<AppState>, AxumPath(id): AxumPath<i64
     };
     let cover = archive
         .cover_entry
-        .or_else(|| state.db.archive_entries(id, true).first().map(|e| e.index));
+        .or_else(|| state.db.archive_entries(id, true).first().map(|e| e.index))
+        .filter(|idx| *idx >= 0);
     let Some(idx) = cover else {
         return (StatusCode::NOT_FOUND, "没有封面图").into_response();
     };
-    let Some(entry) = state.db.archive_entry(id, idx) else {
-        return (StatusCode::NOT_FOUND, "条目不存在").into_response();
+
+    // 优先使用扫描阶段或预览阶段生成的封面缓存；没有缓存时只读这一张图，
+    // 不会为了封面重新遍历整个压缩包。
+    let cached = thumbs::archive_cover_path(&state, &archive.fingerprint, idx);
+    let cover_path = if cached.is_file() {
+        Ok(cached)
+    } else {
+        let state_for_cover = state.clone();
+        let archive_path = archive.path.clone();
+        let fingerprint = archive.fingerprint.clone();
+        match tokio::task::spawn_blocking(move || {
+            thumbs::ensure_archive_cover(&state_for_cover, &archive_path, &fingerprint, idx)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => Err(anyhow::anyhow!(err.to_string())),
+        }
     };
-    let st = state.clone();
-    let path = archive.path.clone();
-    let fingerprint = archive.fingerprint.clone();
-    let name = entry.name.clone();
-    let _permit = state.archive_thumb_limit.acquire().await.ok();
-    let result = tokio::task::spawn_blocking(move || {
-        thumbs::ensure_archive_thumb(&st, id, &path, &fingerprint, idx, &name)
-    })
-    .await;
-    match result {
-        Ok(Ok(thumb)) => match tokio::fs::read(&thumb.path).await {
-            Ok(bytes) => {
-                let mut response = Response::new(Body::from(bytes));
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("private, max-age=86400"),
-                );
-                response
-            }
-            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-        },
-        Ok(Err(err)) => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+
+    if let Ok(path) = cover_path {
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            let mut response = Response::new(Body::from(bytes));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=86400"),
+            );
+            return response;
+        }
     }
+
+    // 旧索引没有封面缓存时，回退到直接读取该条目原图；仍然只读一张。
+    if let Some(entry) = state.db.archive_entry(id, idx) {
+        return serve_archive_entry(&state, &archive, &entry, false, "private, max-age=86400").await;
+    }
+    (StatusCode::NOT_FOUND, "封面暂不可用，打开压缩包后重试").into_response()
+}
+
+async fn serve_archive_entry(
+    state: &AppState,
+    archive: &ArchiveFull,
+    entry: &ArchiveEntryRow,
+    download: bool,
+    cache_control: &'static str,
+) -> Response {
+    let cached = archive_cache::entry_path(
+        &archive_cache::cache_dir(state, archive),
+        entry.idx,
+        &entry.name,
+    );
+    let bytes = match tokio::fs::read(&cached).await {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => {
+            let path = archive.path.clone();
+            let idx = entry.idx;
+            match tokio::task::spawn_blocking(move || thumbs::read_zip_entry(&path, idx)).await {
+                Ok(result) => result,
+                Err(err) => Err(anyhow::anyhow!(err.to_string())),
+            }
+        }
+    };
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(err) => return (StatusCode::NOT_FOUND, err.to_string()).into_response(),
+    };
+    let mime = mime_guess::from_path(&entry.name)
+        .first_or_octet_stream()
+        .to_string();
+    let mut response = Response::new(Body::from(bytes));
+    if let Ok(value) = HeaderValue::from_str(&mime) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    if download {
+        if let Ok(value) = HeaderValue::from_str(&util::content_disposition(&entry.name)) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_DISPOSITION, value);
+        }
+    }
+    response
 }
 
 async fn archive_entry_thumb(
     State(state): State<AppState>,
     AxumPath((id, idx)): AxumPath<(i64, i64)>,
 ) -> Response {
+    // 保留旧 URL 以免历史页面 404；新版本不再生成压缩包内页缩略图，
+    // 这里直接返回原图，前端网格使用 /file 做懒加载。
     let Some(archive) = state.db.archive_by_id(id) else {
         return (StatusCode::NOT_FOUND, "压缩包不存在").into_response();
     };
@@ -928,37 +1411,7 @@ async fn archive_entry_thumb(
     if !entry.is_image {
         return (StatusCode::NOT_FOUND, "不是图片条目").into_response();
     }
-    let key = thumbs::archive_thumb_key(&archive.fingerprint, idx, &entry.name);
-    let st = state.clone();
-    let path = archive.path.clone();
-    let fingerprint = archive.fingerprint.clone();
-    let name = entry.name.clone();
-    let _permit = state.archive_thumb_limit.acquire().await.ok();
-    let result = tokio::task::spawn_blocking(move || {
-        thumbs::ensure_archive_thumb(&st, id, &path, &fingerprint, idx, &name)
-    })
-    .await;
-    match result {
-        Ok(Ok(thumb)) => match tokio::fs::read(&thumb.path).await {
-            Ok(bytes) => {
-                let mut response = Response::new(Body::from(bytes));
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                );
-                if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", key)) {
-                    response.headers_mut().insert(header::ETAG, etag);
-                }
-                response
-            }
-            Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-        },
-        Ok(Err(err)) => (StatusCode::NOT_FOUND, err.to_string()).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
-    }
+    serve_archive_entry(&state, &archive, &entry, false, "private, max-age=3600").await
 }
 
 async fn archive_entry_file(
@@ -975,43 +1428,153 @@ async fn archive_entry_file(
     if !entry.is_image {
         return (StatusCode::NOT_FOUND, "不是图片条目").into_response();
     }
-    let path = archive.path.clone();
-    let name = entry.name.clone();
-    let result =
-        tokio::task::spawn_blocking(move || thumbs::read_zip_entry(&path, idx)).await;
-    let bytes = match result {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(err)) => return (StatusCode::NOT_FOUND, err.to_string()).into_response(),
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    serve_archive_entry(
+        &state,
+        &archive,
+        &entry,
+        q.dl.unwrap_or(0) == 1,
+        "private, max-age=3600",
+    )
+    .await
+}
+
+fn archive_item_key(archive_id: i64, idx: i64) -> String {
+    format!("archive:{}:{}", archive_id, idx)
+}
+
+fn remove_archive_favorite_copy(state: &AppState, path: &str) {
+    if let Some(item) = state.db.media_by_path(path) {
+        thumbs::drop_cache_for_key(state, &item.thumb_key);
+    }
+    let _ = state.db.remove_media_by_path(path);
+    let _ = state.db.remove_media_name_alias(path);
+    let _ = state.db.remove_favorite_original(path);
+    let _ = std::fs::remove_file(path);
+}
+
+async fn set_archive_entry_favorite(
+    State(state): State<AppState>,
+    AxumPath((id, idx)): AxumPath<(i64, i64)>,
+    Json(payload): Json<FavoritePayload>,
+) -> ApiResult<Json<JsonValue>> {
+    let Some(archive) = state.db.archive_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
-    let mime = mime_guess::from_path(&name)
-        .first_or_octet_stream()
-        .to_string();
-    let mut response = Response::new(Body::from(bytes));
-    if let Ok(value) = HeaderValue::from_str(&mime) {
-        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    let Some(entry) = state.db.archive_entry(id, idx) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "条目不存在"));
+    };
+    if !entry.is_image {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "只有图片可以收藏"));
     }
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
-    if q.dl.unwrap_or(0) == 1 {
-        let ascii: String = name
-            .chars()
-            .map(|c| if c.is_ascii() && c != '"' { c } else { '_' })
-            .collect();
-        let disp = format!(
-            "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-            ascii,
-            util::percent_encode(&name)
-        );
-        if let Ok(value) = HeaderValue::from_str(&disp) {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_DISPOSITION, value);
+
+    let key = archive_item_key(id, idx);
+    if !payload.favorite {
+        state.db.set_favorite(&key, false)?;
+        for copy_path in state.db.favorite_paths_for_original(&key) {
+            remove_archive_favorite_copy(&state, &copy_path);
         }
+        state.refresh_scan_counts();
+        return Ok(Json(json!({"ok": true, "favorite": false})));
     }
-    response
+    if state.db.is_favorite(&key) {
+        return Ok(Json(json!({"ok": true, "favorite": true})));
+    }
+
+    let cfg = state.config();
+    let folder = if cfg.favorite_dir.trim().is_empty() {
+        "收藏".to_string()
+    } else {
+        cfg.favorite_dir.clone()
+    };
+    let dir = cfg.path(&state.base, &folder);
+    let archive_path = archive.path.clone();
+    let entry_idx = entry.idx;
+    let display_name = Path::new(&entry.name)
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| util::file_name(Path::new(&entry.name)));
+    let favorite_name = display_name.clone();
+    let st = state.clone();
+    let copy = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
+        let bytes = thumbs::read_zip_entry(&archive_path, entry_idx)?;
+        std::fs::create_dir_all(&dir)?;
+        let dest = unique_target(&dir, &favorite_name);
+        std::fs::write(&dest, bytes)?;
+        let copy_path = util::path_string(&dest);
+        if let Err(err) = st.db.set_media_name_alias(&copy_path, &favorite_name) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(err);
+        }
+        if let Err(err) = scan::index_media_file(&st, &dest, "image", "favorite") {
+            let _ = st.db.remove_media_name_alias(&copy_path);
+            let _ = std::fs::remove_file(&dest);
+            return Err(err);
+        }
+        Ok(dest)
+    })
+    .await
+    .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+    .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+
+    let copy_path = util::path_string(&copy);
+    if let Err(err) = state.db.set_favorite(&key, true) {
+        remove_archive_favorite_copy(&state, &copy_path);
+        return Err(err.into());
+    }
+    if let Err(err) = state.db.set_favorite_original(&copy_path, &key) {
+        let _ = state.db.set_favorite(&key, false);
+        remove_archive_favorite_copy(&state, &copy_path);
+        return Err(err.into());
+    }
+    state.refresh_scan_counts();
+
+    Ok(Json(json!({
+        "ok": true,
+        "favorite": true,
+        "copy": copy_path,
+    })))
+}
+
+async fn delete_archive_item(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    let Some(archive) = state.db.archive_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+    };
+
+    let st = state.clone();
+    let cache_archive = archive.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        archive_cache::drop_archive_cache(&st, &cache_archive)
+    })
+    .await;
+
+    let mut trash: Option<String> = None;
+    let src = PathBuf::from(&archive.path);
+    if src.is_file() {
+        let cfg = state.config();
+        let folder = if cfg.trash_dir.trim().is_empty() {
+            "trash".to_string()
+        } else {
+            cfg.trash_dir.clone()
+        };
+        let dir = cfg.path(&state.base, &folder);
+        let name = archive.name.clone();
+        let moved = tokio::task::spawn_blocking(move || move_to_dir(&src, &dir, &name))
+            .await
+            .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+            .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+        trash = Some(util::path_string(&moved));
+    }
+
+    state.db.delete_archive(id)?;
+    state
+        .db
+        .remove_collection_items_prefix(&format!("archive:{}:", id))?;
+    state.refresh_scan_counts();
+    Ok(Json(json!({"ok": true, "trash": trash})))
 }
 
 async fn set_archive_progress(
@@ -1027,25 +1590,148 @@ async fn set_archive_progress(
     Ok(Json(json!({"ok": true, "last_index": payload.index.max(0)})))
 }
 
+fn ensure_cache_idle(state: &AppState) -> Result<(), ApiError> {
+    let busy = state
+        .scan
+        .lock()
+        .map(|status| status.running || status.queued > 0)
+        .unwrap_or(true);
+    if busy {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "扫描正在进行，请等扫描结束后再清理缓存",
+        ));
+    }
+    Ok(())
+}
+
+async fn archive_cache_drop(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
+    let Some(archive) = state.db.archive_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+    };
+    let st = state.clone();
+    let freed = tokio::task::spawn_blocking(move || archive_cache::drop_archive_cache(&st, &archive))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(json!({
+        "ok": true,
+        "freed_bytes": freed,
+    })))
+}
+
+/// 详情页读取失败或没有识别到图片时使用：删掉旧解压缓存和旧索引，
+/// 下一次打开详情会重新读取压缩包目录并建立索引、重新解压。
+async fn archive_reindex(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
+    let Some(archive) = state.db.archive_by_id(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+    };
+    if state
+        .archive_progress_for(id)
+        .is_some_and(|progress| progress.running || progress.queued)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "这个压缩包正在解压，请等待当前任务结束后再重新识别",
+        ));
+    }
+    // 避免旧排队任务在重置索引后继续写入缓存。
+    if let Ok(mut queue) = state.archive_cache_queue.lock() {
+        queue.retain(|queued| *queued != id);
+    }
+    if let Ok(mut progress) = state.archive_progress.lock() {
+        progress.remove(&id);
+    }
+
+    let st = state.clone();
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<u64> {
+        let freed = archive_cache::drop_archive_cache(&st, &archive)?;
+        st.db.reset_archive_index(id)?;
+        Ok(freed)
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let freed = result.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("重新识别压缩包失败：{e}"),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "freed_bytes": freed,
+    })))
+}
+
+async fn archive_cache_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
+    let st = state.clone();
+    let freed = tokio::task::spawn_blocking(move || archive_cache::clear_all(&st))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    Ok(Json(json!({"ok": true, "freed_bytes": freed})))
+}
+
 async fn media_thumb(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
 ) -> Response {
-    serve_thumb(state, id, false).await
+    serve_thumb(state, id, false, headers).await
 }
 
 async fn media_preview(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
+    headers: HeaderMap,
 ) -> Response {
-    serve_thumb(state, id, true).await
+    serve_thumb(state, id, true, headers).await
 }
 
-async fn serve_thumb(state: AppState, id: i64, preview: bool) -> Response {
+fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| {
+            value.split(',').any(|part| {
+                let part = part.trim();
+                part == "*" || part == etag || part.strip_prefix("W/") == Some(etag)
+            })
+        })
+        .unwrap_or(false)
+}
+
+async fn serve_thumb(state: AppState, id: i64, preview: bool, headers: HeaderMap) -> Response {
     let Some(item) = state.db.media_by_id(id) else {
         return (StatusCode::NOT_FOUND, "媒体不存在").into_response();
     };
     let kind = if preview { "preview" } else { "grid" };
+    // 缓存键只包含源文件信息；渲染参数必须单独进入 ETag，否则改了缩略图
+    // 宽度/预览宽度/JPEG 质量后，浏览器会继续用旧 ETag 命中旧图。
+    let render_spec = thumbs::render_spec(&state.config());
+    let etag = format!("\"{}-{}-{}\"", item.thumb_key, kind, render_spec);
+    let cache_control = HeaderValue::from_static("private, no-cache");
+    let etag_value = HeaderValue::from_str(&etag).ok();
+
+    if etag_matches(&headers, &etag) {
+        let mut response = Response::new(Body::empty());
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, cache_control);
+        if let Some(value) = etag_value {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+        return response;
+    }
+
     let st = state.clone();
     let item2 = item.clone();
     let result = tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, kind)).await;
@@ -1064,12 +1750,11 @@ async fn serve_thumb(state: AppState, id: i64, preview: bool) -> Response {
             response
                 .headers_mut()
                 .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
-            );
-            if let Ok(etag) = HeaderValue::from_str(&format!("\"{}\"", item.thumb_key)) {
-                response.headers_mut().insert(header::ETAG, etag);
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, cache_control);
+            if let Some(value) = etag_value {
+                response.headers_mut().insert(header::ETAG, value);
             }
             response
         }
@@ -1101,17 +1786,7 @@ async fn media_file(
         HeaderValue::from_static("private, max-age=3600"),
     );
     if q.dl.unwrap_or(0) == 1 {
-        let ascii: String = item
-            .name
-            .chars()
-            .map(|c| if c.is_ascii() && c != '"' { c } else { '_' })
-            .collect();
-        let disp = format!(
-            "attachment; filename=\"{}\"; filename*=UTF-8''{}",
-            ascii,
-            util::percent_encode(&item.name)
-        );
-        if let Ok(value) = HeaderValue::from_str(&disp) {
+        if let Ok(value) = HeaderValue::from_str(&util::content_disposition(&item.name)) {
             response
                 .headers_mut()
                 .insert(header::CONTENT_DISPOSITION, value);
@@ -1124,20 +1799,35 @@ fn media_item_key(path: &str) -> String {
     format!("media:{}", path)
 }
 
+fn favorite_original_key_for_copy(state: &AppState, item: &MediaFull) -> Option<String> {
+    if let Some(key) = state.db.favorite_original_key(&item.path) {
+        return Some(key);
+    }
+    let conn = state.db.conn();
+    conn.query_row(
+        "SELECT 'media:' || path FROM media
+         WHERE source != 'favorite' AND name = ?1
+         ORDER BY CASE WHEN path = ?2 THEN 0 ELSE 1 END, id
+         LIMIT 1",
+        rusqlite::params![item.name, item.path],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
 fn unique_target(dir: &Path, name: &str) -> PathBuf {
-    let name = Path::new(name)
-        .file_name()
-        .map(|v| v.to_string_lossy().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "image".to_string());
-    let first = dir.join(&name);
+    let safe = util::safe_file_name(name);
+    let first = dir.join(&safe);
     if !first.exists() {
         return first;
     }
-    let path = Path::new(&name);
+    let path = Path::new(&safe);
     let stem = path
         .file_stem()
         .map(|v| v.to_string_lossy().to_string())
+        .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "image".to_string());
     let ext = path
         .extension()
@@ -1182,14 +1872,30 @@ async fn set_media_favorite(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"));
     };
     if item.source == "favorite" {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "收藏目录里的文件不能再收藏",
-        ));
+        if payload.favorite {
+            return Ok(Json(json!({"ok": true, "favorite": true})));
+        }
+        if let Some(original_key) = favorite_original_key_for_copy(&state, &item) {
+            state.db.set_favorite(&original_key, false)?;
+        }
+        thumbs::drop_cache_for_key(&state, &item.thumb_key);
+        let _ = state.db.remove_favorite_original(&item.path);
+        let _ = state.db.remove_media_name_alias(&item.path);
+        let _ = state.db.remove_media_by_path(&item.path);
+        let _ = std::fs::remove_file(&item.path);
+        state.refresh_scan_counts();
+        return Ok(Json(json!({"ok": true, "favorite": false})));
     }
     let key = media_item_key(&item.path);
     if !payload.favorite {
         state.db.set_favorite(&key, false)?;
+        for copy_path in state.db.favorite_paths_for_original(&key) {
+            let _ = state.db.remove_media_name_alias(&copy_path);
+            let _ = state.db.remove_media_by_path(&copy_path);
+            let _ = state.db.remove_favorite_original(&copy_path);
+            let _ = std::fs::remove_file(&copy_path);
+        }
+        state.refresh_scan_counts();
         return Ok(Json(json!({"ok": true, "favorite": false})));
     }
     if state.db.is_favorite(&key) {
@@ -1211,10 +1917,46 @@ async fn set_media_favorite(
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if let Err(err) = state.db.set_favorite(&key, true) {
-        let _ = std::fs::remove_file(&copy);
+    let copy_path = util::path_string(&copy);
+    let display_name = item.name.clone();
+    if let Err(err) = state
+        .db
+        .set_media_name_alias(&copy_path, &display_name)
+        .and_then(|_| state.db.update_media_name_by_path(&copy_path, &display_name))
+    {
+        if copy_path != item.path {
+            let _ = std::fs::remove_file(&copy);
+        }
+        let _ = state.db.remove_media_name_alias(&copy_path);
         return Err(err.into());
     }
+    // 文件夹收藏和压缩包收藏一样，复制后立即进入媒体索引，收藏目录无需等下一次扫描。
+    if let Err(err) = scan::index_media_file(&state, &copy, &item.kind, "favorite") {
+        if copy_path != item.path {
+            let _ = std::fs::remove_file(&copy);
+        }
+        let _ = state.db.remove_media_name_alias(&copy_path);
+        let _ = state.db.remove_media_by_path(&copy_path);
+        return Err(err.into());
+    }
+    if let Err(err) = state.db.set_favorite(&key, true) {
+        if copy_path != item.path {
+            let _ = std::fs::remove_file(&copy);
+        }
+        let _ = state.db.remove_media_name_alias(&copy_path);
+        let _ = state.db.remove_media_by_path(&copy_path);
+        return Err(err.into());
+    }
+    if let Err(err) = state.db.set_favorite_original(&copy_path, &key) {
+        let _ = state.db.set_favorite(&key, false);
+        if copy_path != item.path {
+            let _ = std::fs::remove_file(&copy);
+        }
+        let _ = state.db.remove_media_name_alias(&copy_path);
+        let _ = state.db.remove_media_by_path(&copy_path);
+        return Err(err.into());
+    }
+    state.refresh_scan_counts();
     Ok(Json(json!({
         "ok": true,
         "favorite": true,
@@ -1256,13 +1998,206 @@ async fn delete_media_item(
     })))
 }
 
-async fn scan_start(State(state): State<AppState>) -> impl IntoResponse {
-    let started = scan::start_scan(&state);
-    Json(json!({"started": started, "status": scan::status(&state)}))
+#[derive(Debug, Deserialize, Default)]
+struct ScanStartPayload {
+    path: Option<String>,
+}
+
+async fn scan_start(
+    State(state): State<AppState>,
+    Json(payload): Json<ScanStartPayload>,
+) -> ApiResult<Json<JsonValue>> {
+    if let Some(path) = payload.path.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        if !Path::new(path).is_dir() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("扫描目录不存在：{path}"),
+            ));
+        }
+    }
+    let started = scan::start_scan(&state, payload.path);
+    if !started {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "扫描队列暂时不可用，请稍后重试",
+        ));
+    }
+    Ok(Json(json!({"started": true, "status": scan::status(&state)})))
 }
 
 async fn scan_status(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!(scan::status(&state)))
+}
+
+async fn migrate_preview(
+    State(state): State<AppState>,
+    Json(payload): Json<MigratePreviewPayload>,
+) -> ApiResult<Json<migrate::Preview>> {
+    let source = payload.source.trim();
+    if source.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请选择旧数据文件夹或数据库文件",
+        ));
+    }
+    let thumb_dir = payload
+        .thumb_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut preview = migrate::preview(Path::new(source), thumb_dir.as_deref())?;
+    preview.target_base = state.base.display().to_string();
+    if preview.databases.is_empty() {
+        let detail = preview
+            .notes
+            .first()
+            .map(|note| format!("；{note}"))
+            .unwrap_or_default();
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("没有找到可识别的旧数据库{detail}"),
+        ));
+    }
+    Ok(Json(preview))
+}
+
+async fn migrate_start(
+    State(state): State<AppState>,
+    Json(payload): Json<MigrateStartPayload>,
+) -> ApiResult<Json<migrate::Status>> {
+    let source = payload.source.trim();
+    if source.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "请选择旧数据文件夹或数据库文件",
+        ));
+    }
+    let path = PathBuf::from(source);
+    if !path.exists() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("旧数据路径不存在: {}", path.display()),
+        ));
+    }
+    let thumb_dir = payload
+        .thumb_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = thumb_dir.as_deref() {
+        if !dir.is_dir() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("旧缩略图目录不存在: {}", dir.display()),
+            ));
+        }
+    }
+    let target_base = payload
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|target| {
+            if target.is_absolute() {
+                target
+            } else {
+                state.base.as_ref().join(target)
+            }
+        })
+        .unwrap_or_else(|| state.base.as_ref().clone());
+    if target_base.exists() && !target_base.is_dir() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("目标位置不是文件夹: {}", target_base.display()),
+        ));
+    }
+    std::fs::create_dir_all(&target_base).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("创建目标目录失败 {}: {err}", target_base.display()),
+        )
+    })?;
+    {
+        let status = state.migrate.lock().unwrap();
+        if status.running {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "已有导入任务正在运行",
+            ));
+        }
+    }
+    let mut status = state.migrate.lock().unwrap();
+    *status = migrate::Status {
+        running: true,
+        phase: "准备".into(),
+        message: "正在准备导入…".into(),
+        source: source.to_string(),
+        target: target_base.display().to_string(),
+        started_at: Some(util::now_local_string()),
+        ..Default::default()
+    };
+    drop(status);
+
+    let refresh_current = target_base == *state.base.as_ref();
+    let options = migrate::Options {
+        source: path,
+        thumb_dir,
+        keep_missing: payload.keep_missing.unwrap_or(false),
+        move_thumbnails: payload.move_thumbnails.unwrap_or(true),
+        merge_scan_roots: !refresh_current,
+    };
+    let state_for_task = state.clone();
+    std::thread::spawn(move || {
+        let result = migrate::run(
+            &target_base,
+            &options,
+            &state_for_task.migrate,
+        );
+        let mut status = state_for_task.migrate.lock().unwrap();
+        status.running = false;
+        status.finished_at = Some(util::now_local_string());
+        match result {
+            Ok(stats) => {
+                status.phase = "完成".into();
+                status.message = format!(
+                    "新增 {} 条，已存在 {} 条，跳过不存在 {} 条，移动缩略图 {} 张{}{}。",
+                    stats.media_imported,
+                    stats.media_existing,
+                    stats.media_missing,
+                    stats.thumbs_moved,
+                    if stats.thumbs_failed > 0 {
+                        format!("，缩略图失败 {} 张", stats.thumbs_failed)
+                    } else {
+                        String::new()
+                    },
+                    if stats.notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("，{} 条提示", stats.notes.len())
+                    }
+                );
+                status.stats = stats;
+            }
+            Err(err) => {
+                status.phase = "失败".into();
+                status.error = Some(format!("{err:#}"));
+                status.message = "导入失败，请查看错误信息。".into();
+            }
+        }
+        drop(status);
+        if refresh_current {
+            state_for_task.refresh_scan_counts();
+        }
+    });
+
+    Ok(Json(state.migrate.lock().unwrap().clone()))
+}
+
+async fn migrate_status(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.migrate.lock().unwrap().clone())
 }
 
 fn settings_view(state: &AppState) -> SettingsView {
@@ -1280,16 +2215,37 @@ fn settings_view(state: &AppState) -> SettingsView {
     } else {
         cfg.zip_cache_dir.clone()
     };
+    let scan_root_options = cfg
+        .scan_roots
+        .iter()
+        .map(|root| {
+            let option = cfg.scan_options_for(Path::new(root));
+            ScanRootOption {
+                path: root.clone(),
+                photos: option.photos,
+                archives: option.archives,
+            }
+        })
+        .collect();
     SettingsView {
         host: cfg.host,
         port: cfg.port,
         scan_roots: cfg.scan_roots,
+        scan_root_options,
         scan_photos: cfg.scan_photos,
         scan_archives: cfg.scan_archives,
         page_size: cfg.page_size,
+        sort_key: cfg.sort_key,
+        sort_dir: cfg.sort_dir,
+        gallery_image_mode: cfg.gallery_image_mode,
+        image_layout: cfg.image_layout,
+        slideshow_interval_ms: cfg.slideshow_interval_ms,
+        slideshow_animation: cfg.slideshow_animation,
         thumb_size: cfg.thumb_size,
         preview_size: cfg.preview_size,
         thumb_quality: cfg.thumb_quality,
+        detail_show_original: cfg.detail_show_original,
+        scan_threads: cfg.scan_threads,
         thumb_cache_dir,
         zip_cache_dir,
         trash_dir: cfg.trash_dir,
@@ -1304,8 +2260,130 @@ fn settings_view(state: &AppState) -> SettingsView {
         autostart: cfg.autostart,
         close_to_tray: cfg.close_to_tray,
         start_minimized: cfg.start_minimized,
+        show_file_name: cfg.show_file_name,
+        show_file_size: cfg.show_file_size,
+        show_dimensions: cfg.show_dimensions,
+        show_taken_at: cfg.show_taken_at,
+        show_folder: cfg.show_folder,
+        lightbox_show_file_name: cfg.lightbox_show_file_name,
+        lightbox_show_file_size: cfg.lightbox_show_file_size,
+        lightbox_show_dimensions: cfg.lightbox_show_dimensions,
+        lightbox_show_taken_at: cfg.lightbox_show_taken_at,
+        lightbox_show_folder: cfg.lightbox_show_folder,
         version: state.version,
     }
+}
+
+async fn fs_list(
+    State(state): State<AppState>,
+    Query(query): Query<FsListQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    let cfg = state.config();
+    let raw = query.path.unwrap_or_default();
+    let requested = if raw.trim().is_empty() {
+        std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| state.base.as_ref().clone())
+    } else {
+        cfg.path(state.base.as_ref(), raw.trim())
+    };
+    if !requested.is_dir() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "目录不存在或无法访问",
+        ));
+    }
+    let path = requested;
+    let mut dirs: Vec<JsonValue> = Vec::new();
+    let reader = std::fs::read_dir(&path).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("无法读取目录: {}", err),
+        )
+    })?;
+    for entry in reader.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let child = entry.path();
+        dirs.push(json!({
+            "name": entry.file_name().to_string_lossy(),
+            "path": util::path_string(&child),
+        }));
+        if dirs.len() >= 1000 {
+            break;
+        }
+    }
+    dirs.sort_by(|a, b| {
+        let an = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let bn = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        an.to_lowercase().cmp(&bn.to_lowercase())
+    });
+
+    let mut roots: Vec<(String, String)> = Vec::new();
+    let mut add_root = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let value = util::path_string(&p);
+        if roots.iter().any(|(_, existing)| existing.eq_ignore_ascii_case(&value)) {
+            return;
+        }
+        let name = if value.len() == 3 && value.as_bytes()[1] == b':' {
+            value[..2].to_string()
+        } else {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| value.clone())
+        };
+        roots.push((name, value));
+    };
+    #[cfg(windows)]
+    {
+        for letter in ['C', 'D', 'E', 'F'] {
+            add_root(PathBuf::from(format!("{}:\\", letter)));
+        }
+        if let Some(root) = path.ancestors().last() {
+            add_root(root.to_path_buf());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        add_root(PathBuf::from("/"));
+        if let Some(root) = path.ancestors().last() {
+            add_root(root.to_path_buf());
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        add_root(home);
+    }
+    roots.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+    let root_json: Vec<JsonValue> = roots
+        .into_iter()
+        .map(|(name, path)| json!({ "name": name, "path": path }))
+        .collect();
+
+    Ok(Json(json!({
+        "path": util::path_string(&path),
+        "parent": path.parent().map(util::path_string),
+        "roots": root_json,
+        "dirs": dirs,
+    })))
+}
+
+fn same_scan_path(a: &str, b: &str) -> bool {
+    let left = a.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    let right = b.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
+    left == right
 }
 
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
@@ -1317,6 +2395,7 @@ async fn put_settings(
     Json(payload): Json<SettingsUpdate>,
 ) -> ApiResult<Json<JsonValue>> {
     let mut cfg = state.config();
+    let old_render_spec = thumbs::render_spec(&cfg);
     let old_host = cfg.host.clone();
     let old_port = cfg.port;
     let old_password = cfg.password.clone();
@@ -1367,8 +2446,87 @@ async fn put_settings(
     if let Some(v) = payload.scan_archives {
         cfg.scan_archives = v;
     }
+    let input_root_options = payload.scan_root_options.unwrap_or_default();
+    if !input_root_options.is_empty() {
+        for option in &input_root_options {
+            if !cfg
+                .scan_roots
+                .iter()
+                .any(|root| same_scan_path(root, &option.path))
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("扫描内容对应的目录不在扫描目录中: {}", option.path),
+                ));
+            }
+            if !option.photos && !option.archives {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "目录至少需要保留“照片/视频”或“压缩包”中的一项: {}",
+                        option.path
+                    ),
+                ));
+            }
+        }
+    }
+    let mut next_root_options = Vec::new();
+    for root in &cfg.scan_roots {
+        let supplied = input_root_options
+            .iter()
+            .find(|option| same_scan_path(root, &option.path));
+        let existing = cfg
+            .scan_root_options
+            .iter()
+            .find(|option| same_scan_path(root, &option.path));
+        next_root_options.push(ScanRootOption {
+            path: root.clone(),
+            photos: supplied
+                .map(|option| option.photos)
+                .or_else(|| existing.map(|option| option.photos))
+                .unwrap_or(cfg.scan_photos),
+            archives: supplied
+                .map(|option| option.archives)
+                .or_else(|| existing.map(|option| option.archives))
+                .unwrap_or(cfg.scan_archives),
+        });
+    }
+    cfg.scan_root_options = next_root_options;
     if let Some(v) = payload.page_size {
         cfg.page_size = v.clamp(10, 500);
+    }
+    if let Some(v) = payload.sort_key {
+        let value = v.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "mtime" | "name" | "size") {
+            cfg.sort_key = value;
+        }
+    }
+    if let Some(v) = payload.sort_dir {
+        let value = v.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "asc" | "desc") {
+            cfg.sort_dir = value;
+        }
+    }
+    if let Some(v) = payload.gallery_image_mode {
+        let value = v.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "thumb" | "original") {
+            cfg.gallery_image_mode = value;
+        }
+    }
+    if let Some(v) = payload.image_layout {
+        let value = v.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "masonry" | "crop" | "contain") {
+            cfg.image_layout = value;
+        }
+    }
+    if let Some(v) = payload.slideshow_interval_ms {
+        cfg.slideshow_interval_ms = v.clamp(300, 3_600_000);
+    }
+    if let Some(v) = payload.slideshow_animation {
+        let value = v.trim().to_ascii_lowercase();
+        if matches!(value.as_str(), "none" | "fade") {
+            cfg.slideshow_animation = value;
+        }
     }
     if let Some(v) = payload.thumb_size {
         cfg.thumb_size = v.clamp(240, 2048);
@@ -1378,6 +2536,12 @@ async fn put_settings(
     }
     if let Some(v) = payload.thumb_quality {
         cfg.thumb_quality = v.clamp(50, 95);
+    }
+    if let Some(v) = payload.detail_show_original {
+        cfg.detail_show_original = v;
+    }
+    if let Some(v) = payload.scan_threads {
+        cfg.scan_threads = v.clamp(1, 16);
     }
     if let Some(v) = payload.thumb_cache_dir {
         cfg.thumb_cache_dir = v.trim().to_string();
@@ -1411,17 +2575,75 @@ async fn put_settings(
     if let Some(v) = payload.start_minimized {
         cfg.start_minimized = v;
     }
+    if let Some(v) = payload.show_file_name {
+        cfg.show_file_name = v;
+    }
+    if let Some(v) = payload.show_file_size {
+        cfg.show_file_size = v;
+    }
+    if let Some(v) = payload.show_dimensions {
+        cfg.show_dimensions = v;
+    }
+    if let Some(v) = payload.show_taken_at {
+        cfg.show_taken_at = v;
+    }
+    if let Some(v) = payload.show_folder {
+        cfg.show_folder = v;
+    }
+    if let Some(v) = payload.lightbox_show_file_name {
+        cfg.lightbox_show_file_name = v;
+    }
+    if let Some(v) = payload.lightbox_show_file_size {
+        cfg.lightbox_show_file_size = v;
+    }
+    if let Some(v) = payload.lightbox_show_dimensions {
+        cfg.lightbox_show_dimensions = v;
+    }
+    if let Some(v) = payload.lightbox_show_taken_at {
+        cfg.lightbox_show_taken_at = v;
+    }
+    if let Some(v) = payload.lightbox_show_folder {
+        cfg.lightbox_show_folder = v;
+    }
 
     cfg.ensure_dirs(&state.base)?;
     cfg.save(&state.base)?;
     let detected = detect_ffmpeg(&cfg);
     *state.config.write().unwrap() = cfg.clone();
     *state.ffmpeg.write().unwrap() = detected;
+
+    let render_changed = old_render_spec != thumbs::render_spec(&cfg);
+    let mut thumb_cache_cleared = false;
+    let mut thumb_cache_error: Option<String> = None;
+    if render_changed {
+        let status = scan::status(&state);
+        let scan_busy = status.running || status.queued > 0 || status.phase == "queued";
+        if scan_busy {
+            thumb_cache_error =
+                Some("扫描正在进行，旧缩略图缓存会在下次整库扫描时自动清理".to_string());
+        } else {
+            let st = state.clone();
+            match tokio::task::spawn_blocking(move || thumbs::clear_image_cache(&st)).await {
+                Ok(Ok(_)) => {
+                    let _ = state
+                        .db
+                        .set_meta("thumb_render_spec", &thumbs::render_spec(&state.config()));
+                    thumb_cache_cleared = true;
+                }
+                Ok(Err(err)) => thumb_cache_error = Some(err.to_string()),
+                Err(err) => thumb_cache_error = Some(err.to_string()),
+            }
+        }
+    }
+
     let _ = (old_host, old_port, old_password);
     Ok(Json(json!({
         "ok": true,
         "restart_required": restart,
         "password_changed": password_changed,
+        "thumb_render_changed": render_changed,
+        "thumb_cache_cleared": thumb_cache_cleared,
+        "thumb_cache_error": thumb_cache_error,
         "settings": settings_view(&state),
     })))
 }
@@ -1473,25 +2695,108 @@ async fn ffmpeg_test(
 
 async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
     let st = state.clone();
-    let bytes = tokio::task::spawn_blocking(move || thumbs::cache_size_bytes(&st))
+    let total = tokio::task::spawn_blocking(move || thumbs::cache_size_bytes(&st))
         .await
         .unwrap_or(0);
+    let st = state.clone();
+    let archive = tokio::task::spawn_blocking(move || archive_cache::cache_size_bytes(&st))
+        .await
+        .unwrap_or(0);
+    let image = total.saturating_sub(archive);
     Json(json!({
-        "thumb_bytes": bytes,
-        "thumb_mb": (bytes as f64 / 1024.0 / 1024.0 * 10.0).round() / 10.0,
+        "thumb_bytes": total,
+        "thumb_mb": mb(total),
+        "image_bytes": image,
+        "image_mb": mb(image),
+        "archive_bytes": archive,
+        "archive_mb": mb(archive),
     }))
 }
 
+async fn server_info(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config();
+    let access = state.server_access();
+    let local_url = if access.local_url.is_empty() {
+        crate::local_url_for(&cfg.host, cfg.port)
+    } else {
+        access.local_url.clone()
+    };
+    let lan_url = access.lan_url.clone();
+    let access_url = if access.access_url.is_empty() {
+        lan_url.clone().unwrap_or_else(|| local_url.clone())
+    } else {
+        access.access_url.clone()
+    };
+    Json(json!({
+        "running": true,
+        "host": cfg.host,
+        "port": cfg.port,
+        "local_url": local_url,
+        "lan_url": lan_url,
+        "access_url": access_url,
+        "fallback_used": access.fallback_used,
+        "bound_hosts": access.bound_hosts,
+        "password_required": !cfg.password.is_empty(),
+        "version": state.version,
+    }))
+}
+
+fn mb(bytes: u64) -> f64 {
+    (bytes as f64 / 1024.0 / 1024.0 * 10.0).round() / 10.0
+}
+
 async fn cache_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
     let st = state.clone();
     let freed = tokio::task::spawn_blocking(move || thumbs::clear_cache(&st))
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let spec = thumbs::render_spec(&state.config());
+    let _ = state.db.set_meta("thumb_render_spec", &spec);
     Ok(Json(json!({"ok": true, "freed_bytes": freed})))
 }
 
+async fn cache_image_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
+    let st = state.clone();
+    let freed = tokio::task::spawn_blocking(move || thumbs::clear_image_cache(&st))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let spec = thumbs::render_spec(&state.config());
+    let _ = state.db.set_meta("thumb_render_spec", &spec);
+    Ok(Json(json!({"ok": true, "freed_bytes": freed})))
+}
+
+async fn cache_orphan_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
+    let st = state.clone();
+    let (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned) =
+        tokio::task::spawn_blocking(move || {
+            let (thumb_bytes, media_cleaned) = thumbs::drop_missing_source_caches(&st);
+            let (archive_bytes, archives_cleaned) =
+                archive_cache::drop_missing_source_caches(&st);
+            (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned)
+        })
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!({
+        "ok": true,
+        "freed_bytes": thumb_bytes + archive_bytes,
+        "thumb_bytes": thumb_bytes,
+        "archive_bytes": archive_bytes,
+        "media_cleaned": media_cleaned,
+        "archives_cleaned": archives_cleaned,
+    })))
+}
+
 async fn open_browser(State(state): State<AppState>) -> impl IntoResponse {
-    let url = format!("http://127.0.0.1:{}", state.config().port);
+    let cfg = state.config();
+    let access = state.server_access();
+    let url = if access.local_url.is_empty() {
+        crate::local_url_for(&cfg.host, cfg.port)
+    } else {
+        access.local_url
+    };
     crate::open_in_browser(&url);
     Json(json!({"ok": true, "url": url}))
 }

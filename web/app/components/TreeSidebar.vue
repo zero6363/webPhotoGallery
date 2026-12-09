@@ -1,5 +1,8 @@
 <script setup lang="ts">
+import type { TreeNode } from '~/composables/useTree'
+
 const props = defineProps<{ library: 'photos' | 'archives' }>()
+const emit = defineEmits<{ navigate: [] }>()
 const gallery = useGallery()
 const archives = useArchiveGallery()
 const { tree: nodes, loading: treeLoading, total: treeTotal, load } = useTree()
@@ -9,24 +12,34 @@ const activePath = computed(() =>
   props.library === 'photos' ? gallery.folder.value : archives.folder.value
 )
 const total = computed(() => treeTotal.value)
+const query = ref('')
+const searching = computed(() => Boolean(query.value.trim()))
+
+function filterNodes(list: TreeNode[]): TreeNode[] {
+  const needle = query.value.trim().toLowerCase()
+  if (!needle) return list
+  return list.flatMap((node) => {
+    const children = filterNodes(node.children)
+    if (node.name.toLowerCase().includes(needle)) return [node]
+    if (children.length) return [{ ...node, children }]
+    return []
+  })
+}
+
+const visibleNodes = computed(() => filterNodes(nodes.value))
 
 async function loadTree() {
-  await load(props.library, props.library === 'photos' ? gallery.view.value : 'all')
+  await load(props.library, 'all')
 }
 
 function select(path: string) {
   if (props.library === 'photos') gallery.setFolder(path)
   else archives.setFolder(path)
+  emit('navigate')
 }
 
 onMounted(loadTree)
 watch(() => props.library, loadTree)
-watch(
-  () => gallery.view.value,
-  () => {
-    if (props.library === 'photos') loadTree()
-  }
-)
 watch(() => scan.generation.value, loadTree)
 </script>
 
@@ -36,6 +49,14 @@ watch(() => scan.generation.value, loadTree)
       <span>{{ library === 'photos' ? '文件夹' : '压缩包目录' }}</span>
       <span class="sidebar-total">{{ total }}</span>
     </div>
+
+    <label class="tree-search">
+      <UIcon name="i-lucide-search" />
+      <input v-model="query" type="search" placeholder="筛选目录" aria-label="筛选目录" />
+      <button v-if="query" type="button" aria-label="清空目录筛选" @click="query = ''">
+        <UIcon name="i-lucide-x" />
+      </button>
+    </label>
 
     <button
       type="button"
@@ -53,14 +74,18 @@ watch(() => scan.generation.value, loadTree)
 
     <div class="tree-scroll">
       <TreeNodeItem
-        v-for="node in nodes"
+        v-for="node in visibleNodes"
         :key="node.path"
         :node="node"
         :level="0"
         :active-path="activePath"
+        :force-expanded="searching"
         @select="select"
       />
-      <p v-if="!treeLoading && !nodes.length" class="tree-empty">
+      <p v-if="!treeLoading && query.trim() && !visibleNodes.length" class="tree-empty">
+        没有匹配的目录
+      </p>
+      <p v-else-if="!treeLoading && !nodes.length" class="tree-empty">
         还没有扫描到内容
       </p>
     </div>

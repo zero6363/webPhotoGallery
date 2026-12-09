@@ -4,7 +4,8 @@ use axum::http::HeaderMap;
 
 pub const COOKIE_NAME: &str = "gallery_auth";
 pub const CLIENT_TOKEN_HEADER: &str = "x-gallery-client";
-const SESSION_DAYS: i64 = 30;
+/// 浏览器密码会话：默认 24 小时，活跃请求会滚动续期。
+const SESSION_SECONDS: i64 = 24 * 60 * 60;
 
 pub fn auth_key(db: &Db, password: &str) -> String {
     let secret = db.get_meta("db_secret").unwrap_or_default();
@@ -12,7 +13,7 @@ pub fn auth_key(db: &Db, password: &str) -> String {
 }
 
 pub fn make_token(key: &str) -> String {
-    let exp = crate::util::now_unix() + SESSION_DAYS * 86400;
+    let exp = crate::util::now_unix() + SESSION_SECONDS;
     let payload = format!("v1.{}", exp);
     let sig = hmac_sha256_hex(key, &payload);
     format!("{}.{}", payload, sig)
@@ -86,7 +87,7 @@ pub fn set_cookie_header(key: &str) -> String {
         "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
         COOKIE_NAME,
         make_token(key),
-        SESSION_DAYS * 86400
+        SESSION_SECONDS
     )
 }
 

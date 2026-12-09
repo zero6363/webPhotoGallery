@@ -1,0 +1,91 @@
+<script setup lang="ts">
+import type { ArchiveEntry } from '~/composables/useArchiveGallery'
+
+const props = withDefaults(
+  defineProps<{
+    archiveId: number
+    entry: ArchiveEntry
+    showName?: boolean
+    showSize?: boolean
+    showDimensions?: boolean
+  }>(),
+  {
+    showName: true,
+    showSize: true,
+    showDimensions: true
+  }
+)
+
+defineEmits<{ open: [] }>()
+
+const loaded = ref(false)
+const failed = ref(false)
+const naturalRatio = ref<number | null>(null)
+const gallery = useGallery()
+const { frameStyleFor } = useImageLayout()
+
+const displayName = computed(() => props.entry.name)
+const ratio = computed(() => {
+  if (naturalRatio.value) return naturalRatio.value
+  if (props.entry.width > 0 && props.entry.height > 0) {
+    return props.entry.width / props.entry.height
+  }
+  return 4 / 3
+})
+const frameStyle = computed(() => frameStyleFor(ratio.value))
+function onImageLoad(event: Event) {
+  const image = event.target as HTMLImageElement
+  if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+    naturalRatio.value = image.naturalWidth / image.naturalHeight
+  }
+  loaded.value = true
+}
+const src = computed(
+  () => `/api/archives/${props.archiveId}/entries/${props.entry.index}/file`
+)
+const meta = computed(() => {
+  const bits: string[] = []
+  if (props.showSize) bits.push(formatBytes(props.entry.size))
+  if (props.showDimensions && props.entry.width && props.entry.height) {
+    bits.push(`${props.entry.width}×${props.entry.height}`)
+  }
+  return bits.join(' · ')
+})
+const hasInfo = computed(
+  () => props.showName || Boolean(meta.value)
+)
+</script>
+
+<template>
+  <button
+    type="button"
+    class="photo-card archive-photo-card"
+    :title="entry.name"
+    :aria-label="`查看 ${displayName} 详情`"
+    @click="$emit('open')"
+  >
+    <div class="photo-frame" :style="frameStyle">
+      <div v-if="!loaded && !failed" class="photo-skeleton" />
+      <img
+        v-if="!failed"
+        :src="src"
+        :alt="entry.name"
+        loading="lazy"
+        decoding="async"
+        class="photo-img"
+        :class="{ 'is-loaded': loaded }"
+        @load="onImageLoad"
+        @error="failed = true"
+      />
+      <div v-else class="photo-fallback">
+        <UIcon name="i-lucide-image-off" />
+        <span>无法预览</span>
+      </div>
+    </div>
+
+    <div v-if="hasInfo" class="photo-info">
+      <span v-if="showName" class="photo-name" :title="entry.name">{{ displayName }}</span>
+      <span v-if="meta" class="photo-sub">{{ meta }}</span>
+    </div>
+  </button>
+</template>

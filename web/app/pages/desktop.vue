@@ -1,6 +1,6 @@
 <script setup lang="ts">
 definePageMeta({ layout: 'client' })
-useHead({ title: '客户端设置 · 光影库' })
+useHead({ title: '客户端设置 · 相屿' })
 
 const colorMode = useColorMode()
 const isDark = computed(() => colorMode.value !== 'light')
@@ -14,9 +14,9 @@ function toggleTheme() {
   <div class="client-shell">
     <header class="client-topbar">
       <div class="brand">
-        <span class="brand-mark"><UIcon name="i-lucide-aperture" /></span>
+        <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-text">
-          <strong>光影库</strong>
+          <strong>相屿</strong>
           <small>DESKTOP SETTINGS</small>
         </span>
       </div>

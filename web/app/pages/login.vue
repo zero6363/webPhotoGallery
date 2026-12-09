@@ -1,22 +1,29 @@
 <script setup lang="ts">
 definePageMeta({ layout: 'blank' })
-useHead({ title: '登录 · 光影库' })
+useHead({ title: '登录 · 相屿' })
 
 const auth = useAuth()
 const route = useRoute()
-const colorMode = useColorMode()
-const isDark = computed(() => colorMode.value !== 'light')
 const password = ref('')
 const show = ref(false)
 const submitting = ref(false)
 
-function toggleTheme() {
-  colorMode.preference = isDark.value ? 'light' : 'dark'
+async function redirectIfNoPassword() {
+  await auth.refresh()
+  if (auth.checked.value && (!auth.required.value || auth.authed.value)) {
+    await navigateTo(targetAfterLogin(), { replace: true })
+  }
 }
+
+onMounted(redirectIfNoPassword)
 
 function targetAfterLogin() {
   const redirect = route.query.redirect
-  if (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')) return redirect
+  if (typeof redirect === 'string' && redirect.startsWith('/') && !redirect.startsWith('//')) {
+    const [pathname] = redirect.split('?')
+    const normalized = (pathname || '/').replace(/\/+$/, '') || '/'
+    if (normalized !== '/login') return redirect
+  }
   return '/'
 }
 
@@ -36,16 +43,19 @@ async function submit() {
 
 <template>
   <div class="login-page">
-    <UTooltip :text="isDark ? '切换到浅色主题' : '切换到深色主题'">
-      <button class="icon-btn login-theme" type="button" :aria-label="isDark ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
-        <UIcon :name="isDark ? 'i-lucide-sun' : 'i-lucide-moon'" />
-      </button>
-    </UTooltip>
+    <div class="login-theme">
+      <ThemeSwitch />
+    </div>
     <form class="login-card" @submit.prevent="submit">
-      <div class="login-logo">
-        <UIcon name="i-lucide-aperture" />
+      <div class="login-logo" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none">
+          <circle cx="16" cy="7.4" r="1.7" fill="currentColor" />
+          <path d="M5.8 22.3c3.3-1.5 6.7-2.2 10.2-2.2s6.9.7 10.2 2.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          <path d="M8.9 18.1c1.3-3.6 3.9-6.4 7.1-6.4s5.8 2.8 7.1 6.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+          <path d="M10.8 25.1c1.7-.6 3.4-.9 5.2-.9s3.5.3 5.2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".72" />
+        </svg>
       </div>
-      <h1 class="login-title">光影库</h1>
+      <h1 class="login-title">相屿</h1>
       <p class="login-hint">输入访问密码，继续浏览本地图库</p>
 
       <label class="login-field">
@@ -62,10 +72,12 @@ async function submit() {
         </button>
       </label>
 
-      <p v-if="auth.error" class="login-error">{{ auth.error }}</p>
+      <p v-if="auth.error" class="login-error" role="alert" aria-live="assertive">{{ auth.error }}</p>
+      <p v-else-if="!password" class="login-empty">输入访问密码后即可进入本机图库</p>
 
       <button type="submit" class="login-submit" :disabled="!password || submitting">
-        <UIcon v-if="submitting" name="i-lucide-loader-circle" class="animate-spin" />
+        <UIcon v-if="!password && !submitting" name="i-lucide-lock" />
+        <UIcon v-else-if="submitting" name="i-lucide-loader-circle" class="animate-spin" />
         <span>{{ submitting ? '正在验证…' : '进入图库' }}</span>
       </button>
 

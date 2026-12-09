@@ -3,13 +3,14 @@ const props = defineProps<{
   node: TreeNode
   level: number
   activePath: string
+  forceExpanded?: boolean
 }>()
 
 const emit = defineEmits<{ select: [path: string] }>()
 const tree = useTree()
 
 const hasChildren = computed(() => props.node.children.length > 0)
-const expanded = computed(() => tree.isExpanded(props.node.path))
+const expanded = computed(() => Boolean(props.forceExpanded) || tree.isExpanded(props.node.path))
 const active = computed(() => props.activePath === props.node.path)
 </script>
 
@@ -25,6 +26,8 @@ const active = computed(() => props.activePath === props.node.path)
         v-if="hasChildren"
         class="tree-chevron"
         type="button"
+        :aria-label="`${expanded ? '折叠' : '展开'} ${node.name}`"
+        :aria-expanded="expanded"
         @click.stop="tree.toggle(node.path)"
       >
         <UIcon :name="expanded ? 'i-lucide-chevron-down' : 'i-lucide-chevron-right'" />
@@ -41,6 +44,7 @@ const active = computed(() => props.activePath === props.node.path)
         :node="child"
         :level="level + 1"
         :active-path="activePath"
+        :force-expanded="forceExpanded"
         @select="emit('select', $event)"
       />
     </div>

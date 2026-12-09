@@ -1,5 +1,5 @@
 <script setup lang="ts">
-useHead({ title: '设置 · 光影库' })
+useHead({ title: '设置 · 相屿' })
 </script>
 
 <template>

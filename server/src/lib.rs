@@ -1,19 +1,23 @@
 pub mod api;
+pub mod archive_cache;
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod filehash;
 #[cfg(windows)]
 pub mod heic;
 pub mod media;
+pub mod migrate;
 pub mod scan;
 pub mod state;
 pub mod thumbs;
 pub mod util;
+pub(crate) mod zip_read;
 
 use anyhow::{Context, Result};
 use config::Config;
-use state::AppState;
-use std::net::{SocketAddr, TcpListener};
+use state::{AppState, ServerAccess};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, ToSocketAddrs};
 use std::path::PathBuf;
 
 pub struct StartOptions {
@@ -26,8 +30,20 @@ pub struct RunningServer {
     pub base: PathBuf,
     pub config: Config,
     pub state: AppState,
-    pub listener: TcpListener,
+    pub listeners: Vec<TcpListener>,
     pub addr: SocketAddr,
+    pub local_url_text: String,
+    pub lan_url_text: Option<String>,
+    pub fallback_used: bool,
+}
+
+struct BoundServer {
+    listeners: Vec<TcpListener>,
+    primary_addr: SocketAddr,
+    local_url: String,
+    lan_url: Option<String>,
+    fallback_used: bool,
+    bound_hosts: Vec<String>,
 }
 
 impl RunningServer {
@@ -39,43 +55,78 @@ impl RunningServer {
             cfg.port = port;
         }
         let state = AppState::new(options.base.clone(), cfg.clone())?;
-        let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
-            .parse()
-            .with_context(|| format!("无效的监听地址: {}:{}", cfg.host, cfg.port))?;
-        let listener = TcpListener::bind(addr)
-            .with_context(|| format!("端口被占用或无权限监听: {}", addr))?;
-        listener.set_nonblocking(true)?;
+        // 缩略图缓存按渲染参数分版本。启动时先对齐一次，覆盖旧版本升级、
+        // 手工拷贝缓存目录等“数据库标记已更新但磁盘仍是旧图”的情况。
+        let render_spec = thumbs::render_spec(&cfg);
+        if thumbs::cache_render_spec(&state).as_deref() != Some(render_spec.as_str()) {
+            match thumbs::clear_image_cache(&state) {
+                Ok(freed) => {
+                    let _ = state.db.set_meta("thumb_render_spec", &render_spec);
+                    if freed > 0 {
+                        println!("已清理旧版本缩略图缓存（{} 字节）", freed);
+                    }
+                }
+                Err(err) => eprintln!("警告: 清理旧缩略图缓存失败（{err}），将继续使用现有缓存"),
+            }
+        }
+        let bound = bind_server(&cfg.host, cfg.port)?;
+        state.set_server_access(ServerAccess {
+            local_url: bound.local_url.clone(),
+            lan_url: bound.lan_url.clone(),
+            access_url: bound
+                .lan_url
+                .clone()
+                .unwrap_or_else(|| bound.local_url.clone()),
+            fallback_used: bound.fallback_used,
+            bound_hosts: bound.bound_hosts.clone(),
+        });
         Ok(Self {
             base: options.base,
             config: cfg,
             state,
-            listener,
-            addr,
+            listeners: bound.listeners,
+            addr: bound.primary_addr,
+            local_url_text: bound.local_url,
+            lan_url_text: bound.lan_url,
+            fallback_used: bound.fallback_used,
         })
     }
 
     pub fn local_url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.config.port)
+        self.local_url_text.clone()
     }
 
     pub fn lan_url(&self) -> Option<String> {
-        local_ip().map(|ip| format!("http://{}:{}", ip, self.config.port))
+        self.lan_url_text.clone()
     }
 
     pub async fn serve(self, open_browser: bool) -> Result<()> {
         let state = self.state;
         let base = self.base;
         let config = self.config;
-        let local_url = format!("http://127.0.0.1:{}", config.port);
-        let lan_url = local_ip().map(|ip| format!("http://{}:{}", ip, config.port));
+        let listeners = self.listeners;
+        let local_url = self.local_url_text;
+        let lan_url = self.lan_url_text;
+        let fallback_used = self.fallback_used;
         let app = api::router(state.clone());
-        let listener = tokio::net::TcpListener::from_std(self.listener)
-            .context("转换为异步监听器失败")?;
+        let mut tokio_listeners = Vec::with_capacity(listeners.len());
+        for listener in listeners {
+            tokio_listeners.push(
+                tokio::net::TcpListener::from_std(listener)
+                    .context("转换为异步监听器失败")?,
+            );
+        }
 
         println!("gallery-server {} 已启动", state.version);
         println!("本机访问: {}", local_url);
         if let Some(url) = lan_url {
             println!("局域网访问: {}", url);
+        }
+        if fallback_used {
+            eprintln!(
+                "提示: 已保留回环保底，请检查配置中的监听地址 {}:{}",
+                config.host, config.port
+            );
         }
         println!("数据目录: {}", base.display());
         if !config.password.is_empty() {
@@ -90,10 +141,22 @@ impl RunningServer {
             });
         }
 
-        axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await
-            .context("HTTP 服务异常退出")?;
+        let mut tasks = tokio::task::JoinSet::new();
+        for listener in tokio_listeners {
+            let app = app.clone();
+            tasks.spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err).context("HTTP 服务异常退出"),
+                Err(err) => return Err(err).context("HTTP 服务任务异常退出"),
+            }
+        }
         Ok(())
     }
 }
@@ -104,10 +167,206 @@ pub async fn run(options: StartOptions) -> Result<()> {
     server.serve(open_browser).await
 }
 
+fn bind_server(host: &str, port: u16) -> Result<BoundServer> {
+    let raw_host = host.trim();
+    let host = bare_host(raw_host);
+
+    if raw_host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        let listener = bind_listener(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))?;
+        return build_bound(
+            vec![listener],
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            loopback_url(port),
+            None,
+            false,
+        );
+    }
+
+    if host == "0.0.0.0" {
+        let addr = SocketAddr::from(([0, 0, 0, 0], port));
+        let listener = bind_listener(addr)?;
+        let lan_url = local_ip().map(|ip| format!("http://{}:{}", ip, port));
+        return build_bound(vec![listener], addr, loopback_url(port), lan_url, false);
+    }
+
+    if host == "::" {
+        let addr = SocketAddr::from(([0u16; 8], port));
+        let listener = bind_listener(addr)?;
+        let mut listeners = vec![listener];
+        // Windows 上 IPv6 监听可能是 v6-only，额外补一个 IPv4 回环。
+        // 双栈监听时这个绑定会失败，回环已由 [::] 覆盖，忽略即可。
+        if let Ok(loopback) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            let _ = loopback.set_nonblocking(true);
+            listeners.push(loopback);
+        }
+        let lan_url = local_ip().map(|ip| format!("http://{}:{}", ip, port));
+        return build_bound(listeners, addr, loopback_url(port), lan_url, false);
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_loopback() {
+            match bind_listener(SocketAddr::new(ip, port)) {
+                Ok(listener) => {
+                    return build_bound(
+                        vec![listener],
+                        SocketAddr::new(ip, port),
+                        display_url(host, port),
+                        None,
+                        false,
+                    );
+                }
+                Err(err) if ip.is_ipv6() => {
+                    eprintln!("警告: IPv6 回环地址无法监听（{err:#}），改用 127.0.0.1");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let loopback = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).ok();
+    let mut configured = None;
+    let mut configured_error = None;
+    for addr in resolve_host(host, port) {
+        match bind_listener(addr) {
+            Ok(listener) => {
+                configured = Some((listener, addr));
+                break;
+            }
+            Err(err) => configured_error = Some(err),
+        }
+    }
+
+    match (loopback, configured) {
+        (Some(loopback), Some((listener, addr))) => {
+            let _ = loopback.set_nonblocking(true);
+            build_bound(
+                vec![loopback, listener],
+                addr,
+                loopback_url(port),
+                Some(display_url(raw_host, port)),
+                false,
+            )
+        }
+        (Some(loopback), None) => {
+            let _ = loopback.set_nonblocking(true);
+            let reason = configured_error
+                .map(|err| format!("{err:#}"))
+                .unwrap_or_else(|| "地址无法解析".to_string());
+            eprintln!("警告: 监听地址 {raw_host}:{port} 不可用（{reason}），保留 127.0.0.1 回环");
+            build_bound(
+                vec![loopback],
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                loopback_url(port),
+                None,
+                true,
+            )
+        }
+        (None, Some((listener, addr))) => {
+            eprintln!("警告: 127.0.0.1:{port} 无法绑定，仅使用 {addr}");
+            build_bound(
+                vec![listener],
+                addr,
+                display_url(raw_host, port),
+                Some(display_url(raw_host, port)),
+                false,
+            )
+        }
+        (None, None) => {
+            let reason = configured_error
+                .map(|err| format!("{err:#}"))
+                .unwrap_or_else(|| "地址无法解析".to_string());
+            Err(anyhow::anyhow!(
+                "无法绑定监听地址 {raw_host}:{port}：{reason}；127.0.0.1 回环也不可用"
+            ))
+        }
+    }
+}
+
+fn bind_listener(addr: SocketAddr) -> Result<TcpListener> {
+    let listener = TcpListener::bind(addr).with_context(|| format!("无法监听 {addr}"))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn build_bound(
+    listeners: Vec<TcpListener>,
+    primary_addr: SocketAddr,
+    local_url: String,
+    lan_url: Option<String>,
+    fallback_used: bool,
+) -> Result<BoundServer> {
+    let mut bound_hosts = Vec::with_capacity(listeners.len());
+    for listener in &listeners {
+        bound_hosts.push(listener.local_addr()?.to_string());
+    }
+    Ok(BoundServer {
+        listeners,
+        primary_addr,
+        local_url,
+        lan_url,
+        fallback_used,
+        bound_hosts,
+    })
+}
+
+fn resolve_host(host: &str, port: u16) -> Vec<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![SocketAddr::new(ip, port)];
+    }
+    (host, port)
+        .to_socket_addrs()
+        .map(|addrs| addrs.collect())
+        .unwrap_or_default()
+}
+
+fn bare_host(host: &str) -> &str {
+    let host = host.trim();
+    if host.len() >= 2 && host.starts_with('[') && host.ends_with(']') {
+        &host[1..host.len() - 1]
+    } else {
+        host
+    }
+}
+
+fn loopback_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}")
+}
+
+fn display_url(host: &str, port: u16) -> String {
+    let host = bare_host(host);
+    if host.contains(':') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
 pub fn local_ip() -> Option<String> {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+/// 本机客户端应访问的地址。
+///
+/// 监听地址可能被设置为某一块具体的网卡地址，此时只访问 127.0.0.1
+/// 会被系统拒绝连接；桌面端应跟随实际监听地址。通配地址仍然回落到
+/// 回环地址，IPv6 字面量会自动补上方括号。
+pub fn local_url_for(host: &str, port: u16) -> String {
+    let host = host.trim();
+    let local_host = if host.is_empty()
+        || host == "0.0.0.0"
+        || host == "::"
+        || host == "[::]"
+        || host.eq_ignore_ascii_case("localhost")
+    {
+        "127.0.0.1".to_string()
+    } else if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    format!("http://{}:{}", local_host, port)
 }
 
 pub fn open_in_browser(url: &str) {
@@ -144,4 +403,47 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     println!("\n正在退出…");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bind_server, local_url_for};
+    use std::net::TcpListener;
+
+    #[test]
+    fn invalid_listen_host_falls_back_to_loopback() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let bound = bind_server("203.0.113.55", port).unwrap();
+        assert!(bound.fallback_used);
+        assert!(bound.lan_url.is_none());
+        assert_eq!(bound.local_url, format!("http://127.0.0.1:{port}"));
+        assert_eq!(bound.bound_hosts, vec![format!("127.0.0.1:{port}")]);
+    }
+
+    #[test]
+    fn local_url_follows_concrete_listen_address() {
+        assert_eq!(
+            local_url_for("192.168.1.23", 55000),
+            "http://192.168.1.23:55000"
+        );
+        assert_eq!(local_url_for("10.0.0.8", 8080), "http://10.0.0.8:8080");
+    }
+
+    #[test]
+    fn local_url_uses_loopback_for_wildcards() {
+        assert_eq!(local_url_for("0.0.0.0", 55000), "http://127.0.0.1:55000");
+        assert_eq!(local_url_for("::", 55000), "http://127.0.0.1:55000");
+        assert_eq!(local_url_for("[::]", 55000), "http://127.0.0.1:55000");
+        assert_eq!(local_url_for("localhost", 55000), "http://127.0.0.1:55000");
+        assert_eq!(local_url_for("127.0.0.1", 55000), "http://127.0.0.1:55000");
+    }
+
+    #[test]
+    fn local_url_brackets_ipv6_literals() {
+        assert_eq!(local_url_for("::1", 55000), "http://[::1]:55000");
+        assert_eq!(local_url_for("[::1]", 55000), "http://[::1]:55000");
+    }
 }

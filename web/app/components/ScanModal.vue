@@ -1,31 +1,75 @@
 <script setup lang="ts">
 const { open, status, start } = useScan()
+const gallery = useGallery()
+
+onMounted(() => {
+  gallery.ensureConfig()
+})
 
 const percent = computed(() => {
-  if (!status.value.total) return status.value.running ? 4 : 0
+  if (!status.value.total) return status.value.phase === 'done' ? 100 : status.value.running ? 4 : 0
   return Math.min(100, Math.round((status.value.done / status.value.total) * 100))
 })
 
 const finished = computed(() => !status.value.running && status.value.phase === 'done')
 const failed = computed(() => status.value.phase === 'error')
+const hasFfmpeg = computed(() => gallery.clientConfig.value.has_ffmpeg)
+const videoThumbWarning = computed(
+  () => status.value.videos > 0 && !hasFfmpeg.value
+)
+const showThumbProgress = computed(
+  () => status.value.thumb_total > 0
+)
+const thumbSkippedNote = computed(
+  () => status.value.thumb_skipped && status.value.images > 0
+)
+const pendingCount = computed(() => Math.max(0, status.value.queued || 0))
+const scanBusy = computed(
+  () =>
+    status.value.running ||
+    status.value.queued > 0 ||
+    status.value.phase === 'queued'
+)
+
+function formatMs(ms: number) {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 ms'
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  return `${(ms / 1000).toFixed(ms >= 10_000 ? 1 : 2)} s`
+}
 
 const phaseText = computed(() => {
   if (status.value.running) {
     if (status.value.phase === 'collect') return '正在收集文件'
-    if (status.value.phase === 'process') return '正在生成缩略图'
+    if (status.value.phase === 'process') {
+      return status.value.scan_threads > 1
+        ? `正在读取媒体信息并建立索引（${status.value.scan_threads} 线程）`
+        : '正在读取媒体信息并建立索引'
+    }
+    if (status.value.phase === 'cleanup') return '正在清理失效索引'
     return '正在扫描'
   }
   if (failed.value) return '扫描失败'
   if (finished.value) return '扫描完成'
+  if (pendingCount.value > 0 || status.value.phase === 'queued') return '已加入扫描队列'
   return '准备就绪'
 })
+
+const scopeText = computed(() => status.value.scope || '整个图库')
 </script>
 
 <template>
   <UModal
     v-model:open="open"
     :dismissible="true"
-    :ui="{ content: 'max-w-lg' }"
+    :ui="{
+      overlay: 'scan-modal-overlay',
+      content: 'scan-modal-content max-w-lg',
+      header: 'scan-modal-header',
+      title: 'scan-modal-title',
+      body: 'scan-modal-body',
+      footer: 'scan-modal-footer',
+      close: 'scan-modal-close'
+    }"
     title="扫描图库"
   >
     <template #body>
@@ -39,40 +83,105 @@ const phaseText = computed(() => {
 
         <div class="scan-headline">
           <strong>{{ phaseText }}</strong>
-          <span v-if="status.running">{{ status.done }} / {{ status.total || '…' }}</span>
-          <span v-else-if="finished">共 {{ status.media_count }} 个媒体 · {{ status.archive_count }} 个压缩包</span>
+          <span v-if="status.running && status.total" class="scan-progress-count">{{ status.done }} / {{ status.total }}</span>
+          <span v-else-if="status.running" class="scan-progress-count">准备中…</span>
+          <span v-else-if="finished" class="scan-scope">
+            媒体 {{ status.media_count + status.favorite_count }}（主图库 {{ status.media_count }} · 收藏 {{ status.favorite_count }}） · 压缩包 {{ status.archive_count }}
+          </span>
+          <span v-else-if="pendingCount > 0" class="scan-progress-count">前面还有 {{ pendingCount }} 个任务</span>
         </div>
+
+        <p class="scan-scope-line">
+          范围：<span :title="scopeText">{{ scopeText }}</span>
+        </p>
 
         <div class="scan-bar">
           <div class="scan-bar-fill" :style="{ width: `${percent}%` }" />
         </div>
 
         <p class="scan-message" :class="{ 'text-red-400': failed }">
-          {{ status.message || '选择“开始扫描”后会增量更新索引，已有缩略图不会重复生成。' }}
+          {{ status.message || '选择“开始扫描”后会增量更新索引，并校验缩略图；缺失的缩略图会补生成。' }}
         </p>
 
         <p v-if="status.running && status.current" class="scan-current" :title="status.current">
           {{ status.current }}
         </p>
 
+        <div v-if="status.images || status.videos || status.archives" class="scan-kinds">
+          <span>本批：图片 {{ status.images }}</span>
+          <span>视频 {{ status.videos }}</span>
+          <span>压缩包 {{ status.archives }}<template v-if="status.archive_errors">（失败 {{ status.archive_errors }}）</template></span>
+          <span v-if="status.scan_threads > 0">线程 {{ status.scan_threads }}</span>
+        </div>
+
+        <div v-if="showThumbProgress" class="scan-thumbs">
+          <span>缩略图 / 视频封面 {{ status.thumb_done }} / {{ status.thumb_total }}</span>
+          <span v-if="status.thumb_errors" class="scan-thumb-errors">失败 {{ status.thumb_errors }}</span>
+        </div>
+
+        <p v-if="videoThumbWarning" class="scan-warning">
+          <UIcon name="i-lucide-triangle-alert" />
+          <span>检测到视频，但当前没有可用的 ffmpeg。视频封面会在扫描时生成失败，请到设置 → 视频与 ffmpeg 配置 ffmpeg 路径。</span>
+        </p>
+        <p v-else-if="thumbSkippedNote" class="scan-note">
+          <UIcon name="i-lucide-info" />
+          <span>原图浏览模式：本次扫描跳过图片缩略图；{{ status.videos > 0 ? '视频封面仍会生成，已计入上方进度。' : '只显示图片，不生成缩略图。' }}</span>
+        </p>
+        <p v-else-if="status.images + status.videos > 0" class="scan-note">
+          <UIcon name="i-lucide-info" />
+          <span>已识别 {{ status.images }} 张图片、{{ status.videos }} 个视频；扫描阶段生成或校验网格缩略图与视频封面，大图预览首次打开时生成。</span>
+        </p>
+        <p v-if="status.archives > 0" class="scan-note">
+          <UIcon name="i-lucide-info" />
+          <span>压缩包扫描只尝试靠前第一张图做封面，打开预览时才读取完整目录并建立索引。</span>
+        </p>
+        <p v-if="status.warning" class="scan-warning">
+          <UIcon name="i-lucide-info" />
+          <span>{{ status.warning }}</span>
+        </p>
+
+        <div v-if="pendingCount > 0 && status.queue.length" class="scan-queue">
+          <span class="scan-queue-label">等待队列</span>
+          <span v-for="item in status.queue.slice(0, 3)" :key="item" class="scan-queue-item" :title="item">{{ item }}</span>
+          <span v-if="status.queue.length > 3" class="scan-queue-more">等 {{ status.queue.length }} 个</span>
+        </div>
+
         <div class="scan-stats">
           <div><b>{{ status.added }}</b><span>新增</span></div>
           <div><b>{{ status.updated }}</b><span>更新</span></div>
+          <div><b>{{ status.skipped }}</b><span>未变</span></div>
           <div><b>{{ status.removed }}</b><span>移除</span></div>
           <div :class="{ 'text-red-400': status.errors > 0 }"><b>{{ status.errors }}</b><span>错误</span></div>
         </div>
+
+        <p v-if="finished && status.total_ms" class="scan-timings">
+          <span>总耗时 {{ formatMs(status.total_ms) }}</span>
+          <span>收集 {{ formatMs(status.collect_ms) }}</span>
+          <span>媒体信息 {{ formatMs(status.media_info_ms) }}</span>
+          <span v-if="status.probe_ms">探测 {{ formatMs(status.probe_ms) }}（图片 {{ formatMs(status.image_probe_ms) }} / 视频 {{ formatMs(status.video_probe_ms) }}）</span>
+          <span>缩略图/封面 {{ formatMs(status.thumb_ms) }}（图片 {{ formatMs(status.image_thumb_ms) }} / 视频 {{ formatMs(status.video_thumb_ms) }}）</span>
+          <span v-if="status.archives">压缩包 {{ formatMs(status.archive_ms) }}</span>
+          <span>清理 {{ formatMs(status.cleanup_ms) }}</span>
+        </p>
       </div>
     </template>
 
     <template #footer>
       <div class="scan-footer">
-        <span v-if="status.running" class="scan-hint">可以关闭此窗口，扫描会在后台继续</span>
-        <span v-else class="scan-hint">缩略图按需生成，首次浏览大图库会稍慢</span>
+        <span v-if="status.running" class="scan-hint">后台继续；其他目录可加入扫描队列</span>
+        <span v-else-if="pendingCount > 0" class="scan-hint">当前没有运行中的扫描，队列会自动继续</span>
+        <span v-else-if="status.thumb_skipped" class="scan-hint">
+          原图模式 · 图片缩略图跳过<template v-if="status.videos"> · 视频封面扫描期生成</template>
+        </span>
+        <span v-else class="scan-hint">扫描只读文件信息 · 扫描期校验缩略图/视频封面 · 压缩包打开时索引</span>
         <div class="flex items-center gap-2">
-          <UButton v-if="!status.running" color="primary" variant="soft" @click="start">
-            {{ finished ? '重新扫描' : '开始扫描' }}
+          <UButton v-if="!scanBusy" color="primary" variant="solid" class="scan-action" @click="start()">
+            {{ finished ? '重新扫描全库' : '开始扫描' }}
           </UButton>
-          <UButton color="neutral" variant="ghost" @click="open = false">关闭</UButton>
+          <UButton v-else color="neutral" variant="soft" class="scan-action" disabled>
+            {{ status.running ? '扫描进行中' : '已加入队列' }}
+          </UButton>
+          <UButton color="neutral" variant="ghost" class="scan-action" @click="open = false">关闭</UButton>
         </div>
       </div>
     </template>

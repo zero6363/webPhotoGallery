@@ -1,15 +1,33 @@
 <script setup lang="ts">
+import { trapTabKey } from '~/utils/focusTrap'
+
 const route = useRoute()
 const currentPath = computed(() => route.path.replace(/\/+$/, '') || '/')
 const api = useApi()
 const { required, logout } = useAuth()
 const { status: scanStatus, openModal, ensure, generation } = useScan()
-const colorMode = useColorMode()
-const isDark = computed(() => colorMode.value !== 'light')
 
-function toggleTheme() {
-  colorMode.preference = isDark.value ? 'light' : 'dark'
-}
+const scanBusy = computed(
+  () =>
+    scanStatus.value.running ||
+    scanStatus.value.queued > 0 ||
+    scanStatus.value.phase === 'queued'
+)
+const scanLabel = computed(() => {
+  if (scanStatus.value.running) {
+    if (scanStatus.value.total > 0) {
+      const percent = Math.min(
+        100,
+        Math.round((scanStatus.value.done / scanStatus.value.total) * 100)
+      )
+      return `扫描 ${percent}%`
+    }
+    return '扫描中'
+  }
+  if (scanStatus.value.queued > 0) return `排队 ${scanStatus.value.queued}`
+  if (scanStatus.value.phase === 'queued') return '准备扫描'
+  return '扫描'
+})
 
 const summary = useState('shell.summary', () => ({
   photos: 0,
@@ -20,8 +38,46 @@ const summary = useState('shell.summary', () => ({
   total: 0
 }))
 const mobileOpen = ref(false)
+const drawerRef = ref<HTMLElement | null>(null)
+const drawerCloseRef = ref<HTMLButtonElement | null>(null)
+let drawerReturnFocus: HTMLElement | null = null
+
+function closeMobileDrawer() {
+  mobileOpen.value = false
+}
+
+function onDrawerKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    closeMobileDrawer()
+    return
+  }
+  trapTabKey(event, drawerRef.value)
+}
+
+watch(mobileOpen, async (open) => {
+  if (!import.meta.client) return
+  if (open) {
+    drawerReturnFocus = document.activeElement as HTMLElement | null
+    document.body.style.overflow = 'hidden'
+    await nextTick()
+    drawerCloseRef.value?.focus()
+    return
+  }
+  document.body.style.overflow = ''
+  const target = drawerReturnFocus
+  drawerReturnFocus = null
+  if (target && document.contains(target)) target.focus()
+})
 
 const showSidebar = computed(() => currentPath.value === '/' || currentPath.value === '/archives')
+const showBackToTop = computed(
+  () =>
+    currentPath.value === '/' ||
+    currentPath.value === '/archives' ||
+    currentPath.value === '/favorites' ||
+    currentPath.value.startsWith('/archives/')
+)
 const library = computed<'photos' | 'archives'>(() =>
   currentPath.value.startsWith('/archives') ? 'archives' : 'photos'
 )
@@ -38,7 +94,10 @@ onMounted(async () => {
   await Promise.all([refreshSummary(), ensure()])
   window.addEventListener('focus', refreshSummary)
 })
-onBeforeUnmount(() => window.removeEventListener('focus', refreshSummary))
+onBeforeUnmount(() => {
+  window.removeEventListener('focus', refreshSummary)
+  if (import.meta.client) document.body.style.overflow = ''
+})
 watch(generation, refreshSummary)
 watch(
   () => route.path,
@@ -51,21 +110,45 @@ watch(
 
 <template>
   <div class="app-shell">
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
+
     <header class="topbar">
-      <button class="icon-btn mobile-only" type="button" aria-label="打开目录" @click="mobileOpen = true">
+      <button
+        class="icon-btn mobile-only"
+        type="button"
+        aria-label="打开目录"
+        aria-haspopup="dialog"
+        aria-controls="mobile-directory-drawer"
+        :aria-expanded="mobileOpen"
+        @click="mobileOpen = true"
+      >
         <UIcon name="i-lucide-menu" />
       </button>
 
-      <NuxtLink to="/" class="brand" aria-label="光影库首页">
-        <span class="brand-mark"><UIcon name="i-lucide-aperture" /></span>
+      <NuxtLink to="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none">
+            <circle cx="16" cy="7.4" r="1.7" fill="currentColor" />
+            <path d="M5.8 22.3c3.3-1.5 6.7-2.2 10.2-2.2s6.9.7 10.2 2.2" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            <path d="M8.9 18.1c1.3-3.6 3.9-6.4 7.1-6.4s5.8 2.8 7.1 6.4" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            <path d="M10.8 25.1c1.7-.6 3.4-.9 5.2-.9s3.5.3 5.2.9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".72" />
+          </svg>
+        </span>
         <span class="brand-text">
-          <strong>光影库</strong>
+          <strong>相屿</strong>
           <small>LOCAL GALLERY</small>
         </span>
       </NuxtLink>
 
       <nav class="mode-switch" aria-label="图库类型">
-        <NuxtLink to="/" class="mode-link" :class="{ 'is-active': currentPath === '/' }" aria-label="文件夹图库">
+        <NuxtLink
+          to="/"
+          class="mode-link"
+          :class="{ 'is-active': currentPath === '/' }"
+          :aria-current="currentPath === '/' ? 'page' : undefined"
+          :aria-label="`文件夹图库，${summary.total} 项`"
+          :title="`文件夹图库，${summary.total} 项`"
+        >
           <UIcon name="i-lucide-images" />
           <span class="mode-label">文件夹图库</span>
           <em>{{ summary.total }}</em>
@@ -74,7 +157,9 @@ watch(
           to="/archives"
           class="mode-link"
           :class="{ 'is-active': currentPath === '/archives' }"
-          aria-label="压缩包图库"
+          :aria-current="currentPath === '/archives' ? 'page' : undefined"
+          :aria-label="`压缩包图库，${summary.archives} 个`"
+          :title="`压缩包图库，${summary.archives} 个`"
         >
           <UIcon name="i-lucide-archive" />
           <span class="mode-label">压缩包图库</span>
@@ -84,7 +169,9 @@ watch(
           to="/favorites"
           class="mode-link"
           :class="{ 'is-active': currentPath === '/favorites' }"
-          aria-label="收藏目录"
+          :aria-current="currentPath === '/favorites' ? 'page' : undefined"
+          :aria-label="`收藏目录，${summary.favorites} 项`"
+          :title="`收藏目录，${summary.favorites} 项`"
         >
           <UIcon name="i-lucide-heart" />
           <span class="mode-label">收藏目录</span>
@@ -93,26 +180,7 @@ watch(
       </nav>
 
       <div class="top-actions">
-        <UButton
-          color="primary"
-          variant="soft"
-          size="sm"
-          class="scan-btn"
-          aria-label="扫描图库"
-          @click="openModal"
-        >
-          <UIcon
-            :name="scanStatus.running ? 'i-lucide-loader-circle' : 'i-lucide-scan-line'"
-            :class="{ 'animate-spin': scanStatus.running }"
-          />
-          <span class="scan-label">{{ scanStatus.running ? '扫描中' : '扫描' }}</span>
-        </UButton>
-
-        <UTooltip :text="isDark ? '切换到浅色主题' : '切换到深色主题'">
-          <button class="icon-btn" type="button" :aria-label="isDark ? '切换到浅色主题' : '切换到深色主题'" @click="toggleTheme">
-            <UIcon :name="isDark ? 'i-lucide-sun' : 'i-lucide-moon'" />
-          </button>
-        </UTooltip>
+        <ThemeSwitch />
 
         <UTooltip text="设置">
           <NuxtLink to="/settings" class="icon-btn" aria-label="设置">
@@ -125,6 +193,23 @@ watch(
             <UIcon name="i-lucide-log-out" />
           </button>
         </UTooltip>
+
+        <UButton
+          color="primary"
+          variant="soft"
+          size="sm"
+          class="scan-btn"
+          aria-label="扫描图库并查看进度"
+          :title="scanStatus.running ? `扫描范围：${scanStatus.scope || '整个图库'}` : '扫描图库并查看进度'"
+          :aria-busy="scanBusy"
+          @click="openModal"
+        >
+          <UIcon
+            :name="scanStatus.running ? 'i-lucide-loader-circle' : scanStatus.queued > 0 ? 'i-lucide-list-clock' : 'i-lucide-scan-line'"
+            :class="{ 'animate-spin': scanStatus.running }"
+          />
+          <span class="scan-label" aria-live="polite">{{ scanLabel }}</span>
+        </UButton>
       </div>
     </header>
 
@@ -133,27 +218,62 @@ watch(
         <TreeSidebar :library="library" />
       </aside>
 
-      <main class="main-panel">
+      <main id="main-content" class="main-panel" tabindex="-1">
         <slot />
       </main>
     </div>
 
+    <BackToTop v-if="showBackToTop" />
+
     <Teleport to="body">
       <Transition name="drawer">
         <div v-if="mobileOpen" class="drawer-root">
-          <div class="drawer-backdrop" @click="mobileOpen = false" />
-          <aside class="drawer-panel">
+          <div class="drawer-backdrop" @click="closeMobileDrawer" />
+          <aside
+            id="mobile-directory-drawer"
+            ref="drawerRef"
+            class="drawer-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="图库目录"
+            @keydown="onDrawerKeydown"
+          >
             <div class="drawer-head">
               <span>图库目录</span>
-              <button class="icon-btn" type="button" aria-label="关闭" @click="mobileOpen = false">
+              <button ref="drawerCloseRef" class="icon-btn" type="button" aria-label="关闭" @click="closeMobileDrawer">
                 <UIcon name="i-lucide-x" />
               </button>
             </div>
-            <TreeSidebar :library="library" />
+            <TreeSidebar :library="library" @navigate="closeMobileDrawer" />
+            <div class="drawer-foot">
+              <NuxtLink to="/settings" class="drawer-action" @click="closeMobileDrawer">
+                <UIcon name="i-lucide-settings" />
+                设置
+              </NuxtLink>
+              <button v-if="required" type="button" class="drawer-action is-danger" @click="logout">
+                <UIcon name="i-lucide-log-out" />
+                退出登录
+              </button>
+            </div>
           </aside>
         </div>
       </Transition>
     </Teleport>
+
+    <nav class="mobile-tabbar" aria-label="移动端图库导航">
+      <NuxtLink to="/" class="mobile-tab" :class="{ 'is-active': currentPath === '/' }" :aria-current="currentPath === '/' ? 'page' : undefined">
+        <UIcon name="i-lucide-images" />
+        <span>文件夹</span>
+      </NuxtLink>
+      <NuxtLink to="/archives" class="mobile-tab" :class="{ 'is-active': currentPath.startsWith('/archives') }" :aria-current="currentPath.startsWith('/archives') ? 'page' : undefined">
+        <UIcon name="i-lucide-archive" />
+        <span>压缩包</span>
+      </NuxtLink>
+      <NuxtLink to="/favorites" class="mobile-tab" :class="{ 'is-active': currentPath === '/favorites' }" :aria-current="currentPath === '/favorites' ? 'page' : undefined">
+        <UIcon name="i-lucide-heart" />
+        <span>收藏</span>
+      </NuxtLink>
+    </nav>
 
     <ScanModal />
   </div>

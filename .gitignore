@@ -30,6 +30,10 @@ node_modules/
 .output/
 web/dist/
 
+# ---- 本地测试产物 ----
+ui-design-runs/
+*.bak
+
 # ---- 编辑器 / 系统 ----
 .vscode/
 .idea/

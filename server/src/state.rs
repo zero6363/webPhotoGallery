@@ -1,8 +1,9 @@
 use crate::config::{Config, APP_VERSION};
 use crate::db::Db;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone, Debug, Serialize)]
@@ -13,6 +14,7 @@ pub struct ScanStatus {
     pub done: usize,
     pub added: usize,
     pub updated: usize,
+    pub skipped: usize,
     pub removed: usize,
     pub errors: usize,
     pub current: String,
@@ -20,7 +22,42 @@ pub struct ScanStatus {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub media_count: i64,
+    pub favorite_count: i64,
     pub archive_count: i64,
+    /// 当前扫描任务的范围；空字符串表示整个图库。
+    pub scope: String,
+    /// 本次扫描实际使用的并发线程数。
+    pub scan_threads: usize,
+    /// 分阶段耗时（毫秒），用于定位扫描瓶颈。
+    pub collect_ms: u64,
+    pub media_ms: u64,
+    pub media_info_ms: u64,
+    pub probe_ms: u64,
+    pub image_probe_ms: u64,
+    pub video_probe_ms: u64,
+    pub thumb_ms: u64,
+    pub image_thumb_ms: u64,
+    pub video_thumb_ms: u64,
+    pub archive_ms: u64,
+    pub cleanup_ms: u64,
+    pub total_ms: u64,
+    /// 正在等待的扫描任务数量（不包含当前任务）。
+    pub queued: usize,
+    /// 正在等待的扫描任务范围，仅用于界面展示。
+    pub queue: Vec<String>,
+    /// 当前扫描批次收集到的文件类型统计。
+    pub images: usize,
+    pub videos: usize,
+    pub archives: usize,
+    /// 本批无法建立索引的压缩包数量。
+    pub archive_errors: usize,
+    /// 扫描阶段预生成视频封面的进度。
+    pub thumb_total: usize,
+    pub thumb_done: usize,
+    pub thumb_errors: usize,
+    /// 原图浏览模式下，本次扫描是否跳过了缩略图预生成。
+    pub thumb_skipped: bool,
+    pub warning: String,
 }
 
 impl Default for ScanStatus {
@@ -32,6 +69,7 @@ impl Default for ScanStatus {
             done: 0,
             added: 0,
             updated: 0,
+            skipped: 0,
             removed: 0,
             errors: 0,
             current: String::new(),
@@ -39,20 +77,77 @@ impl Default for ScanStatus {
             started_at: None,
             finished_at: None,
             media_count: 0,
+            favorite_count: 0,
             archive_count: 0,
+            scope: String::new(),
+            scan_threads: 0,
+            collect_ms: 0,
+            media_ms: 0,
+            media_info_ms: 0,
+            probe_ms: 0,
+            image_probe_ms: 0,
+            video_probe_ms: 0,
+            thumb_ms: 0,
+            image_thumb_ms: 0,
+            video_thumb_ms: 0,
+            archive_ms: 0,
+            cleanup_ms: 0,
+            total_ms: 0,
+            queued: 0,
+            queue: Vec::new(),
+            images: 0,
+            videos: 0,
+            archives: 0,
+            archive_errors: 0,
+            thumb_total: 0,
+            thumb_done: 0,
+            thumb_errors: 0,
+            thumb_skipped: false,
+            warning: String::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ArchiveProgress {
+    pub running: bool,
+    pub queued: bool,
+    pub queue_position: usize,
+    pub queue_len: usize,
+    pub done: usize,
+    pub total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: String,
+    pub error: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ServerAccess {
+    pub local_url: String,
+    pub lan_url: Option<String>,
+    pub access_url: String,
+    pub fallback_used: bool,
+    pub bound_hosts: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub base: Arc<PathBuf>,
     pub config: Arc<RwLock<Config>>,
+    pub server_access: Arc<RwLock<ServerAccess>>,
     pub db: Arc<Db>,
     pub scan: Arc<Mutex<ScanStatus>>,
+    pub scan_queue: Arc<Mutex<VecDeque<Option<String>>>>,
+    pub scan_worker_running: Arc<AtomicBool>,
+    pub archive_progress: Arc<Mutex<HashMap<i64, ArchiveProgress>>>,
+    pub archive_cache_queue: Arc<Mutex<VecDeque<i64>>>,
+    pub archive_cache_worker_running: Arc<AtomicBool>,
     pub thumb_locks: Arc<Mutex<HashSet<String>>>,
-    pub archive_thumb_limit: Arc<tokio::sync::Semaphore>,
     pub ffmpeg: Arc<RwLock<Option<PathBuf>>>,
+    pub migrate: Arc<Mutex<crate::migrate::Status>>,
     pub started_at: String,
     pub version: &'static str,
     pub client_token: String,
@@ -67,11 +162,17 @@ impl AppState {
         let state = Self {
             base: Arc::new(base),
             config: Arc::new(RwLock::new(cfg)),
+            server_access: Arc::new(RwLock::new(ServerAccess::default())),
             db: Arc::new(db),
             scan: Arc::new(Mutex::new(ScanStatus::default())),
+            scan_queue: Arc::new(Mutex::new(VecDeque::new())),
+            scan_worker_running: Arc::new(AtomicBool::new(false)),
+            archive_progress: Arc::new(Mutex::new(HashMap::new())),
+            archive_cache_queue: Arc::new(Mutex::new(VecDeque::new())),
+            archive_cache_worker_running: Arc::new(AtomicBool::new(false)),
             thumb_locks: Arc::new(Mutex::new(HashSet::new())),
-            archive_thumb_limit: Arc::new(tokio::sync::Semaphore::new(2)),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
+            migrate: Arc::new(Mutex::new(Default::default())),
             started_at: crate::util::now_local_string(),
             version: APP_VERSION,
             client_token: format!(
@@ -88,14 +189,29 @@ impl AppState {
         self.config.read().unwrap().clone()
     }
 
+    pub fn set_server_access(&self, access: ServerAccess) {
+        if let Ok(mut current) = self.server_access.write() {
+            *current = access;
+        }
+    }
+
+    pub fn server_access(&self) -> ServerAccess {
+        self.server_access
+            .read()
+            .map(|value| value.clone())
+            .unwrap_or_default()
+    }
+
     pub fn ffmpeg_path(&self) -> Option<PathBuf> {
         self.ffmpeg.read().unwrap().clone()
     }
 
     pub fn refresh_scan_counts(&self) {
         let (photos, videos, archives) = self.db.counts();
+        let favorites = self.db.favorite_count();
         if let Ok(mut s) = self.scan.lock() {
             s.media_count = photos + videos;
+            s.favorite_count = favorites;
             s.archive_count = archives;
         }
     }
@@ -103,6 +219,104 @@ impl AppState {
     pub fn set_scan_status(&self, f: impl FnOnce(&mut ScanStatus)) {
         if let Ok(mut s) = self.scan.lock() {
             f(&mut s);
+        }
+    }
+
+    pub fn archive_progress_for(&self, id: i64) -> Option<ArchiveProgress> {
+        self.archive_progress.lock().ok()?.get(&id).cloned()
+    }
+
+    /// 原子地登记解压任务；已有任务运行时返回 false，避免同一压缩包重复解压。
+    pub fn begin_archive_progress(&self, id: i64, total: usize, bytes_total: u64) -> bool {
+        let Ok(mut map) = self.archive_progress.lock() else {
+            return false;
+        };
+        if map.get(&id).is_some_and(|progress| progress.running) {
+            return false;
+        }
+        map.insert(
+            id,
+            ArchiveProgress {
+                running: true,
+                queued: false,
+                queue_position: 0,
+                queue_len: 0,
+                done: 0,
+                total,
+                bytes_done: 0,
+                bytes_total,
+                current: String::new(),
+                error: None,
+                started_at: Some(crate::util::now_local_string()),
+                finished_at: None,
+            },
+        );
+        true
+    }
+
+    pub fn queue_archive_progress(&self, id: i64, position: usize, queue_len: usize) {
+        let Ok(mut map) = self.archive_progress.lock() else {
+            return;
+        };
+        let progress = map.entry(id).or_default();
+        if progress.running {
+            return;
+        }
+        progress.queued = true;
+        progress.queue_position = position;
+        progress.queue_len = queue_len;
+        progress.error = None;
+    }
+
+    /// 队列变化后刷新所有等待任务的排队序号，保证界面上的“第 N 位”准确。
+    pub fn set_archive_queue_positions(&self, ids: &[i64]) {
+        let Ok(mut map) = self.archive_progress.lock() else {
+            return;
+        };
+        for (index, id) in ids.iter().enumerate() {
+            if let Some(progress) = map.get_mut(id) {
+                if !progress.running {
+                    progress.queued = true;
+                    progress.queue_position = index + 1;
+                    progress.queue_len = ids.len();
+                }
+            }
+        }
+    }
+
+    pub fn update_archive_progress(
+        &self,
+        id: i64,
+        done: usize,
+        bytes_done: u64,
+        current: &str,
+    ) {
+        if let Ok(mut map) = self.archive_progress.lock() {
+            if let Some(progress) = map.get_mut(&id) {
+                if progress.running {
+                    progress.done = done;
+                    progress.bytes_done = bytes_done;
+                    progress.current = current.to_string();
+                }
+            }
+        }
+    }
+
+    pub fn finish_archive_progress(&self, id: i64, error: Option<String>) {
+        if let Ok(mut map) = self.archive_progress.lock() {
+            if let Some(progress) = map.get_mut(&id) {
+                progress.running = false;
+                progress.queued = false;
+                progress.queue_position = 0;
+                progress.queue_len = 0;
+                progress.error = error.clone();
+                progress.current.clear();
+                progress.finished_at = Some(crate::util::now_local_string());
+                if error.is_none() {
+                    progress.done = progress.total;
+                    progress.bytes_done = progress.bytes_total;
+                }
+            }
         }
     }
 }

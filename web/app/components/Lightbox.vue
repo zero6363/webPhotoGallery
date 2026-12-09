@@ -1,12 +1,25 @@
 <script setup lang="ts">
-const props = defineProps<{
-  open: boolean
-  items: PhotoItem[]
-  index: number
-  total?: number
-  navigating?: boolean
-  showFavorite?: boolean
-}>()
+import { trapTabKey } from '~/utils/focusTrap'
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    items: PhotoItem[]
+    index: number
+    total?: number
+    start?: number
+    navigating?: boolean
+    showFavorite?: boolean
+    deleteMode?: 'trash' | 'unfavorite'
+  }>(),
+  {
+    total: undefined,
+    start: 0,
+    navigating: false,
+    showFavorite: true,
+    deleteMode: 'trash'
+  }
+)
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
@@ -22,13 +35,86 @@ const loaded = ref(false)
 const failed = ref(false)
 const busy = ref(false)
 const actionError = ref('')
+const deleteConfirmOpen = ref(false)
+const infoOpen = ref(false)
+const barCollapsed = ref(false)
+const lightboxRef = ref<HTMLElement | null>(null)
+const stageRef = ref<HTMLElement | null>(null)
+const closeButton = ref<HTMLButtonElement | null>(null)
+const collapseButton = ref<HTMLButtonElement | null>(null)
+const showBarButton = ref<HTMLButtonElement | null>(null)
+const videoRef = ref<HTMLVideoElement | null>(null)
+const videoSpeed = ref(1)
+const videoSpeedOptions = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
+const videoListLoop = ref(false)
+const zoom = ref(1)
+const panX = ref(0)
+const panY = ref(0)
+const panning = ref(false)
+const naturalWidth = ref(0)
+const naturalHeight = ref(0)
+const fitScale = ref(1)
+const pendingHundred = ref(false)
+const slideshowPlaying = ref(false)
+let slideshowTimer: ReturnType<typeof setTimeout> | null = null
+let panStart = { x: 0, y: 0, panX: 0, panY: 0 }
+let opener: HTMLElement | null = null
+let wheelLockedUntil = 0
+let touchStart: { x: number; y: number } | null = null
+let pinchStart: { distance: number; zoom: number } | null = null
 
 const current = computed(() => props.items[props.index])
-const hasMultiple = computed(() => (props.total ?? props.items.length) > 1)
+const isImage = computed(() => current.value?.kind === 'image' && !failed.value)
+const isPhoto = computed(() => current.value?.kind === 'image')
+const displayName = computed(() => fileName(current.value?.name || ''))
+const ext = computed(() => {
+  const name = current.value?.name || ''
+  const dot = name.lastIndexOf('.')
+  return dot >= 0 ? name.slice(dot + 1).toUpperCase() : 'IMAGE'
+})
+const totalCount = computed(() => props.total ?? props.items.length)
+const globalIndex = computed(() => props.start + props.index + 1)
+const hasMultiple = computed(() => totalCount.value > 1)
+const slideshowInterval = computed(() => {
+  const value = Number(gallery.clientConfig.value.slideshow_interval_ms)
+  return Number.isFinite(value) ? Math.max(300, Math.round(value)) : 3000
+})
+const slideshowAnimation = computed(() =>
+  gallery.clientConfig.value.slideshow_animation === 'none' ? 'none' : 'fade'
+)
+const slideshowFade = computed(
+  () => slideshowPlaying.value && slideshowAnimation.value === 'fade'
+)
+const slideshowNoAnimation = computed(
+  () => slideshowPlaying.value && slideshowAnimation.value === 'none'
+)
+const atStart = computed(() => globalIndex.value <= 1)
+const atEnd = computed(() => globalIndex.value >= totalCount.value)
+const deleteIsUnfavorite = computed(() => props.deleteMode === 'unfavorite')
+const deleteActionLabel = computed(() => (deleteIsUnfavorite.value ? '取消收藏' : '删除到删除目录'))
+const deleteConfirmTitle = computed(() => (deleteIsUnfavorite.value ? '取消收藏？' : '删除这张图片？'))
+const deleteConfirmMessage = computed(() => {
+  if (!current.value) return ''
+  return deleteIsUnfavorite.value
+    ? `「${current.value.name}」会从收藏目录移除，原图仍保留。`
+    : `「${current.value.name}」会被移动到删除目录，原图可通过设置里的删除目录找回。`
+})
+
+const showName = computed(() => gallery.clientConfig.value.lightbox_show_file_name !== false)
+const showSize = computed(() => gallery.clientConfig.value.lightbox_show_file_size !== false)
+const showDimensions = computed(() => gallery.clientConfig.value.lightbox_show_dimensions !== false)
+const showTakenAt = computed(() => gallery.clientConfig.value.lightbox_show_taken_at === true)
+const showFolder = computed(() => gallery.clientConfig.value.lightbox_show_folder === true)
+const preferOriginal = computed(
+  () => gallery.clientConfig.value.detail_show_original !== false
+)
 
 const src = computed(() => {
   if (!current.value) return ''
-  return failed.value ? gallery.fileUrl(current.value) : gallery.previewUrl(current.value)
+  if (failed.value || preferOriginal.value) {
+    return gallery.fileUrl(current.value)
+  }
+  return gallery.previewUrl(current.value)
 })
 
 const takenText = computed(() => {
@@ -45,13 +131,288 @@ const strip = computed(() => {
   return all.slice(start, start + 12).map((item, offset) => ({ item, i: start + offset }))
 })
 
+const minZoom = computed(() => (fitScale.value > 0 ? Math.min(1, fitScale.value) : 0.05))
+const renderedWidth = computed(() => naturalWidth.value * zoom.value)
+const renderedHeight = computed(() => naturalHeight.value * zoom.value)
+const canPan = computed(() => {
+  const stage = stageRef.value
+  if (!stage || !naturalWidth.value || !naturalHeight.value) return false
+  return renderedWidth.value > stage.clientWidth + 1 || renderedHeight.value > stage.clientHeight + 1
+})
+const imageStyle = computed(() => {
+  const style: Record<string, string> = {
+    transform: `translate3d(${panX.value}px, ${panY.value}px, 0)`,
+    cursor: canPan.value ? (panning.value ? 'grabbing' : 'grab') : 'zoom-in'
+  }
+  if (naturalWidth.value && naturalHeight.value) {
+    style.width = `${renderedWidth.value}px`
+    style.height = `${renderedHeight.value}px`
+  }
+  return style
+})
+
+function measureStage() {
+  const stage = stageRef.value
+  if (!stage) return null
+  const style = getComputedStyle(stage)
+  const width =
+    stage.clientWidth -
+    parseFloat(style.paddingLeft || '0') -
+    parseFloat(style.paddingRight || '0')
+  const height =
+    stage.clientHeight -
+    parseFloat(style.paddingTop || '0') -
+    parseFloat(style.paddingBottom || '0')
+  if (width <= 0 || height <= 0) return null
+  return { width, height }
+}
+
+function calculateFitScale() {
+  if (!naturalWidth.value || !naturalHeight.value) return 1
+  const stage = measureStage()
+  if (!stage) return fitScale.value
+  return Math.min(1, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+}
+
+function fitToScreen() {
+  if (!isImage.value || !naturalWidth.value || !naturalHeight.value) return
+  pendingHundred.value = false
+  fitScale.value = calculateFitScale()
+  zoom.value = fitScale.value
+  panX.value = 0
+  panY.value = 0
+  panning.value = false
+}
+
+function resetView() {
+  pendingHundred.value = false
+  zoom.value = fitScale.value > 0 ? Math.min(1, fitScale.value) : 1
+  panX.value = 0
+  panY.value = 0
+  panning.value = false
+}
+
+async function toggleBar() {
+  barCollapsed.value = !barCollapsed.value
+  await nextTick()
+  if (barCollapsed.value) showBarButton.value?.focus()
+  else collapseButton.value?.focus()
+}
+
+function clampZoom(next: number) {
+  return Math.min(4, Math.max(minZoom.value, next))
+}
+
+function setZoom(next: number) {
+  if (!isImage.value) return
+  zoom.value = clampZoom(next)
+  if (zoom.value <= minZoom.value + 0.001) {
+    panX.value = 0
+    panY.value = 0
+  }
+}
+
+function goToHundred() {
+  if (!isImage.value) return
+  if (!loaded.value) pendingHundred.value = true
+  setZoom(1)
+}
+
+function onImageLoad(event: Event) {
+  const image = event.currentTarget as HTMLImageElement
+  naturalWidth.value = image.naturalWidth
+  naturalHeight.value = image.naturalHeight
+  const stage = measureStage()
+  if (stage) fitScale.value = Math.min(1, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  if (pendingHundred.value) {
+    pendingHundred.value = false
+    zoom.value = 1
+    panX.value = 0
+    panY.value = 0
+  } else {
+    fitToScreen()
+  }
+  loaded.value = true
+}
+
+function toggleZoom() {
+  if (Math.abs(zoom.value - 1) < 0.01) fitToScreen()
+  else setZoom(1)
+}
+
+function zoomBy(delta: number) {
+  setZoom(zoom.value + delta)
+}
+
+function onWheel(event: WheelEvent) {
+  if (!current.value) return
+  const target = event.target as HTMLElement | null
+  if (infoOpen.value && target?.closest('.lightbox-info')) return
+  event.preventDefault()
+  // Ctrl/⌘ + 滚轮继续用于缩放；普通滚轮按方向切换上一张 / 下一张。
+  if (event.ctrlKey || event.metaKey) {
+    if (isImage.value) zoomBy(event.deltaY < 0 ? 0.25 : -0.25)
+    return
+  }
+  const delta = Math.abs(event.deltaY) >= Math.abs(event.deltaX) ? event.deltaY : event.deltaX
+  if (Math.abs(delta) < 8) return
+  const now = Date.now()
+  if (now < wheelLockedUntil) return
+  wheelLockedUntil = now + 320
+  go(delta > 0 ? 1 : -1)
+}
+
+function isMobileSwipe() {
+  if (!import.meta.client) return false
+  return window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 640
+}
+
+function touchDistance(touches: TouchList) {
+  const a = touches[0]
+  const b = touches[1]
+  if (!a || !b) return 0
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)
+}
+
+function onTouchStart(event: TouchEvent) {
+  if (!isImage.value || !isMobileSwipe()) return
+  if (event.touches.length >= 2) {
+    event.preventDefault()
+    pinchStart = {
+      distance: touchDistance(event.touches),
+      zoom: zoom.value
+    }
+    touchStart = null
+    return
+  }
+  if (event.touches.length !== 1) return
+  const touch = event.touches[0]
+  touchStart = { x: touch.clientX, y: touch.clientY }
+}
+
+function onTouchMove(event: TouchEvent) {
+  if (!pinchStart || event.touches.length < 2) return
+  event.preventDefault()
+  const distance = touchDistance(event.touches)
+  if (!distance || !pinchStart.distance) return
+  setZoom(pinchStart.zoom * (distance / pinchStart.distance))
+}
+
+function onTouchEnd(event: TouchEvent) {
+  if (pinchStart) {
+    if (event.touches.length < 2) pinchStart = null
+    return
+  }
+  const start = touchStart
+  touchStart = null
+  if (!start || !isImage.value || canPan.value) return
+  const touch = event.changedTouches[0]
+  if (!touch) return
+  const dx = touch.clientX - start.x
+  const dy = touch.clientY - start.y
+  if (Math.abs(dy) < 56 || Math.abs(dy) < Math.abs(dx) * 1.2) return
+  go(dy < 0 ? 1 : -1)
+}
+
+function onTouchCancel() {
+  touchStart = null
+  pinchStart = null
+}
+
+function panLimit() {
+  const stage = measureStage()
+  if (!stage) return { x: 0, y: 0 }
+  return {
+    x: Math.max(0, (renderedWidth.value - stage.width) / 2 + (renderedWidth.value > stage.width ? 24 : 0)),
+    y: Math.max(0, (renderedHeight.value - stage.height) / 2 + (renderedHeight.value > stage.height ? 24 : 0))
+  }
+}
+
+function startPan(event: PointerEvent) {
+  if (!isImage.value || !canPan.value) return
+  event.preventDefault()
+  panning.value = true
+  panStart = {
+    x: event.clientX,
+    y: event.clientY,
+    panX: panX.value,
+    panY: panY.value
+  }
+  ;(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId)
+}
+
+function movePan(event: PointerEvent) {
+  if (!panning.value) return
+  const limit = panLimit()
+  panX.value = Math.max(-limit.x, Math.min(limit.x, panStart.panX + event.clientX - panStart.x))
+  panY.value = Math.max(-limit.y, Math.min(limit.y, panStart.panY + event.clientY - panStart.y))
+}
+
+function endPan(event: PointerEvent) {
+  if (!panning.value) return
+  panning.value = false
+  ;(event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId)
+}
+
 function close() {
+  stopSlideshow()
   emit('update:open', false)
 }
 
 function go(delta: number) {
   if (!props.items.length || props.navigating) return
+  if (delta < 0 && atStart.value) return
+  if (delta > 0 && atEnd.value) return
   emit('navigate', delta)
+}
+
+function clearSlideshowTimer() {
+  if (slideshowTimer) {
+    clearTimeout(slideshowTimer)
+    slideshowTimer = null
+  }
+}
+
+function stopSlideshow() {
+  slideshowPlaying.value = false
+  clearSlideshowTimer()
+}
+
+function scheduleSlideshow(delay = slideshowInterval.value) {
+  clearSlideshowTimer()
+  if (!slideshowPlaying.value || !props.open) return
+  slideshowTimer = setTimeout(advanceSlideshow, delay)
+}
+
+function advanceSlideshow() {
+  slideshowTimer = null
+  if (!slideshowPlaying.value || !props.open) return
+  if (!isImage.value) {
+    stopSlideshow()
+    return
+  }
+  if (!loaded.value || props.navigating) {
+    scheduleSlideshow(300)
+    return
+  }
+  if (atEnd.value) {
+    emit('update:index', 0)
+  } else {
+    go(1)
+  }
+  scheduleSlideshow()
+}
+
+function startSlideshow() {
+  if (!hasMultiple.value || !isPhoto.value) return
+  slideshowPlaying.value = true
+  fitToScreen()
+  scheduleSlideshow()
+}
+
+function toggleSlideshow() {
+  if (slideshowPlaying.value) stopSlideshow()
+  else startSlideshow()
 }
 
 async function toggleFavorite() {
@@ -76,25 +437,125 @@ async function toggleFavorite() {
 async function deleteCurrent() {
   const item = current.value
   if (!item || busy.value) return
-  if (!window.confirm(`确定把「${item.name}」移动到删除目录吗？`)) return
   busy.value = true
   actionError.value = ''
   try {
+    if (deleteIsUnfavorite.value) {
+      const result = await api<{ favorite: boolean }>(`/api/media/${item.id}/favorite`, {
+        method: 'POST',
+        body: { favorite: false }
+      })
+      item.is_favorite = result.favorite
+      deleteConfirmOpen.value = false
+      emit('favorite', item, result.favorite)
+      close()
+      return
+    }
     await api(`/api/media/${item.id}/delete`, { method: 'POST' })
+    deleteConfirmOpen.value = false
     emit('deleted', item.id)
     close()
   } catch (e: any) {
-    actionError.value = e?.data?.message || e?.message || '删除失败'
+    deleteConfirmOpen.value = false
+    actionError.value = e?.data?.message || e?.message || (deleteIsUnfavorite.value ? '取消收藏失败' : '删除失败')
   } finally {
     busy.value = false
   }
 }
 
 function onKey(event: KeyboardEvent) {
-  if (!props.open) return
-  if (event.key === 'Escape') close()
-  else if (event.key === 'ArrowLeft') go(-1)
-  else if (event.key === 'ArrowRight') go(1)
+  if (!props.open || deleteConfirmOpen.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    if (zoom.value > Math.max(1, fitScale.value) + 0.005) {
+      resetView()
+      return
+    }
+    close()
+  } else if (event.key === 'Tab') {
+    trapTabKey(event, lightboxRef.value)
+  } else if (event.key === 'ArrowLeft') {
+    event.preventDefault()
+    go(-1)
+  } else if (event.key === 'ArrowRight') {
+    event.preventDefault()
+    go(1)
+  } else if (event.key === '+' || event.key === '=') {
+    event.preventDefault()
+    zoomBy(0.25)
+  } else if (event.key === '-') {
+    event.preventDefault()
+    zoomBy(-0.25)
+  } else if (event.key === '0') {
+    event.preventDefault()
+    fitToScreen()
+  } else if (event.key === '1') {
+    event.preventDefault()
+    goToHundred()
+  }
+}
+
+function normalizeVideoSpeed(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return 1
+  const clamped = Math.min(5, Math.max(0.5, value))
+  return Math.round(clamped * 2) / 2
+}
+
+function applyVideoSpeed() {
+  if (videoRef.value) videoRef.value.playbackRate = videoSpeed.value
+}
+
+function saveVideoSpeed() {
+  videoSpeed.value = normalizeVideoSpeed(Number(videoSpeed.value))
+  if (!import.meta.client) return
+  try {
+    localStorage.setItem('gallery.video.speed', String(videoSpeed.value))
+  } catch {
+    // 本地偏好不可用时只影响记忆，不影响当前播放
+  }
+  applyVideoSpeed()
+}
+
+function loadVideoSpeed() {
+  if (!import.meta.client) return
+  try {
+    const raw = localStorage.getItem('gallery.video.speed')
+    videoSpeed.value = raw ? normalizeVideoSpeed(Number(raw)) : 1
+  } catch {
+    videoSpeed.value = 1
+  }
+}
+
+function saveVideoListLoop() {
+  if (!import.meta.client) return
+  try {
+    localStorage.setItem('gallery.video.listLoop', videoListLoop.value ? '1' : '0')
+  } catch {
+    // 本地偏好不可用时只影响记忆，不影响当前播放
+  }
+}
+
+function loadVideoListLoop() {
+  if (!import.meta.client) return
+  try {
+    videoListLoop.value = localStorage.getItem('gallery.video.listLoop') === '1'
+  } catch {
+    videoListLoop.value = false
+  }
+}
+
+function toggleVideoListLoop() {
+  videoListLoop.value = !videoListLoop.value
+  saveVideoListLoop()
+}
+
+function onVideoEnded() {
+  if (!videoListLoop.value || !hasMultiple.value) return
+  if (atEnd.value) {
+    emit('update:index', 0)
+  } else {
+    go(1)
+  }
 }
 
 watch(
@@ -103,33 +564,176 @@ watch(
     loaded.value = false
     failed.value = false
     actionError.value = ''
+    naturalWidth.value = 0
+    naturalHeight.value = 0
+    fitScale.value = 1
+    pendingHundred.value = false
+    resetView()
+    if (slideshowPlaying.value) scheduleSlideshow()
+    nextTick(applyVideoSpeed)
+  }
+)
+
+watch(
+  () => current.value?.kind,
+  (kind) => {
+    if (kind === 'video') nextTick(applyVideoSpeed)
+    if (kind !== 'image') {
+      infoOpen.value = false
+      stopSlideshow()
+    }
   }
 )
 
 watch(
   () => props.open,
-  (value) => {
-    if (!import.meta.client) return
-    document.body.style.overflow = value ? 'hidden' : ''
+  (open) => {
+    if (open && current.value?.kind === 'video') nextTick(applyVideoSpeed)
   }
 )
 
-onMounted(() => window.addEventListener('keydown', onKey))
+watch(slideshowInterval, () => {
+  if (slideshowPlaying.value) scheduleSlideshow()
+})
+
+watch(
+  () => props.open,
+  async (value) => {
+    if (!import.meta.client) return
+    document.body.style.overflow = value ? 'hidden' : ''
+    if (value) {
+      pendingHundred.value = false
+      infoOpen.value = false
+      barCollapsed.value = false
+      wheelLockedUntil = 0
+      resetView()
+      opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      await nextTick()
+      closeButton.value?.focus()
+    } else {
+      stopSlideshow()
+      deleteConfirmOpen.value = false
+      infoOpen.value = false
+      barCollapsed.value = false
+      resetView()
+      const target = opener
+      opener = null
+      await nextTick()
+      target?.focus()
+    }
+  }
+)
+
+function onResize() {
+  if (!props.open || !isImage.value || !naturalWidth.value || !naturalHeight.value) return
+  const stage = measureStage()
+  if (!stage) return
+  const wasFit = Math.abs(zoom.value - fitScale.value) < 0.005
+  const next = Math.min(1, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  fitScale.value = next
+  if (wasFit || zoom.value < next) {
+    zoom.value = next
+    panX.value = 0
+    panY.value = 0
+  }
+}
+
+onMounted(() => {
+  loadVideoSpeed()
+  loadVideoListLoop()
+  window.addEventListener('keydown', onKey)
+  window.addEventListener('resize', onResize)
+})
 onBeforeUnmount(() => {
+  clearSlideshowTimer()
   window.removeEventListener('keydown', onKey)
+  window.removeEventListener('resize', onResize)
   if (import.meta.client) document.body.style.overflow = ''
 })
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="open && current" class="lightbox" @click.self="close">
-        <header class="lightbox-bar">
-          <div class="lightbox-title">
-            <span class="lightbox-count">{{ index + 1 }} / {{ items.length }}</span>
-            <strong :title="current.name">{{ current.name }}</strong>
+    <div
+      v-if="open && current"
+      ref="lightboxRef"
+      class="lightbox"
+      :class="{
+        'is-slideshow-fade': slideshowFade,
+        'is-slideshow-none': slideshowNoAnimation
+      }"
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片预览"
+      tabindex="-1"
+      @click.self="close"
+    >
+        <header v-if="!barCollapsed" class="lightbox-bar" @click.self="close">
+          <div class="lightbox-bar-head">
+            <div class="lightbox-title">
+              <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
+            </div>
+            <button
+              ref="collapseButton"
+              type="button"
+              class="lightbox-bar-toggle"
+              title="隐藏菜单栏"
+              aria-label="隐藏菜单栏"
+              @click="toggleBar"
+            >
+              <LightboxIcon name="chevron-up" />
+            </button>
           </div>
           <div class="lightbox-actions">
+            <button
+              v-if="isPhoto"
+              type="button"
+              class="lightbox-btn"
+              :class="{ 'is-active': infoOpen }"
+              :title="infoOpen ? '隐藏图片详情' : '显示图片详情'"
+              :aria-label="infoOpen ? '隐藏图片详情' : '显示图片详情'"
+              :aria-pressed="infoOpen ? 'true' : 'false'"
+              @click="infoOpen = !infoOpen"
+            >
+              <LightboxIcon name="info" />
+            </button>
+            <button
+              v-if="isPhoto && hasMultiple"
+              type="button"
+              class="lightbox-btn"
+              :class="{ 'is-active': slideshowPlaying }"
+              :title="slideshowPlaying ? '暂停幻灯片' : '播放幻灯片'"
+              :aria-label="slideshowPlaying ? '暂停幻灯片' : '播放幻灯片'"
+              :aria-pressed="slideshowPlaying"
+              @click="toggleSlideshow"
+            >
+              <LightboxIcon :name="slideshowPlaying ? 'pause' : 'play'" />
+            </button>
+            <label v-if="current.kind === 'video'" class="lightbox-speed" title="视频播放速度">
+              <span>倍速</span>
+              <select
+                v-model.number="videoSpeed"
+                aria-label="视频播放速度"
+                @change="saveVideoSpeed"
+              >
+                <option v-for="speed in videoSpeedOptions" :key="speed" :value="speed">
+                  {{ speed }}×
+                </option>
+              </select>
+            </label>
+            <button
+              v-if="current.kind === 'video' && hasMultiple"
+              type="button"
+              class="lightbox-btn lightbox-loop-btn"
+              :class="{ 'is-active': videoListLoop }"
+              :title="videoListLoop ? '列表循环：开，播放完自动播放下一个' : '列表循环：关，播放完暂停'"
+              :aria-label="videoListLoop ? '关闭列表循环，播放完暂停' : '开启列表循环，播放完自动播放下一个'"
+              :aria-pressed="videoListLoop"
+              @click="toggleVideoListLoop"
+            >
+              <LightboxIcon name="repeat" />
+              <span class="lightbox-loop-label">列表循环</span>
+            </button>
             <button
               v-if="showFavorite !== false"
               type="button"
@@ -137,10 +741,12 @@ onBeforeUnmount(() => {
               :class="{ 'is-favorite': current.is_favorite }"
               :disabled="busy"
               :title="current.is_favorite ? '取消收藏' : '收藏图片'"
+              :aria-label="current.is_favorite ? '取消收藏' : '收藏图片'"
+              :aria-pressed="current.is_favorite"
               @click="toggleFavorite"
             >
-              <UIcon
-                :name="busy ? 'i-lucide-loader-circle' : 'i-lucide-heart'"
+              <LightboxIcon
+                :name="busy ? 'loader' : 'heart'"
                 :class="{ 'animate-spin': busy }"
               />
             </button>
@@ -150,50 +756,83 @@ onBeforeUnmount(() => {
               rel="noopener"
               class="lightbox-btn"
               title="在新标签打开原图"
+              aria-label="在新标签打开原图"
             >
-              <UIcon name="i-lucide-external-link" />
+              <LightboxIcon name="external-link" />
             </a>
             <a
               :href="gallery.fileUrl(current, true)"
               class="lightbox-btn"
               title="下载原文件"
+              aria-label="下载原文件"
             >
-              <UIcon name="i-lucide-download" />
+              <LightboxIcon name="download" />
             </a>
             <button
               type="button"
               class="lightbox-btn is-danger"
               :disabled="busy"
-              title="删除到删除目录"
-              @click="deleteCurrent"
+              :title="deleteActionLabel"
+              :aria-label="deleteActionLabel"
+              @click="deleteConfirmOpen = true"
             >
-              <UIcon name="i-lucide-trash-2" />
+              <LightboxIcon name="trash" />
             </button>
-            <button type="button" class="lightbox-btn" title="关闭 (Esc)" @click="close">
-              <UIcon name="i-lucide-x" />
+            <button ref="closeButton" type="button" class="lightbox-btn" title="关闭 (Esc)" aria-label="关闭预览" @click="close">
+              <LightboxIcon name="x" />
             </button>
           </div>
         </header>
 
-        <div class="lightbox-stage" @click.self="close">
+        <button
+          v-if="barCollapsed"
+          ref="showBarButton"
+          type="button"
+          class="lightbox-show-bar"
+          title="显示菜单栏"
+          aria-label="显示菜单栏"
+          @click="toggleBar"
+        >
+          <LightboxIcon name="chevron-down" />
+          菜单
+        </button>
+
+        <div class="lightbox-body" @wheel="onWheel">
+        <div ref="stageRef" class="lightbox-stage" @click.self="close">
           <button
             v-if="hasMultiple"
             type="button"
             class="lightbox-nav is-prev"
             title="上一张 (←)"
-            :disabled="navigating"
+            aria-label="上一张"
+            :disabled="navigating || atStart"
             @click.stop="go(-1)"
           >
-            <UIcon name="i-lucide-chevron-left" />
+            <LightboxIcon name="chevron-left" />
           </button>
 
-          <div class="lightbox-media" @click.stop>
+          <div
+            class="lightbox-media"
+            :class="{ 'is-panning': panning }"
+            title="双击切换 100% / 适应屏幕；滚轮切换上一张 / 下一张；Ctrl + 滚轮缩放；放大后拖动查看"
+            @click.stop
+            @dblclick.stop="toggleZoom"
+            @pointerdown="startPan"
+            @pointermove="movePan"
+            @pointerup="endPan"
+            @pointercancel="endPan"
+            @touchstart="onTouchStart"
+            @touchmove="onTouchMove"
+            @touchend="onTouchEnd"
+            @touchcancel="onTouchCancel"
+          >
             <div v-if="!loaded && current.kind === 'image'" class="lightbox-spinner">
               <UIcon name="i-lucide-loader-circle" class="animate-spin" />
             </div>
 
             <video
               v-if="current.kind === 'video'"
+              ref="videoRef"
               :key="current.id"
               :src="gallery.fileUrl(current)"
               :poster="gallery.thumbUrl(current)"
@@ -201,6 +840,9 @@ onBeforeUnmount(() => {
               controls
               autoplay
               playsinline
+              @loadedmetadata="applyVideoSpeed"
+              @play="applyVideoSpeed"
+              @ended="onVideoEnded"
             />
 
             <img
@@ -209,8 +851,9 @@ onBeforeUnmount(() => {
               :src="src"
               :alt="current.name"
               class="lightbox-img"
-              :class="{ 'is-loaded': loaded }"
-              @load="loaded = true"
+              :class="{ 'is-loaded': loaded, 'is-zoomed': zoom > minZoom + 0.005 }"
+              :style="imageStyle"
+              @load="onImageLoad"
               @error="failed = true"
             />
 
@@ -228,26 +871,76 @@ onBeforeUnmount(() => {
             type="button"
             class="lightbox-nav is-next"
             title="下一张 (→)"
-            :disabled="navigating"
+            aria-label="下一张"
+            :disabled="navigating || atEnd"
             @click.stop="go(1)"
           >
-            <UIcon name="i-lucide-chevron-right" />
+            <LightboxIcon name="chevron-right" />
           </button>
         </div>
 
-        <footer class="lightbox-foot">
+        <aside v-if="infoOpen && isPhoto" class="archive-viewer-info lightbox-info" aria-label="图片详情">
+          <p class="archive-viewer-kicker">
+            <UIcon name="i-lucide-image" />
+            图片详情
+          </p>
+          <h2 v-if="showName" :title="current.name">{{ displayName }}</h2>
+          <p v-if="showFolder" class="archive-viewer-sub" :title="current.folder">{{ current.folder || '根目录' }}</p>
+
+          <dl class="archive-viewer-facts">
+            <div>
+              <dt>序号</dt>
+              <dd>{{ globalIndex }} / {{ totalCount }}</dd>
+            </div>
+            <div v-if="showDimensions">
+              <dt>尺寸</dt>
+              <dd>{{ current.width && current.height ? `${current.width} × ${current.height}` : '未知' }}</dd>
+            </div>
+            <div v-if="showSize">
+              <dt>大小</dt>
+              <dd>{{ formatBytes(current.size) }}</dd>
+            </div>
+            <div>
+              <dt>格式</dt>
+              <dd>{{ ext }}</dd>
+            </div>
+            <div v-if="showTakenAt">
+              <dt>拍摄时间</dt>
+              <dd>{{ takenText }}</dd>
+            </div>
+            <div>
+              <dt>收藏</dt>
+              <dd>{{ current.is_favorite ? '已收藏' : '未收藏' }}</dd>
+            </div>
+          </dl>
+
+          <a :href="gallery.fileUrl(current, true)" class="archive-viewer-download">
+            <UIcon name="i-lucide-download" />
+            下载原图
+          </a>
+          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换、双指缩放；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击切换缩放，点击空白关闭</p>
+        </aside>
+        </div>
+
+        <footer class="lightbox-foot" @click.self="close">
           <p v-if="actionError" class="lightbox-action-error">
             <UIcon name="i-lucide-circle-alert" /> {{ actionError }}
           </p>
-          <div class="lightbox-meta">
-            <span v-if="current.is_live" class="photo-chip is-live">实况照片</span>
-            <span v-if="current.kind === 'video'" class="photo-chip">
-              视频 {{ formatDuration(current.duration) }}
+          <div
+            v-if="!infoOpen && (showName || showSize || (showDimensions && current.width && current.height))"
+            class="lightbox-caption"
+          >
+            <span v-if="showName" class="lightbox-caption-name" :title="current.name">
+              {{ current.name }}
             </span>
-            <span>{{ takenText }}</span>
-            <span v-if="current.width">{{ current.width }} × {{ current.height }}</span>
-            <span>{{ formatBytes(current.size) }}</span>
-            <span class="lightbox-path" :title="current.folder">{{ current.folder || '根目录' }}</span>
+            <span
+              v-if="showSize || (showDimensions && current.width && current.height)"
+              class="lightbox-caption-meta"
+            >
+              <span v-if="showSize">{{ formatBytes(current.size) }}</span>
+              <span v-if="showSize && showDimensions && current.width && current.height" class="lightbox-caption-dot">·</span>
+              <span v-if="showDimensions && current.width && current.height">{{ current.width }} × {{ current.height }}</span>
+            </span>
           </div>
 
           <div v-if="items.length > 1" class="lightbox-strip">
@@ -264,5 +957,16 @@ onBeforeUnmount(() => {
           </div>
         </footer>
     </div>
+
+    <ConfirmDialog
+      :open="deleteConfirmOpen"
+      :title="deleteConfirmTitle"
+      :message="deleteConfirmMessage"
+      :confirm-label="deleteIsUnfavorite ? '取消收藏' : '移动到删除目录'"
+      danger
+      :busy="busy"
+      @cancel="deleteConfirmOpen = false"
+      @confirm="deleteCurrent"
+    />
   </Teleport>
 </template>

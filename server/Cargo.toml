@@ -1,6 +1,6 @@
 [package]
 name = "gallery-server"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 
 [dependencies]
@@ -23,9 +23,18 @@ tower-http = { version = "0.7.1", features = ["fs", "trace", "compression-gzip",
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 walkdir = "2.5.1"
-zip = "2.4.2"
 encoding_rs = "0.8.35"
+flate2 = "1.1"
 rust-embed = { version = "8", features = ["debug-embed"] }
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

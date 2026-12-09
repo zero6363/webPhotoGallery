@@ -403,7 +403,7 @@ fn migrate_gally(
             );
             conn.execute(
                 "INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, indexed_at, missing)
-                 VALUES(?1,?2,?3,?4,?5,0,?6,?7,?8)
+                 VALUES(?1,?2,?3,?4,?5,-1,0,NULL,?6)
                  ON CONFLICT(path) DO NOTHING",
                 params![
                     path,
@@ -411,8 +411,6 @@ fn migrate_gally(
                     size,
                     mtime,
                     fingerprint,
-                    row.get::<_, i64>(4).unwrap_or(0),
-                    gallery_server::util::now_local_string(),
                     if exists { 0 } else { 1 },
                 ],
             )?;

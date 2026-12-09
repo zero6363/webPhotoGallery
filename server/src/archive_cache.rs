@@ -1,0 +1,412 @@
+use crate::db::ArchiveFull;
+use crate::state::AppState;
+use crate::thumbs;
+use anyhow::{anyhow, Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+const READY_MARKER: &str = ".ready";
+const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ArchiveCacheInfo {
+    pub ready: bool,
+    pub path: PathBuf,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+
+/// 缓存目录使用「压缩包名称 + 指纹短后缀」，而不是随机层级目录。
+/// 指纹后缀是稳定的 8 位标识，同一个压缩包重复打开会复用同一个目录。
+pub fn cache_dir_name(name: &str, fingerprint: &str) -> String {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let mut base: String = stem
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    base = base.trim().trim_matches('.').trim().to_string();
+    if base.is_empty() {
+        base = "archive".to_string();
+    }
+    if base.chars().count() > 64 {
+        base = base.chars().take(64).collect();
+    }
+    format!("{}_{}", base, fingerprint_suffix(fingerprint))
+}
+
+fn fingerprint_suffix(fingerprint: &str) -> String {
+    let fingerprint = fingerprint.trim();
+    if fingerprint.len() >= 8
+        && fingerprint
+            .chars()
+            .take(8)
+            .all(|ch| ch.is_ascii_hexdigit())
+    {
+        return fingerprint[..8].to_ascii_lowercase();
+    }
+    crate::util::sha256_hex(fingerprint)
+        .chars()
+        .take(8)
+        .collect()
+}
+
+pub fn cache_dir(state: &AppState, archive: &ArchiveFull) -> PathBuf {
+    state
+        .config()
+        .zip_cache_root(&state.base)
+        .join(cache_dir_name(&archive.name, &archive.fingerprint))
+}
+
+/// 缓存文件名只使用条目索引和扩展名，避免压缩包内的路径穿越或重名。
+pub fn entry_path(dir: &Path, idx: i64, name: &str) -> PathBuf {
+    let ext = Path::new(name)
+        .extension()
+        .map(|v| v.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ext: String = ext
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    let file_name = if ext.is_empty() {
+        format!("{:07}.img", idx)
+    } else {
+        format!("{:07}.{}", idx, ext)
+    };
+    dir.join(file_name)
+}
+
+pub fn is_ready(dir: &Path) -> bool {
+    dir.join(READY_MARKER).is_file()
+}
+
+fn info(path: PathBuf) -> ArchiveCacheInfo {
+    let ready = is_ready(&path);
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    if path.is_dir() {
+        for entry in walkdir::WalkDir::new(&path).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if entry.file_name() == READY_MARKER {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+    ArchiveCacheInfo {
+        ready,
+        path,
+        files,
+        bytes,
+    }
+}
+
+pub fn cache_info(state: &AppState, archive: &ArchiveFull) -> ArchiveCacheInfo {
+    info(cache_dir(state, archive))
+}
+
+/// 只检查 ready 标记，不扫描目录、不创建缓存。用于书架列表展示缓存状态。
+pub fn is_cached(state: &AppState, archive: &ArchiveFull) -> bool {
+    is_ready(&cache_dir(state, archive))
+}
+
+pub fn ensure_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<ArchiveCacheInfo> {
+    let dir = cache_dir(state, archive);
+    if is_ready(&dir) {
+        state.finish_archive_progress(archive.id, None);
+        return Ok(info(dir));
+    }
+
+    let entries = state.db.archive_entries(archive.id, true);
+    let bytes_total = entries
+        .iter()
+        .map(|entry| entry.size.max(0) as u64)
+        .sum::<u64>();
+    state.begin_archive_progress(archive.id, entries.len(), bytes_total);
+    let result = extract_archive(state, archive, &dir);
+    if let Err(err) = &result {
+        state.finish_archive_progress(archive.id, Some(err.to_string()));
+    } else {
+        state.finish_archive_progress(archive.id, None);
+    }
+    result
+}
+
+/// 把压缩包解压缓存加入全局串行队列。解压本身很重，允许多个压缩包
+/// 同时解压会拖慢磁盘和预览；这里保证同一时刻只有一个任务执行。
+pub fn enqueue_archive_cache(state: &AppState, archive: &ArchiveFull) -> bool {
+    if is_cached(state, archive) {
+        state.finish_archive_progress(archive.id, None);
+        return false;
+    }
+    if state
+        .archive_progress_for(archive.id)
+        .is_some_and(|progress| progress.running || progress.queued)
+    {
+        return false;
+    }
+
+    let (position, queue_len, queued_ids) = {
+        let Ok(mut queue) = state.archive_cache_queue.lock() else {
+            return false;
+        };
+        if queue.iter().any(|queued| *queued == archive.id) {
+            return false;
+        }
+        queue.push_back(archive.id);
+        let ids: Vec<i64> = queue.iter().copied().collect();
+        (ids.len(), ids.len(), ids)
+    };
+    state.queue_archive_progress(archive.id, position, queue_len);
+    state.set_archive_queue_positions(&queued_ids);
+
+    if !state
+        .archive_cache_worker_running
+        .swap(true, Ordering::AcqRel)
+    {
+        let state = state.clone();
+        std::thread::spawn(move || archive_cache_worker(state));
+    }
+    true
+}
+
+fn archive_cache_worker(state: AppState) {
+    loop {
+        let id = {
+            let Ok(mut queue) = state.archive_cache_queue.lock() else {
+                return;
+            };
+            queue.pop_front()
+        };
+        let Some(id) = id else {
+            state
+                .archive_cache_worker_running
+                .store(false, Ordering::Release);
+            let has_more = state
+                .archive_cache_queue
+                .lock()
+                .map(|queue| !queue.is_empty())
+                .unwrap_or(false);
+            if has_more
+                && state
+                    .archive_cache_worker_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        };
+
+        let queued_ids: Vec<i64> = state
+            .archive_cache_queue
+            .lock()
+            .map(|queue| queue.iter().copied().collect())
+            .unwrap_or_default();
+        state.set_archive_queue_positions(&queued_ids);
+
+        let archive = state.db.archive_by_id(id);
+        match archive {
+            Some(archive) => {
+                let dir = cache_dir(&state, &archive);
+                if is_ready(&dir) {
+                    state.finish_archive_progress(archive.id, None);
+                } else {
+                    let _ = ensure_archive_cache(&state, &archive);
+                }
+            }
+            None => state.finish_archive_progress(id, Some("压缩包已不存在".into())),
+        }
+
+        let has_more = state
+            .archive_cache_queue
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(false);
+        if !has_more {
+            state
+                .archive_cache_worker_running
+                .store(false, Ordering::Release);
+            let race = state
+                .archive_cache_queue
+                .lock()
+                .map(|queue| !queue.is_empty())
+                .unwrap_or(false);
+            if race
+                && state
+                    .archive_cache_worker_running
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+fn extract_archive(
+    state: &AppState,
+    archive: &ArchiveFull,
+    dir: &Path,
+) -> Result<ArchiveCacheInfo> {
+    fs::create_dir_all(dir)
+        .with_context(|| format!("创建压缩包缓存目录失败: {}", dir.display()))?;
+
+    // 清理上次中断留下的不完整文件，但保留已经存在的完整条目。
+    for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
+        if entry.file_type().is_file()
+            && entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".part")
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+
+    let entries = state.db.archive_entries(archive.id, true);
+    let mut done = 0usize;
+    let mut bytes_done = 0u64;
+    if !entries.is_empty() {
+        let mut zip = crate::zip_read::ZipFile::open(Path::new(&archive.path))
+            .with_context(|| format!("读取压缩包失败: {}", archive.path))?;
+        for entry in &entries {
+            state.update_archive_progress(archive.id, done, bytes_done, &entry.name);
+            let dest = entry_path(dir, entry.index, &entry.name);
+            let entry_bytes = entry.size.max(0) as u64;
+            if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+                done += 1;
+                bytes_done += entry_bytes;
+                state.update_archive_progress(archive.id, done, bytes_done, &entry.name);
+                continue;
+            }
+            let meta = zip
+                .entry(entry.index)
+                .ok_or_else(|| anyhow!("压缩包条目不存在: {}", entry.name))?;
+            if meta.is_dir {
+                done += 1;
+                bytes_done += entry_bytes;
+                state.update_archive_progress(archive.id, done, bytes_done, &entry.name);
+                continue;
+            }
+            if meta.size > MAX_ENTRY_BYTES {
+                return Err(anyhow!("压缩包条目过大: {}", entry.name));
+            }
+            let zipped_bytes = meta.size;
+            let tmp = dest.with_extension(format!("{}.part", std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            let result = (|| -> Result<()> {
+                zip.extract_entry_to_file(entry.index, &tmp, MAX_ENTRY_BYTES)?;
+                if dest.exists() {
+                    fs::remove_file(&dest)?;
+                }
+                fs::rename(&tmp, &dest)?;
+                Ok(())
+            })();
+            if let Err(err) = result {
+                let _ = fs::remove_file(&tmp);
+                return Err(err)
+                    .with_context(|| format!("解压压缩包条目失败: {}", entry.name));
+            }
+            done += 1;
+            bytes_done += zipped_bytes;
+            state.update_archive_progress(archive.id, done, bytes_done, &entry.name);
+        }
+    }
+
+    // 只有全部图片都落盘后才写入 ready 标记，避免半成品被当成完整缓存。
+    let marker = dir.join(READY_MARKER);
+    let tmp = dir.join(format!(".ready.{}.tmp", std::process::id()));
+    fs::write(&tmp, b"ok")
+        .with_context(|| format!("写入压缩包缓存标记失败: {}", tmp.display()))?;
+    if marker.exists() {
+        let _ = fs::remove_file(&marker);
+    }
+    fs::rename(&tmp, &marker)
+        .with_context(|| format!("完成压缩包缓存标记失败: {}", marker.display()))?;
+    Ok(info(dir.to_path_buf()))
+}
+
+/// 删除当前压缩包的解压缓存；旧的封面/内页缩略图缓存也会一起清理。
+pub fn drop_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<u64> {
+    let dir = cache_dir(state, archive);
+    let bytes = dir_size_bytes(&dir);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("删除压缩包缓存失败: {}", dir.display()))?;
+    }
+    let entries = state.db.archive_entries(archive.id, false);
+    let freed_thumbs = thumbs::drop_archive_thumb_cache(state, &archive.fingerprint, &entries);
+    let freed_cover =
+        thumbs::drop_archive_cover_cache(state, &archive.fingerprint, archive.cover_entry);
+    Ok(bytes + freed_thumbs + freed_cover)
+}
+
+/// 只清理数据库里源压缩包已不存在的解压缓存和封面/内页缩略图。
+/// 源压缩包还在的缓存全部保留；返回（释放字节数，处理过的压缩包记录数）。
+pub fn drop_missing_source_caches(state: &AppState) -> (u64, usize) {
+    let mut freed = 0u64;
+    let mut cleaned = 0usize;
+    for (id, path, _) in state.db.all_archive_paths() {
+        if Path::new(&path).is_file() {
+            continue;
+        }
+        let Some(archive) = state.db.archive_by_id(id) else {
+            continue;
+        };
+        if let Ok(bytes) = drop_archive_cache(state, &archive) {
+            freed += bytes;
+            cleaned += 1;
+        }
+    }
+    (freed, cleaned)
+}
+
+pub fn clear_all(state: &AppState) -> Result<u64> {
+    let root = state.config().zip_cache_root(&state.base);
+    let bytes = dir_size_bytes(&root);
+    if root.exists() {
+        fs::remove_dir_all(&root)
+            .with_context(|| format!("清空压缩包缓存失败: {}", root.display()))?;
+    }
+    fs::create_dir_all(&root)
+        .with_context(|| format!("重建压缩包缓存目录失败: {}", root.display()))?;
+    Ok(bytes)
+}
+
+pub fn cache_size_bytes(state: &AppState) -> u64 {
+    dir_size_bytes(&state.config().zip_cache_root(&state.base))
+}
+
+fn dir_size_bytes(root: &Path) -> u64 {
+    if !root.exists() {
+        return 0;
+    }
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}

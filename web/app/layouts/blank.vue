@@ -1,5 +1,5 @@
 <template>
-  <main class="min-h-screen grid place-items-center p-4">
+  <main class="blank-shell">
     <slot />
   </main>
 </template>

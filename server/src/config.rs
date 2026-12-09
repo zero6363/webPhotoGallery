@@ -5,6 +5,24 @@ use std::path::{Path, PathBuf};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScanRootOption {
+    pub path: String,
+    pub photos: bool,
+    pub archives: bool,
+}
+
+impl Default for ScanRootOption {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            photos: true,
+            archives: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -12,6 +30,8 @@ pub struct Config {
     pub port: u16,
     pub password: String,
     pub scan_roots: Vec<String>,
+    #[serde(default)]
+    pub scan_root_options: Vec<ScanRootOption>,
     pub scan_photos: bool,
     pub scan_archives: bool,
     pub cache_dir: String,
@@ -23,11 +43,79 @@ pub struct Config {
     pub thumb_size: u32,
     pub preview_size: u32,
     pub thumb_quality: u8,
+    #[serde(default = "default_true")]
+    pub detail_show_original: bool,
+    #[serde(default = "default_scan_threads")]
+    pub scan_threads: u32,
     pub page_size: u32,
+    #[serde(default = "default_sort_key")]
+    pub sort_key: String,
+    #[serde(default = "default_sort_dir")]
+    pub sort_dir: String,
+    #[serde(default = "default_gallery_image_mode")]
+    pub gallery_image_mode: String,
+    #[serde(default = "default_image_layout")]
+    pub image_layout: String,
+    #[serde(default = "default_slideshow_interval_ms")]
+    pub slideshow_interval_ms: u32,
+    #[serde(default = "default_slideshow_animation")]
+    pub slideshow_animation: String,
     pub ffmpeg_path: String,
     pub autostart: bool,
     pub close_to_tray: bool,
     pub start_minimized: bool,
+    #[serde(default = "default_true")]
+    pub show_file_name: bool,
+    #[serde(default = "default_true")]
+    pub show_file_size: bool,
+    #[serde(default = "default_true")]
+    pub show_dimensions: bool,
+    #[serde(default = "default_true")]
+    pub show_taken_at: bool,
+    #[serde(default = "default_true")]
+    pub show_folder: bool,
+    #[serde(default = "default_true")]
+    pub lightbox_show_file_name: bool,
+    #[serde(default = "default_true")]
+    pub lightbox_show_file_size: bool,
+    #[serde(default = "default_true")]
+    pub lightbox_show_dimensions: bool,
+    #[serde(default)]
+    pub lightbox_show_taken_at: bool,
+    #[serde(default)]
+    pub lightbox_show_folder: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_sort_key() -> String {
+    "mtime".into()
+}
+
+fn default_sort_dir() -> String {
+    "desc".into()
+}
+
+fn default_gallery_image_mode() -> String {
+    "thumb".into()
+}
+
+fn default_image_layout() -> String {
+    "masonry".into()
+}
+
+fn default_slideshow_interval_ms() -> u32 {
+    3000
+}
+
+fn default_slideshow_animation() -> String {
+    "fade".into()
+}
+
+fn default_scan_threads() -> u32 {
+    1
 }
 
 impl Default for Config {
@@ -37,6 +125,7 @@ impl Default for Config {
             port: 55000,
             password: String::new(),
             scan_roots: Vec::new(),
+            scan_root_options: Vec::new(),
             scan_photos: true,
             scan_archives: true,
             cache_dir: "cache".into(),
@@ -48,11 +137,29 @@ impl Default for Config {
             thumb_size: 1024,
             preview_size: 1600,
             thumb_quality: 85,
+            detail_show_original: true,
+            scan_threads: default_scan_threads(),
             page_size: 60,
+            sort_key: default_sort_key(),
+            sort_dir: default_sort_dir(),
+            gallery_image_mode: default_gallery_image_mode(),
+            image_layout: default_image_layout(),
+            slideshow_interval_ms: default_slideshow_interval_ms(),
+            slideshow_animation: default_slideshow_animation(),
             ffmpeg_path: String::new(),
             autostart: false,
             close_to_tray: true,
             start_minimized: false,
+            show_file_name: true,
+            show_file_size: true,
+            show_dimensions: true,
+            show_taken_at: true,
+            show_folder: true,
+            lightbox_show_file_name: true,
+            lightbox_show_file_size: true,
+            lightbox_show_dimensions: true,
+            lightbox_show_taken_at: false,
+            lightbox_show_folder: false,
         }
     }
 }
@@ -88,6 +195,44 @@ impl Config {
         } else {
             base.join(p)
         }
+    }
+
+    /// 返回某个扫描根目录的有效扫描内容。
+    /// 新配置没有该目录的独立选项时，回退到旧版全局开关，保证老配置行为不变。
+    pub fn scan_options_for(&self, path: &Path) -> ScanRootOption {
+        let path_str = path.to_string_lossy().to_string();
+        let key = scan_path_key(&path_str);
+        self.scan_root_options
+            .iter()
+            .find(|option| scan_path_key(&option.path) == key)
+            .cloned()
+            .unwrap_or_else(|| ScanRootOption {
+                path: path_str,
+                photos: self.scan_photos,
+                archives: self.scan_archives,
+            })
+    }
+
+    /// 扫描子目录时，向上寻找最近的扫描根目录选项；
+    /// 否则子目录重扫会错误地回退到全局开关。
+    pub fn scan_options_for_scope(&self, path: &Path) -> ScanRootOption {
+        let path_key = scan_path_key(&path.to_string_lossy());
+        let mut best: Option<(usize, ScanRootOption)> = None;
+        for option in &self.scan_root_options {
+            let root_key = scan_path_key(&option.path);
+            if root_key.is_empty() {
+                continue;
+            }
+            let contains = path_key == root_key
+                || path_key
+                    .strip_prefix(&root_key)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if contains && best.as_ref().map(|(len, _)| root_key.len() > *len).unwrap_or(true) {
+                best = Some((root_key.len(), option.clone()));
+            }
+        }
+        best.map(|(_, option)| option)
+            .unwrap_or_else(|| self.scan_options_for(path))
     }
 
     pub fn cache_path(&self, base: &Path) -> PathBuf {
@@ -147,6 +292,14 @@ impl Config {
     }
 }
 
+fn scan_path_key(value: &str) -> String {
+    value
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
 pub fn resolve_base_dir() -> PathBuf {
     if let Ok(v) = std::env::var("GALLERY_HOME") {
         if !v.trim().is_empty() {
@@ -161,4 +314,76 @@ pub fn resolve_base_dir() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn missing_display_flags_stay_visible() {
+        let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
+        assert!(cfg.show_file_name);
+        assert!(cfg.show_file_size);
+        assert!(cfg.show_dimensions);
+        assert!(cfg.show_taken_at);
+        assert!(cfg.show_folder);
+    }
+
+    #[test]
+    fn missing_sort_settings_keep_legacy_order() {
+        let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
+        assert_eq!(cfg.sort_key, "mtime");
+        assert_eq!(cfg.sort_dir, "desc");
+    }
+
+    #[test]
+    fn missing_image_layout_defaults_to_masonry() {
+        let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
+        assert_eq!(cfg.image_layout, "masonry");
+
+        let cfg: Config =
+            serde_json::from_str(r#"{"host":"127.0.0.1","image_layout":"contain"}"#).unwrap();
+        assert_eq!(cfg.image_layout, "contain");
+    }
+
+    #[test]
+    fn missing_slideshow_settings_use_safe_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
+        assert_eq!(cfg.slideshow_interval_ms, 3000);
+        assert_eq!(cfg.slideshow_animation, "fade");
+    }
+
+    #[test]
+    fn old_config_falls_back_to_global_scan_flags() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"scan_roots":["D:\\Photos"],"scan_photos":false,"scan_archives":true}"#,
+        )
+        .unwrap();
+        let option = cfg.scan_options_for(std::path::Path::new(r"D:\Photos"));
+        assert!(!option.photos);
+        assert!(option.archives);
+    }
+
+    #[test]
+    fn per_root_scan_options_override_global_flags() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "scan_roots":["D:\\Photos","D:\\Books"],
+                "scan_photos":true,
+                "scan_archives":true,
+                "scan_root_options":[
+                    {"path":"d:/photos/","photos":true,"archives":false},
+                    {"path":"D:\\Books","photos":false,"archives":true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let photos = cfg.scan_options_for(std::path::Path::new(r"D:\Photos"));
+        let books = cfg.scan_options_for(std::path::Path::new(r"D:\Books"));
+        assert!(photos.photos);
+        assert!(!photos.archives);
+        assert!(!books.photos);
+        assert!(books.archives);
+    }
 }

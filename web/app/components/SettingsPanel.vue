@@ -1,18 +1,70 @@
 <script setup lang="ts">
+import { onBeforeRouteLeave } from 'vue-router'
+
+function breakPath(path: string) {
+  return path.replace(/([\\/])/g, '$1\u200B')
+}
+
+function pathKey(path: string) {
+  return path.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function effectiveRootOptions(data: Settings): ScanRootOption[] {
+  const saved = new Map((data.scan_root_options ?? []).map(option => [pathKey(option.path), option]))
+  return data.scan_roots.map((path) => {
+    const option = saved.get(pathKey(path))
+    return {
+      path,
+      photos: option?.photos ?? data.scan_photos,
+      archives: option?.archives ?? data.scan_archives,
+    }
+  })
+}
+
 const props = withDefaults(defineProps<{ mode?: 'web' | 'desktop' }>(), { mode: 'web' })
 const isDesktopMode = computed(() => props.mode === 'desktop')
 const openingGallery = ref(false)
+const scan = useScan()
+
+function normalizedScanPath(path: string) {
+  return path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+function rootScanBusy(path: string) {
+  if (
+    !scan.status.value.running &&
+    scan.status.value.queued === 0 &&
+    scan.status.value.phase !== 'queued'
+  ) return false
+  const target = normalizedScanPath(path)
+  if (normalizedScanPath(scan.status.value.scope || '') === target) return true
+  return scan.status.value.queue.some((item) => normalizedScanPath(item) === target)
+}
+
+async function rescanRoot(path: string) {
+  if (rootScanBusy(path)) return
+  await scan.start(path)
+}
 
 interface Settings {
   host: string
   port: number
   scan_roots: string[]
+  scan_root_options?: ScanRootOption[]
   scan_photos: boolean
   scan_archives: boolean
   page_size: number
+  sort_key: string
+  sort_dir: string
+  gallery_image_mode: string
+  image_layout: string
+  slideshow_interval_ms: number
+  slideshow_animation: string
   thumb_size: number
   preview_size: number
   thumb_quality: number
+  detail_show_original: boolean
+  scan_threads: number
   thumb_cache_dir: string
   zip_cache_dir: string
   trash_dir: string
@@ -24,7 +76,23 @@ interface Settings {
   autostart: boolean
   close_to_tray: boolean
   start_minimized: boolean
+  show_file_name: boolean
+  show_file_size: boolean
+  show_dimensions: boolean
+  show_taken_at: boolean
+  show_folder: boolean
+  lightbox_show_file_name: boolean
+  lightbox_show_file_size: boolean
+  lightbox_show_dimensions: boolean
+  lightbox_show_taken_at: boolean
+  lightbox_show_folder: boolean
   version: string
+}
+
+interface ScanRootOption {
+  path: string
+  photos: boolean
+  archives: boolean
 }
 
 interface FfmpegResult {
@@ -34,10 +102,34 @@ interface FfmpegResult {
   version: string | null
 }
 
+interface ServerInfo {
+  running: boolean
+  host: string
+  port: number
+  local_url: string
+  lan_url: string | null
+  access_url: string
+  fallback_used?: boolean
+  bound_hosts?: string[]
+  password_required: boolean
+  version: string
+}
+
+type PickerTarget = 'newRoot' | 'favorite' | 'trash' | 'thumb' | 'zip' | 'replace'
+
 const api = useApi()
+const gallery = useGallery()
+const scanBusy = computed(
+  () =>
+    scan.status.value.running ||
+    scan.status.value.queued > 0 ||
+    scan.status.value.phase === 'queued'
+)
 const settings = ref<Settings | null>(null)
 const loading = ref(true)
 const saving = ref(false)
+const refreshing = ref(false)
+const refreshConfirmOpen = ref(false)
 const message = ref('')
 const error = ref('')
 const newRoot = ref('')
@@ -46,8 +138,178 @@ const passwordEnabled = ref(false)
 const clearPassword = ref(false)
 const testing = ref(false)
 const ffmpegResult = ref<FfmpegResult | null>(null)
-const cache = ref({ thumb_bytes: 0, thumb_mb: 0 })
-const clearing = ref(false)
+const cache = ref({
+  thumb_bytes: 0,
+  thumb_mb: 0,
+  image_bytes: 0,
+  image_mb: 0,
+  archive_bytes: 0,
+  archive_mb: 0
+})
+const server = ref<ServerInfo | null>(null)
+const serverLoading = ref(true)
+const serverError = ref(false)
+const webAddress = computed(() => {
+  if (server.value?.lan_url) return server.value.lan_url
+  if (server.value?.local_url) return server.value.local_url
+  if (settings.value?.port) return `http://127.0.0.1:${settings.value.port}`
+  return ''
+})
+const clearingImages = ref(false)
+const confirmImageCacheOpen = ref(false)
+const clearingArchive = ref(false)
+const confirmArchiveCacheOpen = ref(false)
+const clearingOrphans = ref(false)
+const confirmOrphanCacheOpen = ref(false)
+const copyState = ref('')
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+const savedSnapshot = ref('')
+const pickerOpen = ref(false)
+const pickerTarget = ref<PickerTarget>('newRoot')
+const replaceIndex = ref(-1)
+
+const tocEl = ref<HTMLElement | null>(null)
+const tocActive = ref('settings-scan')
+const tocItems = computed(() => {
+  const items = [
+    { id: 'settings-scan', label: '图库与扫描' },
+    { id: 'settings-display', label: '显示与性能' },
+    { id: 'settings-sort', label: '相册排序' },
+    { id: 'settings-info', label: '信息显示' },
+    { id: 'settings-video', label: '视频与 ffmpeg' },
+    { id: 'settings-network', label: '访问与网络' }
+  ]
+  if (isDesktopMode.value) items.push({ id: 'settings-desktop', label: '桌面体验' })
+  items.push({ id: 'settings-storage', label: '存储与缓存' })
+  if (isDesktopMode.value) items.push({ id: 'settings-migrate', label: '导入旧数据' })
+  items.push({ id: 'settings-about', label: '关于' })
+  return items
+})
+
+let scrollRoot: HTMLElement | null = null
+let tocFrame = 0
+
+function updateTocActive() {
+  if (!import.meta.client) return
+  const ids = tocItems.value.map((item) => item.id)
+  const threshold = window.innerWidth <= 720 ? 92 : 18
+  const rootTop = scrollRoot?.getBoundingClientRect().top ?? 0
+  let current = ids[0]
+
+  for (const id of ids) {
+    const section = document.getElementById(id)
+    if (!section) continue
+    if (section.getBoundingClientRect().top - rootTop <= threshold) current = id
+  }
+
+  if (scrollRoot && scrollRoot.scrollTop + scrollRoot.clientHeight >= scrollRoot.scrollHeight - 6) {
+    const last = [...ids].reverse().find((id) => document.getElementById(id))
+    if (last) current = last
+  }
+
+  tocActive.value = current
+}
+
+function scheduleTocUpdate() {
+  if (tocFrame) return
+  tocFrame = window.requestAnimationFrame(() => {
+    tocFrame = 0
+    updateTocActive()
+  })
+}
+
+function bindTocScroll() {
+  if (!import.meta.client) return
+  const root = document.querySelector<HTMLElement>('.main-panel')
+  if (root !== scrollRoot) {
+    scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
+    scrollRoot = root
+    scrollRoot?.addEventListener('scroll', scheduleTocUpdate, { passive: true })
+  }
+  updateTocActive()
+}
+
+function selectToc(id: string) {
+  tocActive.value = id
+}
+
+watch(tocActive, (id) => {
+  if (!import.meta.client || window.innerWidth > 720 || !tocEl.value) return
+  const link = tocEl.value.querySelector<HTMLElement>(`a[href="#${id}"]`)
+  if (!link) return
+  const left = link.offsetLeft - (tocEl.value.clientWidth - link.offsetWidth) / 2
+  tocEl.value.scrollTo({ left, behavior: 'smooth' })
+})
+
+function formSnapshot() {
+  return JSON.stringify({
+    ...form,
+    passwordEnabled: passwordEnabled.value,
+    newPassword: newPassword.value,
+    clearPassword: clearPassword.value
+  })
+}
+
+const isDirty = computed(() => Boolean(savedSnapshot.value) && formSnapshot() !== savedSnapshot.value)
+
+function markSaved() {
+  savedSnapshot.value = formSnapshot()
+}
+
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!isDirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
+
+const router = useRouter()
+const leaveConfirmOpen = ref(false)
+const pendingPath = ref('')
+let bypassLeaveGuard = false
+
+onBeforeRouteLeave((to) => {
+  if (bypassLeaveGuard || !isDirty.value) return true
+  pendingPath.value = to.fullPath
+  leaveConfirmOpen.value = true
+  return false
+})
+
+async function confirmLeave() {
+  leaveConfirmOpen.value = false
+  const target = pendingPath.value || '/'
+  pendingPath.value = ''
+  bypassLeaveGuard = true
+  try {
+    await router.push(target)
+  } finally {
+    bypassLeaveGuard = false
+  }
+}
+
+function cancelLeave() {
+  leaveConfirmOpen.value = false
+  pendingPath.value = ''
+}
+
+const pickerInitialPath = computed(() => {
+  const raw =
+    pickerTarget.value === 'replace' && replaceIndex.value >= 0
+      ? form.scan_root_options[replaceIndex.value]?.path || ''
+      : pickerTarget.value === 'newRoot'
+        ? form.scan_root_options[0]?.path || ''
+        : pickerTarget.value === 'favorite'
+          ? form.favorite_dir
+          : pickerTarget.value === 'trash'
+            ? form.trash_dir
+            : pickerTarget.value === 'thumb'
+              ? form.thumb_cache_dir
+              : pickerTarget.value === 'zip'
+                ? form.zip_cache_dir
+                : ''
+  const trimmed = raw.trim()
+  if (/^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')) return trimmed
+  return form.scan_root_options[0]?.path || ''
+})
 
 async function openGallery() {
   openingGallery.value = true
@@ -63,13 +325,21 @@ async function openGallery() {
 const form = reactive({
   host: '0.0.0.0',
   port: 55000,
-  scan_roots: [] as string[],
+  scan_root_options: [] as ScanRootOption[],
   scan_photos: true,
   scan_archives: true,
   page_size: 60,
+  sort_key: 'mtime',
+  sort_dir: 'desc',
+  gallery_image_mode: 'thumb',
+  image_layout: 'masonry',
+  slideshow_interval_ms: 3000,
+  slideshow_animation: 'fade',
   thumb_size: 1024,
   preview_size: 1600,
   thumb_quality: 85,
+  detail_show_original: true,
+  scan_threads: 1,
   thumb_cache_dir: 'cache/thumbs',
   zip_cache_dir: 'cache/archives',
   trash_dir: 'trash',
@@ -77,8 +347,27 @@ const form = reactive({
   ffmpeg_path: '',
   autostart: false,
   close_to_tray: true,
-  start_minimized: false
+  start_minimized: false,
+  show_file_name: true,
+  show_file_size: true,
+  show_dimensions: true,
+  show_taken_at: true,
+  show_folder: true,
+  lightbox_show_file_name: true,
+  lightbox_show_file_size: true,
+  lightbox_show_dimensions: true,
+  lightbox_show_taken_at: false,
+  lightbox_show_folder: false
 })
+
+const originalImageMode = computed(() => form.gallery_image_mode === 'original')
+
+function normalizeSlideshowInterval() {
+  const value = Number(form.slideshow_interval_ms)
+  form.slideshow_interval_ms = Number.isFinite(value)
+    ? Math.min(3_600_000, Math.max(300, Math.round(value)))
+    : 3000
+}
 
 async function load() {
   loading.value = true
@@ -89,13 +378,25 @@ async function load() {
     Object.assign(form, {
       host: data.host,
       port: data.port,
-      scan_roots: [...data.scan_roots],
+      scan_root_options: effectiveRootOptions(data),
       scan_photos: data.scan_photos,
       scan_archives: data.scan_archives,
       page_size: data.page_size,
+      sort_key: data.sort_key || 'mtime',
+      sort_dir: data.sort_dir || 'desc',
+      gallery_image_mode: data.gallery_image_mode === 'original' ? 'original' : 'thumb',
+      image_layout: ['crop', 'contain', 'masonry'].includes(data.image_layout)
+        ? data.image_layout
+        : 'masonry',
+      slideshow_interval_ms: Math.max(300, Number(data.slideshow_interval_ms) || 3000),
+      slideshow_animation: ['none', 'fade'].includes(data.slideshow_animation)
+        ? data.slideshow_animation
+        : 'fade',
       thumb_size: data.thumb_size,
       preview_size: data.preview_size,
       thumb_quality: data.thumb_quality,
+      detail_show_original: data.detail_show_original !== false,
+      scan_threads: Math.min(16, Math.max(1, Number(data.scan_threads) || 1)),
       thumb_cache_dir: data.thumb_cache_dir,
       zip_cache_dir: data.zip_cache_dir,
       trash_dir: data.trash_dir,
@@ -103,14 +404,27 @@ async function load() {
       ffmpeg_path: data.ffmpeg_path,
       autostart: data.autostart,
       close_to_tray: data.close_to_tray,
-      start_minimized: data.start_minimized
+      start_minimized: data.start_minimized,
+      show_file_name: data.show_file_name !== false,
+      show_file_size: data.show_file_size !== false,
+      show_dimensions: data.show_dimensions !== false,
+      show_taken_at: data.show_taken_at !== false,
+      show_folder: data.show_folder !== false,
+      lightbox_show_file_name: data.lightbox_show_file_name !== false,
+      lightbox_show_file_size: data.lightbox_show_file_size !== false,
+      lightbox_show_dimensions: data.lightbox_show_dimensions !== false,
+      lightbox_show_taken_at: data.lightbox_show_taken_at === true,
+      lightbox_show_folder: data.lightbox_show_folder === true
     })
     passwordEnabled.value = data.password_required
     newPassword.value = ''
     clearPassword.value = false
     ffmpegResult.value = null
+    markSaved()
+    return true
   } catch {
     error.value = '无法读取设置，请确认本地服务正在运行。'
+    return false
   } finally {
     loading.value = false
   }
@@ -124,17 +438,112 @@ async function loadCache() {
   }
 }
 
+async function loadServerInfo() {
+  serverLoading.value = true
+  try {
+    server.value = await api<ServerInfo>('/api/server')
+    serverError.value = false
+  } catch {
+    serverError.value = true
+  } finally {
+    serverLoading.value = false
+  }
+}
+
+async function refreshConfig(force = false) {
+  if (refreshing.value || saving.value) return
+  if (isDirty.value && !force) {
+    refreshConfirmOpen.value = true
+    return
+  }
+  refreshConfirmOpen.value = false
+  message.value = ''
+  error.value = ''
+  refreshing.value = true
+  try {
+    const loaded = await load()
+    if (!loaded) return
+    await Promise.all([
+      gallery.ensureConfig(true),
+      loadCache(),
+      loadServerInfo(),
+      scan.refresh()
+    ])
+    message.value = '配置已刷新。'
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '刷新配置失败'
+  } finally {
+    refreshing.value = false
+  }
+}
+
+async function confirmRefreshConfig() {
+  refreshConfirmOpen.value = false
+  await refreshConfig(true)
+}
+
+async function copyWebAddress() {
+  const value = webAddress.value
+  if (!value) return
+  let ok = false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      ok = true
+    }
+  } catch {
+    // WebView 或非安全上下文可能拒绝剪贴板 API，下面退回 execCommand
+  }
+  if (!ok) {
+    const area = document.createElement('textarea')
+    area.value = value
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    try {
+      ok = document.execCommand('copy')
+    } catch {
+      ok = false
+    }
+    area.remove()
+  }
+  copyState.value = ok ? '已复制' : '复制失败'
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    copyState.value = ''
+  }, 1800)
+}
+
 function addRoot() {
   const path = newRoot.value.trim()
   if (!path) return
-  if (!form.scan_roots.some((r) => r.toLowerCase() === path.toLowerCase())) {
-    form.scan_roots.push(path)
+  if (!form.scan_root_options.some((root) => pathKey(root.path) === pathKey(path))) {
+    form.scan_root_options.push({ path, photos: true, archives: true })
   }
   newRoot.value = ''
 }
 
 function removeRoot(index: number) {
-  form.scan_roots.splice(index, 1)
+  form.scan_root_options.splice(index, 1)
+}
+
+function openPicker(target: PickerTarget, index = -1) {
+  pickerTarget.value = target
+  replaceIndex.value = index
+  pickerOpen.value = true
+}
+
+function applyPicked(path: string) {
+  if (pickerTarget.value === 'newRoot') newRoot.value = path
+  else if (pickerTarget.value === 'replace' && replaceIndex.value >= 0) {
+    const target = form.scan_root_options[replaceIndex.value]
+    if (target) target.path = path
+  } else if (pickerTarget.value === 'favorite') form.favorite_dir = path
+  else if (pickerTarget.value === 'trash') form.trash_dir = path
+  else if (pickerTarget.value === 'thumb') form.thumb_cache_dir = path
+  else if (pickerTarget.value === 'zip') form.zip_cache_dir = path
+  pickerOpen.value = false
 }
 
 watch(passwordEnabled, (value) => {
@@ -180,17 +589,41 @@ async function save() {
     error.value = '开启访问密码时需要设置密码'
     return
   }
+  const roots = form.scan_root_options.map((root) => ({
+    path: root.path.trim(),
+    photos: root.photos,
+    archives: root.archives
+  }))
+  const emptyRoot = roots.find((root) => !root.path)
+  if (emptyRoot) {
+    error.value = '扫描目录不能为空'
+    return
+  }
+  const noContentRoot = roots.find((root) => !root.photos && !root.archives)
+  if (noContentRoot) {
+    error.value = `请为“${noContentRoot.path}”至少保留“照片/视频”或“压缩包”中的一项`
+    return
+  }
 
   const payload: Record<string, unknown> = {
     host: form.host.trim(),
     port,
-    scan_roots: form.scan_roots,
+    scan_roots: roots.map((root) => root.path),
+    scan_root_options: roots,
     scan_photos: form.scan_photos,
     scan_archives: form.scan_archives,
     page_size: Number(form.page_size),
+    sort_key: form.sort_key,
+    sort_dir: form.sort_dir,
+    gallery_image_mode: form.gallery_image_mode,
+    image_layout: form.image_layout,
+    slideshow_interval_ms: Math.max(300, Math.round(Number(form.slideshow_interval_ms) || 3000)),
+    slideshow_animation: form.slideshow_animation,
     thumb_size: Number(form.thumb_size),
     preview_size: Number(form.preview_size),
     thumb_quality: Number(form.thumb_quality),
+    detail_show_original: form.detail_show_original,
+    scan_threads: Math.min(16, Math.max(1, Math.round(Number(form.scan_threads) || 1))),
     thumb_cache_dir: form.thumb_cache_dir.trim(),
     zip_cache_dir: form.zip_cache_dir.trim(),
     trash_dir: form.trash_dir.trim(),
@@ -198,7 +631,17 @@ async function save() {
     ffmpeg_path: form.ffmpeg_path.trim(),
     autostart: form.autostart,
     close_to_tray: form.close_to_tray,
-    start_minimized: form.start_minimized
+    start_minimized: form.start_minimized,
+    show_file_name: form.show_file_name,
+    show_file_size: form.show_file_size,
+    show_dimensions: form.show_dimensions,
+    show_taken_at: form.show_taken_at,
+    show_folder: form.show_folder,
+    lightbox_show_file_name: form.lightbox_show_file_name,
+    lightbox_show_file_size: form.lightbox_show_file_size,
+    lightbox_show_dimensions: form.lightbox_show_dimensions,
+    lightbox_show_taken_at: form.lightbox_show_taken_at,
+    lightbox_show_folder: form.lightbox_show_folder
   }
 
   if (!passwordEnabled.value) payload.password = ''
@@ -211,6 +654,9 @@ async function save() {
       ok: boolean
       restart_required: boolean
       password_changed: boolean
+      thumb_render_changed?: boolean
+      thumb_cache_cleared?: boolean
+      thumb_cache_error?: string | null
       settings: Settings
     }>('/api/settings', { method: 'PUT', body: payload })
 
@@ -218,13 +664,29 @@ async function save() {
     Object.assign(form, {
       host: result.settings.host,
       port: result.settings.port,
-      scan_roots: [...result.settings.scan_roots],
+      scan_root_options: effectiveRootOptions(result.settings),
       scan_photos: result.settings.scan_photos,
       scan_archives: result.settings.scan_archives,
       page_size: result.settings.page_size,
+      sort_key: result.settings.sort_key || 'mtime',
+      sort_dir: result.settings.sort_dir || 'desc',
+      gallery_image_mode:
+        result.settings.gallery_image_mode === 'original' ? 'original' : 'thumb',
+      image_layout: ['crop', 'contain', 'masonry'].includes(result.settings.image_layout)
+        ? result.settings.image_layout
+        : 'masonry',
+      slideshow_interval_ms: Math.max(
+        300,
+        Number(result.settings.slideshow_interval_ms) || 3000
+      ),
+      slideshow_animation: ['none', 'fade'].includes(result.settings.slideshow_animation)
+        ? result.settings.slideshow_animation
+        : 'fade',
       thumb_size: result.settings.thumb_size,
       preview_size: result.settings.preview_size,
       thumb_quality: result.settings.thumb_quality,
+      detail_show_original: result.settings.detail_show_original !== false,
+      scan_threads: Math.min(16, Math.max(1, Number(result.settings.scan_threads) || 1)),
       thumb_cache_dir: result.settings.thumb_cache_dir,
       zip_cache_dir: result.settings.zip_cache_dir,
       trash_dir: result.settings.trash_dir,
@@ -232,15 +694,34 @@ async function save() {
       ffmpeg_path: result.settings.ffmpeg_path,
       autostart: result.settings.autostart,
       close_to_tray: result.settings.close_to_tray,
-      start_minimized: result.settings.start_minimized
+      start_minimized: result.settings.start_minimized,
+      show_file_name: result.settings.show_file_name !== false,
+      show_file_size: result.settings.show_file_size !== false,
+      show_dimensions: result.settings.show_dimensions !== false,
+      show_taken_at: result.settings.show_taken_at !== false,
+      show_folder: result.settings.show_folder !== false,
+      lightbox_show_file_name: result.settings.lightbox_show_file_name !== false,
+      lightbox_show_file_size: result.settings.lightbox_show_file_size !== false,
+      lightbox_show_dimensions: result.settings.lightbox_show_dimensions !== false,
+      lightbox_show_taken_at: result.settings.lightbox_show_taken_at === true,
+      lightbox_show_folder: result.settings.lightbox_show_folder === true
     })
     passwordEnabled.value = result.settings.password_required
     newPassword.value = ''
     clearPassword.value = false
-    message.value = result.restart_required
-      ? '设置已保存。监听地址或端口发生变化，重启应用后生效。'
-      : '设置已保存。'
-    await Promise.all([loadCache(), useScan().refresh()])
+    const notes: string[] = []
+    if (result.thumb_cache_cleared) {
+      notes.push('旧图片/视频缩略图缓存已清理，图库会按新参数重新生成')
+    } else if (result.thumb_cache_error) {
+      notes.push(result.thumb_cache_error)
+    }
+    if (result.restart_required) {
+      notes.push('监听地址或端口发生变化，重启应用后生效')
+    }
+    message.value = notes.length ? `设置已保存。${notes.join('；')}。` : '设置已保存。'
+    markSaved()
+    await Promise.all([gallery.ensureConfig(true), loadCache(), loadServerInfo(), useScan().refresh()])
+    notifyGalleryConfigChanged()
   } catch (e: any) {
     error.value = e?.data?.message || e?.message || '保存失败'
   } finally {
@@ -248,42 +729,180 @@ async function save() {
   }
 }
 
-async function clearCache() {
-  if (!window.confirm('确定清空缩略图缓存吗？下次浏览会重新生成，不会影响原文件。')) return
-  clearing.value = true
+function ensureCacheCanClear() {
+  if (!scanBusy.value) return true
+  error.value = '扫描正在进行，请等扫描结束后再清理缓存'
+  message.value = ''
+  return false
+}
+
+function requestClearImageCache() {
+  if (!ensureCacheCanClear()) return
+  confirmImageCacheOpen.value = true
+}
+
+async function confirmClearImageCache() {
+  if (!ensureCacheCanClear()) {
+    confirmImageCacheOpen.value = false
+    return
+  }
+  clearingImages.value = true
+  error.value = ''
   try {
-    await api('/api/cache/clear', { method: 'POST' })
+    await api('/api/cache/images/clear', { method: 'POST' })
     await loadCache()
-    message.value = '缩略图缓存已清空'
+    message.value = '图片与视频缩略图缓存已清空，下次浏览或扫描时会重新生成'
+    confirmImageCacheOpen.value = false
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '清空图片与视频缩略图缓存失败'
   } finally {
-    clearing.value = false
+    clearingImages.value = false
+  }
+}
+
+function requestClearArchiveCache() {
+  if (!ensureCacheCanClear()) return
+  confirmArchiveCacheOpen.value = true
+}
+
+async function confirmClearArchiveCache() {
+  if (!ensureCacheCanClear()) {
+    confirmArchiveCacheOpen.value = false
+    return
+  }
+  clearingArchive.value = true
+  error.value = ''
+  try {
+    await api('/api/cache/archives/clear', { method: 'POST' })
+    await loadCache()
+    message.value = '压缩包缓存已清空，下次打开压缩包时会重新解压'
+    confirmArchiveCacheOpen.value = false
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '清空压缩包缓存失败'
+  } finally {
+    clearingArchive.value = false
+  }
+}
+
+function requestClearOrphanCache() {
+  if (!ensureCacheCanClear()) return
+  confirmOrphanCacheOpen.value = true
+}
+
+async function confirmClearOrphanCache() {
+  if (!ensureCacheCanClear()) {
+    confirmOrphanCacheOpen.value = false
+    return
+  }
+  clearingOrphans.value = true
+  error.value = ''
+  try {
+    const result = await api('/api/cache/orphans/clear', { method: 'POST' })
+    await loadCache()
+    const thumbMb = Number(result?.thumb_bytes || 0) / 1024 / 1024
+    const archiveMb = Number(result?.archive_bytes || 0) / 1024 / 1024
+    const totalMb = Number(result?.freed_bytes || 0) / 1024 / 1024
+    message.value = totalMb > 0
+      ? `已清理失效缓存 ${totalMb.toFixed(1)} MB（缩略图 ${thumbMb.toFixed(1)} MB，压缩包 ${archiveMb.toFixed(1)} MB）`
+      : '没有发现源文件已不存在的缩略图或压缩包缓存'
+    confirmOrphanCacheOpen.value = false
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '清理失效缓存失败'
+  } finally {
+    clearingOrphans.value = false
   }
 }
 
 onMounted(async () => {
-  await Promise.all([load(), loadCache()])
+  window.addEventListener('beforeunload', beforeUnload)
+  await Promise.all([load(), loadCache(), loadServerInfo(), scan.ensure()])
+  await nextTick()
+  bindTocScroll()
+})
+
+watch(loading, async (value) => {
+  if (value) return
+  await nextTick()
+  bindTocScroll()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
+  if (copyTimer) clearTimeout(copyTimer)
+  scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
+  if (tocFrame) window.cancelAnimationFrame(tocFrame)
 })
 </script>
 
 <template>
-  <div class="page settings-page">
+  <div class="page settings-page" :class="{ 'is-dirty': isDirty }">
     <header class="page-head">
       <div class="page-heading">
         <p class="page-eyebrow"><UIcon name="i-lucide-settings-2" /> {{ isDesktopMode ? '客户端' : '设置' }}</p>
         <h1 class="page-title">{{ isDesktopMode ? '客户端设置' : '应用设置' }}</h1>
         <p class="page-sub">
-          {{ isDesktopMode ? '扫描目录、视频工具、访问方式与桌面行为；图库在浏览器中打开' : '扫描目录、视频工具和网络访问' }}
+          {{ isDesktopMode ? '扫描目录、相册排序、显示信息、视频工具、访问方式与桌面行为；图库在浏览器中打开' : '扫描目录、相册排序、显示信息、视频工具和网络访问' }}
         </p>
       </div>
       <div class="page-head-actions">
         <span v-if="settings" class="version-tag">v{{ settings.version }}</span>
+        <button
+          v-if="isDesktopMode"
+          type="button"
+          class="ghost-btn client-refresh-btn"
+          :disabled="refreshing || saving || loading"
+          :aria-busy="refreshing"
+          title="从服务端重新读取配置，不重启客户端"
+          @click="refreshConfig()"
+        >
+          <UIcon
+            :name="refreshing ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'"
+            :class="{ 'animate-spin': refreshing }"
+          />
+          {{ refreshing ? '刷新中…' : '刷新配置' }}
+        </button>
         <button v-if="isDesktopMode" type="button" class="ghost-btn" :disabled="openingGallery" @click="openGallery">
           <UIcon :name="openingGallery ? 'i-lucide-loader-circle' : 'i-lucide-external-link'" :class="{ 'animate-spin': openingGallery }" />
           打开图库
         </button>
-        <UButton color="primary" :loading="saving" @click="save">保存设置</UButton>
+        <UButton color="primary" :variant="isDirty ? 'solid' : 'soft'" :loading="saving" :disabled="!isDirty" class="settings-save" @click="save">保存设置</UButton>
       </div>
     </header>
+
+    <section v-if="isDesktopMode" class="client-service-card" aria-live="polite">
+      <div class="client-service-state">
+        <span class="client-service-dot" :class="{ 'is-offline': serverError }" />
+        <div>
+          <strong>{{ serverError ? '服务未连接' : serverLoading ? '正在检查服务…' : '服务已启动' }}</strong>
+          <small v-if="server">
+            相屿 v{{ server.version }} · 端口 {{ server.port }}
+            <template v-if="server.password_required"> · 浏览器访问需要密码</template>
+          </small>
+          <small v-else>本地图库服务随后台运行，关闭设置窗不会中断浏览</small>
+        </div>
+      </div>
+      <div class="client-service-address">
+        <span>Web 访问地址</span>
+        <div class="client-service-url">
+          <code :title="webAddress">{{ webAddress || '读取中…' }}</code>
+          <button
+            type="button"
+            class="client-service-copy"
+            :disabled="!webAddress"
+            @click="copyWebAddress"
+          >
+            <UIcon :name="copyState === '已复制' ? 'i-lucide-check' : 'i-lucide-copy'" />
+            {{ copyState || '复制' }}
+          </button>
+        </div>
+        <small v-if="server?.lan_url">手机与电脑连同一网络后，用浏览器打开上方地址</small>
+        <small v-else-if="server && !server.fallback_used">当前仅本机可访问；将监听地址改为 0.0.0.0 后可供手机访问</small>
+        <small v-if="server?.fallback_used" class="client-service-warning">
+          配置的监听地址无法绑定，已自动保留 127.0.0.1 回环；请检查地址后保存并重启。
+        </small>
+        <small v-if="server" class="client-service-local">本机：{{ server.local_url }}</small>
+      </div>
+    </section>
 
     <div v-if="isDesktopMode" class="client-note">
       <UIcon name="i-lucide-panel-top" />
@@ -305,26 +924,73 @@ onMounted(async () => {
     </div>
 
     <template v-else>
-      <section class="settings-section">
+      <div class="settings-body">
+        <div class="settings-toc-wrap">
+          <nav ref="tocEl" class="settings-toc" aria-label="设置章节">
+            <a
+              v-for="item in tocItems"
+              :key="item.id"
+              :href="`#${item.id}`"
+              :class="{ 'is-active': tocActive === item.id }"
+              :aria-current="tocActive === item.id ? 'true' : undefined"
+              @click="selectToc(item.id)"
+            >{{ item.label }}</a>
+          </nav>
+        </div>
+
+        <div class="settings-content">
+      <section id="settings-scan" class="settings-section">
         <div class="settings-section-head">
           <h2>图库与扫描</h2>
-          <p>一次扫描会同时发现目录里的媒体文件和压缩包，扫描根目录可以添加多个。</p>
+          <p>扫描根目录可以添加多个，每个目录分别决定扫描照片/视频还是压缩包，互不影响。</p>
         </div>
         <div class="settings-card">
           <div class="settings-row is-stack">
             <div class="settings-label">
               <strong>扫描目录</strong>
-              <span>服务器本机的绝对路径，扫描时递归读取子目录。</span>
+              <span>服务器本机的绝对路径，扫描时递归读取子目录；每个目录拥有独立的扫描内容设置。</span>
             </div>
             <div class="path-list">
-              <div v-for="(root, index) in form.scan_roots" :key="root" class="path-item">
-                <UIcon name="i-lucide-folder" />
-                <span :title="root">{{ root }}</span>
-                <button type="button" class="path-remove" aria-label="移除目录" @click="removeRoot(index)">
-                  <UIcon name="i-lucide-x" />
-                </button>
+              <div
+                v-for="(root, index) in form.scan_root_options"
+                :key="root.path"
+                class="scan-root"
+              >
+                <div class="path-item">
+                  <UIcon name="i-lucide-folder" />
+                  <span class="path-text" :title="root.path">{{ breakPath(root.path) }}</span>
+                  <button type="button" class="path-pick" aria-label="浏览并替换这个目录" title="浏览目录" @click="openPicker('replace', index)">
+                    <UIcon name="i-lucide-folder-open" />
+                  </button>
+                  <button type="button" class="path-remove" aria-label="移除目录" @click="removeRoot(index)">
+                    <UIcon name="i-lucide-x" />
+                  </button>
+                </div>
+                <div class="scan-root-options">
+                  <label class="scan-option">
+                    <ToggleSwitch v-model="root.photos" :label="'扫描照片与视频：' + root.path" />
+                    <span>照片 / 视频</span>
+                  </label>
+                  <label class="scan-option">
+                    <ToggleSwitch v-model="root.archives" :label="'扫描压缩包：' + root.path" />
+                    <span>压缩包（zip / cbz）</span>
+                  </label>
+                  <button
+                    type="button"
+                    class="scan-root-rescan"
+                    :disabled="rootScanBusy(root.path)"
+                    :title="rootScanBusy(root.path) ? '这个扫描目录已在扫描或排队中' : '只重新扫描这个扫描目录'"
+                    @click="rescanRoot(root.path)"
+                  >
+                    <UIcon
+                      :name="rootScanBusy(root.path) ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'"
+                      :class="{ 'animate-spin': rootScanBusy(root.path) }"
+                    />
+                    <span>{{ rootScanBusy(root.path) ? '扫描中' : '重新扫描' }}</span>
+                  </button>
+                </div>
               </div>
-              <p v-if="!form.scan_roots.length" class="path-empty">还没有扫描目录，添加一个目录后才能扫描。</p>
+              <p v-if="!form.scan_root_options.length" class="path-empty">还没有扫描目录，添加一个目录后才能扫描。</p>
             </div>
             <div class="path-add">
               <input
@@ -334,52 +1000,105 @@ onMounted(async () => {
                 placeholder="例如 D:\Pictures 或 \\NAS\Photos"
                 @keyup.enter="addRoot"
               />
+              <button type="button" class="ghost-btn" @click="openPicker('newRoot')">
+                <UIcon name="i-lucide-folder-open" /> 浏览
+              </button>
               <button type="button" class="ghost-btn" @click="addRoot">
                 <UIcon name="i-lucide-plus" /> 添加
               </button>
             </div>
           </div>
-
-          <div class="settings-row">
-            <div class="settings-label">
-              <strong>扫描内容</strong>
-              <span>可以只保留照片索引或只保留压缩包索引。</span>
-            </div>
-            <div class="settings-switches">
-              <label class="switch-row">
-                <span>文件夹图片与视频</span>
-                <ToggleSwitch v-model="form.scan_photos" label="扫描文件夹媒体" />
-              </label>
-              <label class="switch-row">
-                <span>压缩包（zip / cbz）</span>
-                <ToggleSwitch v-model="form.scan_archives" label="扫描压缩包" />
-              </label>
-            </div>
-          </div>
         </div>
       </section>
 
-      <section class="settings-section">
+      <section id="settings-display" class="settings-section">
         <div class="settings-section-head">
           <h2>显示与性能</h2>
-          <p>缩略图尺寸影响加载速度和缓存占用，修改后新生成的缩略图会使用新尺寸。</p>
+          <p>缩略图尺寸影响加载速度和缓存占用；图片加载模式决定网格直接显示缩略图还是原图。</p>
         </div>
         <div class="settings-card">
           <div class="settings-grid">
+            <label class="field">
+              <span>图片加载模式</span>
+              <select
+                v-model="form.gallery_image_mode"
+                class="field-input"
+                aria-label="图片加载模式"
+              >
+                <option value="thumb">缩略图（默认，加载更快）</option>
+                <option value="original">原图（懒加载，细节更清晰）</option>
+              </select>
+              <small>原图模式下扫描跳过图片缩略图，但视频封面仍会生成；视频封面缺失时浏览也可补生成。</small>
+            </label>
+            <div class="field">
+              <span>图片详情页显示原图</span>
+              <div class="settings-inline">
+                <ToggleSwitch v-model="form.detail_show_original" label="图片详情页显示原图" />
+                <b>{{ form.detail_show_original ? '显示原图' : '使用预览图' }}</b>
+              </div>
+              <small>默认显示原图。关闭后详情页按下方“大图预览宽度”加载预览图，减少大图流量和解码压力。</small>
+            </div>
+            <label class="field">
+              <span>图片列表展示方式</span>
+              <select v-model="form.image_layout" class="field-input" aria-label="图片列表展示方式">
+                <option value="masonry">瀑布流（按原图比例）</option>
+                <option value="crop">固定宽高 · 裁剪填满</option>
+                <option value="contain">固定宽高 · 完整显示</option>
+              </select>
+              <small>瀑布流保留每张图的原始比例；固定宽高会统一卡片高度，裁剪填满会截掉边缘，完整显示会补全空白。</small>
+            </label>
+            <label class="field">
+              <span>幻灯片切换间隔</span>
+              <input
+                v-model.number="form.slideshow_interval_ms"
+                type="number"
+                min="300"
+                max="3600000"
+                step="100"
+                class="field-input"
+                aria-label="幻灯片切换间隔（毫秒）"
+                @blur="normalizeSlideshowInterval"
+              />
+              <small>单位毫秒，最低 300 ms；例如 3000 表示每 3 秒切换一张。</small>
+            </label>
+            <label class="field">
+              <span>幻灯片动画</span>
+              <select
+                v-model="form.slideshow_animation"
+                class="field-input"
+                aria-label="幻灯片切换动画"
+              >
+                <option value="none">无</option>
+                <option value="fade">渐隐</option>
+              </select>
+              <small>仅影响幻灯片自动切换；手动查看仍保留原有过渡。</small>
+            </label>
             <label class="field">
               <span>每页数量</span>
               <input v-model.number="form.page_size" type="number" min="10" max="500" class="field-input" />
               <small>一次请求返回的媒体数量，10–500。</small>
             </label>
             <label class="field">
-              <span>网格缩略图宽度</span>
-              <input v-model.number="form.thumb_size" type="number" min="240" max="2048" class="field-input" />
-              <small>瀑布流使用，240–2048 像素。</small>
+              <span>扫描线程数</span>
+              <input
+                v-model.number="form.scan_threads"
+                type="number"
+                min="1"
+                max="16"
+                step="1"
+                class="field-input"
+                aria-label="扫描线程数"
+              />
+              <small>默认 1 个线程。SSD 可尝试 2–4 个；机械盘、NAS 或视频较多时建议保持 1–2，避免 IO 和 ffmpeg 抢占。</small>
             </label>
-            <label class="field">
+            <label class="field" :class="{ 'is-disabled': originalImageMode }">
+              <span>网格缩略图宽度</span>
+              <input v-model.number="form.thumb_size" type="number" min="240" max="2048" class="field-input" :disabled="originalImageMode" />
+              <small>{{ originalImageMode ? '原图模式下图片网格直接读原图，视频封面仍使用此宽度。' : '图片缩略图按此宽度等比缩放，竖图和横图都保持原比例，240–2048 像素。' }}</small>            </label>
+            <label class="field" :class="{ 'is-disabled': form.detail_show_original }">
               <span>大图预览宽度</span>
-              <input v-model.number="form.preview_size" type="number" min="640" max="4096" class="field-input" />
-              <small>灯箱预览使用，640–4096 像素。</small>
+              <input v-model.number="form.preview_size" type="number" min="640" max="4096" class="field-input" :disabled="form.detail_show_original" />
+              <small>{{ form.detail_show_original ? '详情页当前显示原图；关闭上方开关后按此宽度生成预览图。' : '详情页预览图按此宽度等比缩放，640–4096 像素。' }}</small>
             </label>
             <label class="field">
               <span>JPEG 质量</span>
@@ -387,13 +1106,98 @@ onMounted(async () => {
                 <input v-model.number="form.thumb_quality" type="range" min="50" max="95" />
                 <b>{{ form.thumb_quality }}</b>
               </div>
-              <small>50–95，越高越清晰、文件越大。</small>
+              <small>影响网格缩略图、预览图、视频封面和压缩包封面；50–95，越高越清晰、文件越大。修改宽度或质量并保存后，会立即清理旧图片/视频缩略图缓存，打开图库时按新参数重新生成；下次整库扫描会补齐全部缩略图。</small>
             </label>
           </div>
         </div>
       </section>
 
-      <section class="settings-section">
+      <section id="settings-sort" class="settings-section">
+        <div class="settings-section-head">
+          <h2>相册排序</h2>
+          <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。</p>
+        </div>
+        <div class="settings-card">
+          <div class="settings-grid">
+            <label class="field">
+              <span>排序依据</span>
+              <select v-model="form.sort_key" class="field-input" aria-label="默认排序依据">
+                <option value="mtime">修改时间</option>
+                <option value="name">文件名</option>
+                <option value="size">文件大小</option>
+              </select>
+              <small>文件名按不区分大小写的字母顺序；大小按字节数。</small>
+            </label>
+            <label class="field">
+              <span>排序方向</span>
+              <select v-model="form.sort_dir" class="field-input" aria-label="默认排序方向">
+                <option value="desc">降序</option>
+                <option value="asc">升序</option>
+              </select>
+              <small>降序从大到小；升序从小到大。</small>
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <section id="settings-info" class="settings-section">
+        <div class="settings-section-head">
+          <h2>信息显示</h2>
+          <p>分别控制相册卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
+        </div>
+        <div class="settings-card is-info">
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>卡片信息</strong>
+              <span>文件名、大小和尺寸关闭后，卡片底部信息区会自动收起。</span>
+            </div>
+            <div class="settings-switches is-inline">
+              <label class="switch-row">
+                <span>文件名</span>
+                <ToggleSwitch v-model="form.show_file_name" label="显示文件名" />
+              </label>
+              <label class="switch-row">
+                <span>文件大小</span>
+                <ToggleSwitch v-model="form.show_file_size" label="显示文件大小" />
+              </label>
+              <label class="switch-row">
+                <span>图片尺寸</span>
+                <ToggleSwitch v-model="form.show_dimensions" label="显示图片尺寸" />
+              </label>
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>灯箱信息</strong>
+              <span>默认显示文件名、大小和尺寸；拍摄时间与所在文件夹可按需开启。</span>
+            </div>
+            <div class="settings-switches is-inline">
+              <label class="switch-row">
+                <span>文件名</span>
+                <ToggleSwitch v-model="form.lightbox_show_file_name" label="灯箱显示文件名" />
+              </label>
+              <label class="switch-row">
+                <span>文件大小</span>
+                <ToggleSwitch v-model="form.lightbox_show_file_size" label="灯箱显示文件大小" />
+              </label>
+              <label class="switch-row">
+                <span>图片尺寸</span>
+                <ToggleSwitch v-model="form.lightbox_show_dimensions" label="灯箱显示图片尺寸" />
+              </label>
+              <label class="switch-row">
+                <span>拍摄时间</span>
+                <ToggleSwitch v-model="form.lightbox_show_taken_at" label="灯箱显示拍摄时间" />
+              </label>
+              <label class="switch-row">
+                <span>所在文件夹</span>
+                <ToggleSwitch v-model="form.lightbox_show_folder" label="灯箱显示所在文件夹" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="settings-video" class="settings-section">
         <div class="settings-section-head">
           <h2>视频与 ffmpeg</h2>
           <p>视频缩略图依赖 ffmpeg。可以自动检测系统 PATH，也可以指定 ffmpeg.exe 的位置。</p>
@@ -437,17 +1241,17 @@ onMounted(async () => {
         </div>
       </section>
 
-      <section class="settings-section">
+      <section id="settings-network" class="settings-section">
         <div class="settings-section-head">
           <h2>访问与网络</h2>
-          <p>修改监听地址或端口需要重启应用。设置为 0.0.0.0 可以让同一局域网内的手机访问。</p>
+          <p>修改监听地址或端口需要重启应用。后台始终保留 127.0.0.1 回环访问；设置为 0.0.0.0 可以让同一局域网内的手机访问。</p>
         </div>
         <div class="settings-card">
           <div class="settings-grid">
             <label class="field">
               <span>监听地址</span>
               <input v-model="form.host" type="text" class="field-input" placeholder="0.0.0.0" />
-              <small>本机访问可用 127.0.0.1，局域网访问用 0.0.0.0。</small>
+              <small>本机始终保留 127.0.0.1 回环；填具体地址供其他设备访问，无法绑定时自动回退。允许手机访问请填 0.0.0.0。</small>
             </label>
             <label class="field">
               <span>端口</span>
@@ -486,7 +1290,7 @@ onMounted(async () => {
         </div>
       </section>
 
-      <section v-if="isDesktopMode" class="settings-section">
+      <section v-if="isDesktopMode" id="settings-desktop" class="settings-section">
         <div class="settings-section-head">
           <h2>桌面体验</h2>
           <p>以下选项由桌面壳接管；Web 模式下只保存配置，不会修改系统启动项。</p>
@@ -525,60 +1329,99 @@ onMounted(async () => {
         </div>
       </section>
 
-      <section class="settings-section">
+      <section id="settings-storage" class="settings-section">
         <div class="settings-section-head">
           <h2>存储与缓存</h2>
-          <p>缩略图、压缩包缓存以及收藏、删除目录都可以自定义；相对路径按数据目录解析。</p>
+          <p>缩略图、压缩包解压缓存以及收藏、删除目录都可以自定义；各类缓存可分别清理，互不影响。</p>
         </div>
         <div class="settings-card">
           <div class="settings-grid">
-            <label class="field">
-              <span>图片缩略图缓存</span>
-              <input v-model="form.thumb_cache_dir" type="text" class="field-input" placeholder="cache/thumbs" />
-              <small>瀑布流和大图预览缓存；可填相对或绝对路径。</small>
-            </label>
-            <label class="field">
-              <span>压缩包缓存</span>
-              <input v-model="form.zip_cache_dir" type="text" class="field-input" placeholder="cache/archives" />
-              <small>压缩包封面和内页缩略图缓存。</small>
-            </label>
-            <label class="field">
+            <div class="field">
+              <span>图片与视频缩略图目录</span>
+              <div class="field-browse-row">
+                <input v-model="form.thumb_cache_dir" type="text" class="field-input" placeholder="cache/thumbs" />
+                <button type="button" class="ghost-btn" @click="openPicker('thumb')"><UIcon name="i-lucide-folder-open" /> 浏览</button>
+              </div>
+              <small>缩略图根目录，图片写入 images/，视频封面写入 videos/；扫描阶段会校验并补生成缺失的缩略图。</small>
+            </div>
+            <div class="field">
+              <span>压缩包缓存目录</span>
+              <div class="field-browse-row">
+                <input v-model="form.zip_cache_dir" type="text" class="field-input" placeholder="cache/archives" />
+                <button type="button" class="ghost-btn" @click="openPicker('zip')"><UIcon name="i-lucide-folder-open" /> 浏览</button>
+              </div>
+              <small>压缩包解压原图和封面缓存（covers/）；扫描阶段只读取第一张图生成封面，打开压缩包时才建立完整索引。</small>
+            </div>
+            <div class="field">
               <span>收藏目录</span>
-              <input v-model="form.favorite_dir" type="text" class="field-input" placeholder="收藏" />
+              <div class="field-browse-row">
+                <input v-model="form.favorite_dir" type="text" class="field-input" placeholder="收藏" />
+                <button type="button" class="ghost-btn" @click="openPicker('favorite')"><UIcon name="i-lucide-folder-open" /> 浏览</button>
+              </div>
               <small>收藏图片时复制一份到这里，原图保留在图库。</small>
-            </label>
-            <label class="field">
+            </div>
+            <div class="field">
               <span>删除目录</span>
-              <input v-model="form.trash_dir" type="text" class="field-input" placeholder="trash" />
+              <div class="field-browse-row">
+                <input v-model="form.trash_dir" type="text" class="field-input" placeholder="trash" />
+                <button type="button" class="ghost-btn" @click="openPicker('trash')"><UIcon name="i-lucide-folder-open" /> 浏览</button>
+              </div>
               <small>删除图片时移动到这里的回收目录。</small>
-            </label>
+            </div>
+          </div>
+          <p v-if="scanBusy" class="settings-warning cache-scan-warning">
+            <UIcon name="i-lucide-loader-circle" class="animate-spin" />
+            正在扫描目录，缓存清理暂不可用，请等扫描结束后再操作。
+          </p>
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>图片与视频缩略图缓存</strong>
+              <span>当前占用 {{ cache.image_mb }} MB，包含 images（图片）和 videos（视频封面）两个子目录。</span>
+            </div>
+            <button type="button" class="ghost-btn is-danger" :disabled="clearingImages || scanBusy" @click="requestClearImageCache">
+              <UIcon :name="clearingImages ? 'i-lucide-loader-circle' : 'i-lucide-image-x'" :class="{ 'animate-spin': clearingImages }" />
+              清空缩略图缓存
+            </button>
           </div>
           <div class="settings-row">
             <div class="settings-label">
-              <strong>缓存占用</strong>
-              <span>当前占用 {{ cache.thumb_mb }} MB（缩略图 + 压缩包）</span>
+              <strong>失效缓存（源文件已删除）</strong>
+              <span>只清理数据库中源文件已不存在的缩略图、压缩包解压缓存和封面；源文件还在的缓存保留。</span>
             </div>
-            <button type="button" class="ghost-btn is-danger" :disabled="clearing" @click="clearCache">
-              <UIcon :name="clearing ? 'i-lucide-loader-circle' : 'i-lucide-trash-2'" :class="{ 'animate-spin': clearing }" />
-              清空缓存
+            <button type="button" class="ghost-btn is-danger" :disabled="clearingOrphans || scanBusy" @click="requestClearOrphanCache">
+              <UIcon :name="clearingOrphans ? 'i-lucide-loader-circle' : 'i-lucide-eraser'" :class="{ 'animate-spin': clearingOrphans }" />
+              清理失效缓存
+            </button>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>压缩包缓存</strong>
+              <span>当前占用 {{ cache.archive_mb }} MB，包含已打开压缩包的解压原图和旧版封面缩略图。</span>
+            </div>
+            <button type="button" class="ghost-btn is-danger" :disabled="clearingArchive || scanBusy" @click="requestClearArchiveCache">
+              <UIcon :name="clearingArchive ? 'i-lucide-loader-circle' : 'i-lucide-archive-x'" :class="{ 'animate-spin': clearingArchive }" />
+              清空压缩包缓存
             </button>
           </div>
         </div>
       </section>
 
-      <section class="settings-section">
+      <OldDataImport v-if="isDesktopMode" />
+
+      <section id="settings-about" class="settings-section">
         <div class="settings-section-head">
           <h2>关于</h2>
           <p>本地优先的相册与压缩包图库，所有索引和缩略图都留在本机。</p>
         </div>
         <div class="settings-card about-card">
           <div>
-            <strong>光影库</strong>
+            <strong>相屿</strong>
             <span>版本 {{ settings?.version }} · Rust + Nuxt UI</span>
           </div>
           <div class="about-links">
             <NuxtLink v-if="!isDesktopMode" to="/" class="ghost-btn"><UIcon name="i-lucide-images" /> 文件夹图库</NuxtLink>
             <NuxtLink v-if="!isDesktopMode" to="/archives" class="ghost-btn"><UIcon name="i-lucide-archive" /> 压缩包图库</NuxtLink>
+            <NuxtLink v-if="!isDesktopMode" to="/favorites" class="ghost-btn"><UIcon name="i-lucide-heart" /> 收藏目录</NuxtLink>
             <button v-else type="button" class="ghost-btn" @click="openGallery">
               <UIcon name="i-lucide-external-link" /> 在浏览器打开图库
             </button>
@@ -586,10 +1429,73 @@ onMounted(async () => {
         </div>
       </section>
 
-      <div class="settings-savebar">
-        <span>修改后记得保存</span>
-        <UButton color="primary" :loading="saving" @click="save">保存设置</UButton>
+      <div v-if="isDirty" class="settings-savebar is-dirty" aria-live="polite">
+        <span>有未保存的修改</span>
+        <UButton color="primary" variant="solid" :loading="saving" class="settings-save" @click="save">保存设置</UButton>
       </div>
+        </div>
+      </div>
+
+      <ConfirmDialog
+        :open="confirmImageCacheOpen"
+        title="清空缩略图缓存？"
+        message="images（图片）和 videos（视频封面）两个子目录会被删除；原图、索引和压缩包缓存不受影响，下次浏览或扫描时会重新生成。"
+        confirm-label="清空缩略图缓存"
+        danger
+        :busy="clearingImages"
+        @cancel="confirmImageCacheOpen = false"
+        @confirm="confirmClearImageCache"
+      />
+
+      <ConfirmDialog
+        :open="confirmOrphanCacheOpen"
+        title="清理失效缓存？"
+        message="只删除数据库中源文件已不存在的图片/视频缩略图、压缩包解压缓存和封面。源文件还在的缓存不会被删除，索引记录也不会被删除。"
+        confirm-label="清理失效缓存"
+        danger
+        :busy="clearingOrphans"
+        @cancel="confirmOrphanCacheOpen = false"
+        @confirm="confirmClearOrphanCache"
+      />
+
+      <ConfirmDialog
+        :open="confirmArchiveCacheOpen"
+        title="清空压缩包缓存？"
+        message="所有已打开压缩包的解压原图和压缩包封面缓存都会被删除；图片与视频缩略图不受影响，下次打开压缩包时会重新生成。"
+        confirm-label="清空压缩包缓存"
+        danger
+        :busy="clearingArchive"
+        @cancel="confirmArchiveCacheOpen = false"
+        @confirm="confirmClearArchiveCache"
+      />
+
+      <ConfirmDialog
+        :open="refreshConfirmOpen"
+        title="刷新配置？"
+        message="当前有未保存的修改，刷新会丢弃这些修改，并从服务端重新读取最新配置。"
+        confirm-label="刷新配置"
+        :busy="refreshing"
+        @cancel="refreshConfirmOpen = false"
+        @confirm="confirmRefreshConfig"
+      />
+
+      <ConfirmDialog
+        :open="leaveConfirmOpen"
+        title="有未保存的修改"
+        message="离开当前页面后，这些修改会丢失。你可以先返回保存，或放弃本次修改并离开。"
+        confirm-label="放弃并离开"
+        cancel-label="返回保存"
+        danger
+        @cancel="cancelLeave"
+        @confirm="confirmLeave"
+      />
+
+      <DirectoryPicker
+        :open="pickerOpen"
+        :initial-path="pickerInitialPath"
+        @close="pickerOpen = false"
+        @select="applyPicked"
+      />
     </template>
   </div>
 </template>

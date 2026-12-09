@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use gallery_server::config::Config;
 use gallery_server::state::AppState;
@@ -92,7 +92,7 @@ fn main() {
                     "{url}/desktop?token={client_token}"
                 ))?),
             )
-            .title("光影库 · 客户端设置")
+            .title("相屿 · 客户端设置")
             .inner_size(900.0, 780.0)
             .min_inner_size(620.0, 540.0)
             .center()
@@ -145,7 +145,7 @@ fn main() {
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
             let _tray = TrayIconBuilder::with_id("main")
                 .icon(icon)
-                .tooltip("光影库 · 本地图库")
+                .tooltip("相屿 · 本地图库")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
@@ -156,7 +156,7 @@ fn main() {
                     }
                     "scan" => {
                         if let Some(data) = app.try_state::<AppData>() {
-                            gallery_server::scan::start_scan(&data.state);
+                            gallery_server::scan::start_scan(&data.state, None);
                         }
                     }
                     "settings" => show_main(app),
@@ -193,5 +193,5 @@ fn main() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("启动光影库桌面版失败");
+        .expect("启动相屿桌面版失败");
 }

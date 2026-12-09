@@ -1,18 +1,40 @@
 <script setup lang="ts">
-useHead({ title: '收藏目录 · 光影库' })
+import type { PhotoItem } from '~/composables/useGallery'
+
+useHead({ title: '收藏目录 · 相屿' })
 
 const gallery = useFavoriteGallery()
 const shared = useGallery()
-const { items, total, loading, page, pageCount, search, sort, dir } = gallery
+const { items, total, loading, hasMore, search, sort, dir } = gallery
 const { columns } = shared
+const maxColumns = 16
+const displayColumns = computed(() => {
+  const n = items.value.length
+  if (!n) return Math.min(columns.value, 2)
+  return Math.min(columns.value, Math.max(1, n))
+})
+const flowGrid = computed(() => {
+  const n = items.value.length
+  const cols = displayColumns.value
+  return n > cols && n <= 8 && n % cols === 1
+})
 const { generation } = useScan()
 
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 const bootError = ref('')
 const mainEl = ref<HTMLElement | null>(null)
-const pageInput = ref(1)
 const lightboxNavBusy = ref(false)
+const loadedCount = computed(() => items.value.length)
+
+useLoadMoreOnScroll({
+  container: mainEl,
+  hasMore,
+  loading,
+  count: loadedCount,
+  trigger: columns,
+  loadMore: gallery.loadMore
+})
 
 const sortItems = [
   { value: 'mtime', label: '按修改时间' },
@@ -32,12 +54,10 @@ let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 watch(search, () => {
   if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => gallery.reload(), 260)
-})
-
-watch(page, (value) => {
-  pageInput.value = value
-  mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+  searchTimer = setTimeout(() => {
+    gallery.reload()
+    mainEl.value?.scrollTo({ top: 0 })
+  }, 260)
 })
 
 watch(generation, async () => {
@@ -45,16 +65,26 @@ watch(generation, async () => {
   await shared.ensureConfig(true)
 })
 
-function jumpToPage() {
-  gallery.goToPage(Number(pageInput.value)).then(() => {
-    pageInput.value = page.value
-  })
-}
-
 function openAt(index: number) {
   lightboxIndex.value = index
   lightboxOpen.value = true
 }
+
+watch(lightboxOpen, (open, wasOpen) => {
+  if (open || !wasOpen) return
+  const id = items.value[lightboxIndex.value]?.id
+  if (id === undefined) return
+  window.setTimeout(() => {
+    const card = mainEl.value?.querySelector<HTMLElement>(
+      `.photo-grid .photo-card[data-photo-id="${id}"]`
+    )
+    if (!card) return
+    card.scrollIntoView({ block: 'center' })
+    card.classList.add('is-resume-target')
+    window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
+    card.focus({ preventScroll: true })
+  }, 120)
+})
 
 async function navigateLightbox(delta: number) {
   if (lightboxNavBusy.value || !items.value.length) return
@@ -64,33 +94,41 @@ async function navigateLightbox(delta: number) {
     return
   }
 
-  if (pageCount.value <= 1) {
-    lightboxIndex.value = (next + items.value.length) % items.value.length
-    return
+  if (delta > 0 && hasMore.value) {
+    lightboxNavBusy.value = true
+    try {
+      await gallery.loadMore()
+      await nextTick()
+    } catch {
+      // 加载失败时保留当前图片，用户可以再次尝试
+    } finally {
+      lightboxNavBusy.value = false
+    }
+    if (next < items.value.length) {
+      lightboxIndex.value = next
+      return
+    }
   }
 
-  lightboxNavBusy.value = true
-  try {
-    if (delta > 0 && page.value < pageCount.value) {
-      await gallery.goToPage(page.value + 1)
-      lightboxIndex.value = 0
-    } else if (delta < 0 && page.value > 1) {
-      await gallery.goToPage(page.value - 1)
-      lightboxIndex.value = Math.max(0, items.value.length - 1)
-    } else if (delta > 0) {
-      await gallery.goToPage(1)
-      lightboxIndex.value = 0
-    } else {
-      await gallery.goToPage(pageCount.value)
-      lightboxIndex.value = Math.max(0, items.value.length - 1)
-    }
-  } finally {
-    lightboxNavBusy.value = false
-  }
+  lightboxIndex.value = Math.max(0, Math.min(next, items.value.length - 1))
 }
 
 async function onDeleted() {
   await gallery.refreshCurrentPage()
+}
+
+function onFavoriteChanged(item: PhotoItem, value: boolean) {
+  if (value) return
+  const index = items.value.findIndex((entry) => entry.id === item.id)
+  if (index < 0) return
+  items.value.splice(index, 1)
+  total.value = Math.max(0, total.value - 1)
+  if (!items.value.length) {
+    lightboxOpen.value = false
+    return
+  }
+  if (lightboxIndex.value > index) lightboxIndex.value -= 1
+  else if (lightboxIndex.value >= items.value.length) lightboxIndex.value = items.value.length - 1
 }
 
 onMounted(async () => {
@@ -110,11 +148,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page">
-    <header class="page-head">
+    <header class="page-head gallery-head">
       <div class="page-heading">
         <p class="page-eyebrow">
-          <UIcon name="i-lucide-heart" />
-          收藏图库
+          LOCAL LIBRARY / FAVORITES
         </p>
         <h1 class="page-title">收藏目录</h1>
         <p class="page-sub">单独扫描设置里的收藏目录，不与文件夹图库混在一起显示。</p>
@@ -122,7 +159,7 @@ onBeforeUnmount(() => {
       <div class="page-figures">
         <div class="figure">
           <b>{{ total }}</b>
-          <span>项目</span>
+          <span>项</span>
         </div>
         <div class="figure">
           <b>{{ items.length }}</b>
@@ -145,7 +182,6 @@ onBeforeUnmount(() => {
             type="search"
             placeholder="搜索收藏文件名"
             aria-label="搜索收藏文件名"
-            @keyup.enter="gallery.load(true)"
           />
           <button
             v-if="search"
@@ -164,17 +200,21 @@ onBeforeUnmount(() => {
               {{ entry.label }}
             </option>
           </select>
-          <button type="button" class="sort-dir" :title="dir === 'desc' ? '降序' : '升序'" @click="gallery.toggleDir()">
+          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="gallery.toggleDir()">
             <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
           </button>
         </div>
 
-        <div class="column-control desktop-only" title="调整列数">
-          <button type="button" :disabled="columns <= 2" @click="columns = Math.max(2, columns - 1)">
+        <div
+          class="column-control"
+          :title="displayColumns !== columns ? `短列表自动收窄为 ${displayColumns} 列；列数设置为 ${columns}` : '调整列数'"
+        >
+          <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
           </button>
-          <span>{{ columns }}</span>
-          <button type="button" :disabled="columns >= 8" @click="columns = Math.min(8, columns + 1)">
+          <span>{{ displayColumns }}</span>
+          <small v-if="displayColumns !== columns" class="column-auto" title="短列表自动收窄">自动</small>
+          <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
             <UIcon name="i-lucide-plus" />
           </button>
         </div>
@@ -187,39 +227,38 @@ onBeforeUnmount(() => {
       <button type="button" @click="gallery.reload()">重试</button>
     </div>
 
-    <PhotoGrid
-      :items="items"
-      :loading="loading"
-      :columns="columns"
-      :empty-title="emptyTitle"
-      :empty-hint="emptyHint"
-      @open="openAt"
-    />
+    <div class="favorites-grid" :class="{ 'is-sparse': items.length > 0 && items.length < columns }">
+      <PhotoGrid
+        :items="items"
+        :loading="loading"
+        :columns="displayColumns"
+        :flow="flowGrid"
+        :empty-action="true"
+        :empty-title="emptyTitle"
+        :empty-hint="emptyHint"
+        @open="openAt"
+      >
+        <template #empty-action>
+          <UButton v-if="search" color="neutral" variant="outline" icon="i-lucide-x" class="empty-action" @click="search = ''">
+            清空搜索
+          </UButton>
+          <UButton v-else to="/" color="primary" variant="solid" icon="i-lucide-images" class="empty-action">
+            去文件夹图库
+          </UButton>
+        </template>
+      </PhotoGrid>
+    </div>
 
-    <div v-if="total > 0" class="pager">
-      <div class="pager-info">
-        第 <b>{{ page }}</b> / {{ pageCount }} 页
-        <span>· 共 {{ total }} 项</span>
-      </div>
-      <div class="pager-actions">
-        <button type="button" class="pager-btn" :disabled="page <= 1" @click="gallery.goToPage(1)">
-          首页
-        </button>
-        <button type="button" class="pager-btn" :disabled="page <= 1" @click="gallery.goToPage(page - 1)">
-          <UIcon name="i-lucide-chevron-left" /> 上一页
-        </button>
-        <label class="pager-jump">
-          跳至
-          <input v-model.number="pageInput" type="number" min="1" :max="pageCount" @keyup.enter="jumpToPage" />
-          页
-        </label>
-        <button type="button" class="pager-btn" :disabled="page >= pageCount" @click="gallery.goToPage(page + 1)">
-          下一页 <UIcon name="i-lucide-chevron-right" />
-        </button>
-        <button type="button" class="pager-btn" :disabled="page >= pageCount" @click="gallery.goToPage(pageCount)">
-          末页
-        </button>
-      </div>
+    <div v-if="items.length" class="infinite-foot" aria-live="polite">
+      <span v-if="loading && hasMore">
+        <UIcon name="i-lucide-loader-circle" class="animate-spin" />
+        正在加载更多
+      </span>
+      <span v-else-if="hasMore">
+        继续下滑加载更多
+        <button type="button" class="infinite-more" @click="gallery.loadMore()">立即加载</button>
+      </span>
+      <span v-else>已加载全部 {{ total }} 项</span>
     </div>
 
     <Lightbox
@@ -227,9 +266,11 @@ onBeforeUnmount(() => {
       v-model:index="lightboxIndex"
       :items="items"
       :total="total"
+      :start="0"
       :navigating="lightboxNavBusy"
-      :show-favorite="false"
+      delete-mode="unfavorite"
       @navigate="navigateLightbox"
+      @favorite="onFavoriteChanged"
       @deleted="onDeleted"
     />
   </div>

@@ -15,8 +15,8 @@ pub struct Probe {
     pub orientation: u8,
 }
 
-pub fn thumb_key(path: &str, size: i64, mtime: i64) -> String {
-    sha256_hex(&format!("m|{}|{}|{}", path, size, mtime))
+pub fn thumb_key(path: &str, size: i64, mtime_ns: i64) -> String {
+    sha256_hex(&format!("m2|{}|{}|{}", path, size, mtime_ns))
 }
 
 pub fn probe_image(path: &Path, mtime: i64) -> Probe {
@@ -176,4 +176,19 @@ pub fn flatten(img: image::DynamicImage) -> image::RgbImage {
 pub fn image_dimensions(path: &Path) -> Result<(u32, u32)> {
     let reader = image::ImageReader::open(path)?.with_guessed_format()?;
     Ok(reader.into_dimensions()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::thumb_key;
+
+    #[test]
+    fn thumb_key_uses_mtime_ns_and_stays_stable() {
+        let a = thumb_key("/photos/a.jpg", 1024, 1_700_000_000_123_456_789);
+        let b = thumb_key("/photos/a.jpg", 1024, 1_700_000_000_123_456_789);
+        let c = thumb_key("/photos/a.jpg", 1024, 1_700_000_000_123_456_790);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 64);
+    }
 }

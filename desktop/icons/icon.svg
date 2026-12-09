@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="d-bg" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#14372E"/>
+      <stop offset="1" stop-color="#071411"/>
+    </linearGradient>
+    <linearGradient id="d-sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A6C5B"/>
+      <stop offset="0.58" stop-color="#17453A"/>
+      <stop offset="1" stop-color="#0A1F1A"/>
+    </linearGradient>
+    <clipPath id="d-clip">
+      <circle cx="512" cy="512" r="274"/>
+    </clipPath>
+    <filter id="d-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.4"/>
+    </filter>
+  </defs>
+
+  <rect x="32" y="32" width="960" height="960" rx="224" fill="url(#d-bg)"/>
+
+  <g filter="url(#d-shadow)">
+    <circle cx="512" cy="512" r="274" fill="#071713" stroke="#B7EBD8" stroke-width="14"/>
+    <g clip-path="url(#d-clip)">
+      <rect x="238" y="238" width="548" height="548" fill="url(#d-sky)"/>
+      <circle cx="620" cy="412" r="72" fill="#FFC38B"/>
+      <path d="M238 620 C312 585 362 620 422 590 C482 560 532 610 592 585 C652 560 720 610 786 590 L786 786 L238 786 Z" fill="#2F7F68"/>
+      <path d="M238 690 C330 640 400 690 478 655 C550 625 650 685 786 650 L786 786 L238 786 Z" fill="#62C7A5" fill-opacity="0.78"/>
+      <path d="M238 626 C312 590 362 626 422 596 C482 566 532 616 592 591 C652 566 720 616 786 596" fill="none" stroke="#C8F6E5" stroke-opacity="0.22" stroke-width="5"/>
+    </g>
+  </g>
+</svg>
