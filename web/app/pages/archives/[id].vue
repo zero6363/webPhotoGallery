@@ -612,6 +612,25 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="archive-toolbar-right">
+            <div class="column-control archive-reader-columns" title="调整列数">
+              <button
+                type="button"
+                aria-label="减少列数"
+                :disabled="columns <= 1"
+                @click="columns = Math.max(1, columns - 1)"
+              >
+                <UIcon name="i-lucide-minus" />
+              </button>
+              <span>{{ displayColumns }}</span>
+              <button
+                type="button"
+                aria-label="增加列数"
+                :disabled="columns >= maxColumns"
+                @click="columns = Math.min(maxColumns, columns + 1)"
+              >
+                <UIcon name="i-lucide-plus" />
+              </button>
+            </div>
             <div class="archive-page-summary">
               <b>{{ page }}</b> / {{ pageCount }} 页
               <span class="archive-loaded-count">
