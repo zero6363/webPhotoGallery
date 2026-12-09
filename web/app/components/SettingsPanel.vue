@@ -188,11 +188,14 @@ const tocItems = computed(() => {
 
 let scrollRoot: HTMLElement | null = null
 let tocFrame = 0
+let tocLockUntil = 0
+let tocUserScrolled = false
 
 function updateTocActive() {
   if (!import.meta.client) return
+  if (Date.now() < tocLockUntil) return
   const ids = tocItems.value.map((item) => item.id)
-  const threshold = window.innerWidth <= 720 ? 92 : 18
+  const threshold = window.innerWidth <= 720 ? 64 : 44
   const rootTop = scrollRoot?.getBoundingClientRect().top ?? 0
   let current = ids[0]
 
@@ -202,12 +205,20 @@ function updateTocActive() {
     if (section.getBoundingClientRect().top - rootTop <= threshold) current = id
   }
 
-  if (scrollRoot && scrollRoot.scrollTop + scrollRoot.clientHeight >= scrollRoot.scrollHeight - 6) {
+  if (
+    tocUserScrolled &&
+    scrollRoot &&
+    scrollRoot.scrollTop + scrollRoot.clientHeight >= scrollRoot.scrollHeight - 6
+  ) {
     const last = [...ids].reverse().find((id) => document.getElementById(id))
     if (last) current = last
   }
 
   tocActive.value = current
+}
+
+function markTocUserScroll() {
+  tocUserScrolled = true
 }
 
 function scheduleTocUpdate() {
@@ -223,14 +234,29 @@ function bindTocScroll() {
   const root = document.querySelector<HTMLElement>('.main-panel')
   if (root !== scrollRoot) {
     scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
+    scrollRoot?.removeEventListener('wheel', markTocUserScroll)
+    scrollRoot?.removeEventListener('touchmove', markTocUserScroll)
     scrollRoot = root
     scrollRoot?.addEventListener('scroll', scheduleTocUpdate, { passive: true })
+    scrollRoot?.addEventListener('wheel', markTocUserScroll, { passive: true })
+    scrollRoot?.addEventListener('touchmove', markTocUserScroll, { passive: true })
   }
   updateTocActive()
 }
 
 function selectToc(id: string) {
   tocActive.value = id
+  tocLockUntil = Date.now() + 1200
+  tocUserScrolled = false
+  const section = document.getElementById(id)
+  section?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  if (import.meta.client) {
+    history.replaceState(null, '', `#${id}`)
+  }
+  window.setTimeout(() => {
+    tocLockUntil = 0
+    scheduleTocUpdate()
+  }, 1220)
 }
 
 watch(tocActive, (id) => {
@@ -830,6 +856,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
   if (copyTimer) clearTimeout(copyTimer)
   scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
+  scrollRoot?.removeEventListener('wheel', markTocUserScroll)
+  scrollRoot?.removeEventListener('touchmove', markTocUserScroll)
   if (tocFrame) window.cancelAnimationFrame(tocFrame)
 })
 </script>
@@ -933,7 +961,7 @@ onBeforeUnmount(() => {
               :href="`#${item.id}`"
               :class="{ 'is-active': tocActive === item.id }"
               :aria-current="tocActive === item.id ? 'true' : undefined"
-              @click="selectToc(item.id)"
+              @click.prevent="selectToc(item.id)"
             >{{ item.label }}</a>
           </nav>
         </div>

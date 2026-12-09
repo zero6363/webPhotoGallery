@@ -57,6 +57,7 @@ async function submit() {
       </div>
       <h1 class="login-title">相屿</h1>
       <p class="login-hint">输入访问密码，继续浏览本地图库</p>
+      <p class="login-sub">本地优先 · 原图不出机</p>
 
       <label class="login-field">
         <UIcon name="i-lucide-lock" />

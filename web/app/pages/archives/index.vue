@@ -12,10 +12,14 @@ const maxColumns = 16
 const page = ref(1)
 const pageInput = ref('1')
 const mainEl = ref<HTMLElement | null>(null)
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const showUnindexed = ref(false)
+const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
+const indexedItems = computed(() => items.value.filter(isPreviewable))
+const unindexedItems = computed(() => items.value.filter((archive) => !isPreviewable(archive)))
+const pageCount = computed(() => Math.max(1, Math.ceil(indexedItems.value.length / pageSize.value)))
 const pagedArchives = computed(() => {
   const start = (page.value - 1) * pageSize.value
-  return items.value.slice(start, start + pageSize.value)
+  return indexedItems.value.slice(start, start + pageSize.value)
 })
 const { generation, openModal } = useScan()
 const bootError = ref('')
@@ -383,7 +387,7 @@ onBeforeUnmount(() => {
 
         <div v-if="pageCount > 1" class="archive-page-summary gallery-page-summary">
           <b>第 {{ page }}</b> / {{ pageCount }} 页
-          <span class="gallery-loaded-count">本页 {{ pagedArchives.length }} / {{ total }} 个</span>
+          <span class="gallery-loaded-count">本页 {{ pagedArchives.length }} / {{ indexedItems.length }} 个</span>
         </div>
 
         <label v-if="pageCount > 1" class="archive-page-jump gallery-page-jump">
@@ -584,6 +588,43 @@ onBeforeUnmount(() => {
           </button>
         </div>
       </div>
+
+      <section v-if="unindexedItems.length" class="archive-unindexed">
+        <button
+          type="button"
+          class="archive-unindexed-head"
+          :aria-expanded="showUnindexed || Boolean(search.trim())"
+          @click="showUnindexed = !showUnindexed"
+        >
+          <span class="archive-unindexed-title">
+            <UIcon name="i-lucide-file-archive" />
+            未索引
+            <em>{{ unindexedItems.length }}</em>
+          </span>
+          <small>打开后才会建立索引，默认收起</small>
+          <UIcon :name="showUnindexed || search.trim() ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+        </button>
+        <div v-if="showUnindexed || search.trim()" class="archive-unindexed-list">
+          <div v-for="archive in unindexedItems" :key="archive.id" class="archive-unindexed-row" :data-archive-id="archive.id">
+            <NuxtLink :to="`/archives/${archive.id}`" class="archive-unindexed-main" @click="rememberArchiveOpen(archive)">
+              <UIcon name="i-lucide-file-archive" />
+              <strong :title="archive.name">{{ archive.name }}</strong>
+              <span>{{ formatBytes(archive.size) }}</span>
+              <em>{{ archive.entry_count > 0 ? '已扫描 · 待识别' : '待预览' }}</em>
+            </NuxtLink>
+            <button
+              type="button"
+              class="archive-unindexed-delete"
+              :disabled="deleting"
+              :aria-label="`删除压缩包 ${archive.name}`"
+              title="删除压缩包"
+              @click.prevent.stop="requestDelete(archive)"
+            >
+              <UIcon name="i-lucide-trash-2" />
+            </button>
+          </div>
+        </div>
+      </section>
     </template>
 
     <div v-else-if="loading" class="archive-grid">

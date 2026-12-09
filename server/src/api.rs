@@ -97,6 +97,12 @@ struct PhotosQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct SummaryQuery {
+    folder: Option<String>,
+    tree: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ArchiveQuery {
     folder: Option<String>,
     search: Option<String>,
@@ -539,7 +545,7 @@ async fn logout() -> Response {
     response
 }
 
-async fn summary(State(state): State<AppState>) -> impl IntoResponse {
+async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -> impl IntoResponse {
     let (photos, videos, archives) = state.db.counts();
     let live = {
         let conn = state.db.conn();
@@ -550,6 +556,63 @@ async fn summary(State(state): State<AppState>) -> impl IntoResponse {
         )
         .unwrap_or(0)
     };
+    let folder_counts = q
+        .folder
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|folder| {
+            let folder = folder.trim_end_matches(['\\', '/']).to_string();
+            let like = format!("{}\\%", util::escape_like(&folder));
+            let conn = state.db.conn();
+            let tree = q.tree.unwrap_or(1) == 1;
+            let sql = if tree {
+                "SELECT
+                    SUM(CASE WHEN kind='image' AND is_live=0 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN kind='video' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN is_live=1 THEN 1 ELSE 0 END),
+                    COUNT(*)
+                 FROM media
+                 WHERE source='library' AND missing=0
+                   AND (folder = ?1 OR folder LIKE ?2 ESCAPE '\\')"
+            } else {
+                "SELECT
+                    SUM(CASE WHEN kind='image' AND is_live=0 THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN kind='video' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN is_live=1 THEN 1 ELSE 0 END),
+                    COUNT(*)
+                 FROM media
+                 WHERE source='library' AND missing=0 AND folder = ?1"
+            };
+            let mut stmt = conn.prepare(sql).ok()?;
+            let row = if tree {
+                stmt.query_row(rusqlite::params![folder, like], |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .ok()?
+            } else {
+                stmt.query_row(rusqlite::params![folder], |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .ok()?
+            };
+            Some(json!({
+                "photos": row.0,
+                "videos": row.1,
+                "live": row.2,
+                "total": row.3
+            }))
+        });
     let favorites = state.db.favorite_count();
     let status = scan::status(&state);
     Json(json!({
@@ -559,6 +622,7 @@ async fn summary(State(state): State<AppState>) -> impl IntoResponse {
         "archives": archives,
         "favorites": favorites,
         "total": photos + videos,
+        "folder_counts": folder_counts,
         "scanning": status.running,
         "last_scan_at": state.db.last_scan_at(),
         "version": state.version,
@@ -612,6 +676,18 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
     };
     clauses.push("source = ?".into());
     params.push(SqlValue::Text(source.to_string()));
+    if source == "favorite" {
+        // 历史收藏可能被重复复制：同一名称、同一大小的副本只展示一条，
+        // 并优先选择绝对路径（相对路径记录在旧版本中可能无法解析）。
+        clauses.push(
+            "id = (SELECT m2.id FROM media m2
+                   WHERE m2.source = 'favorite' AND m2.missing = 0
+                     AND m2.size = media.size AND m2.width = media.width
+                     AND m2.height = media.height AND m2.mtime = media.mtime
+                   ORDER BY length(m2.path) DESC, m2.id LIMIT 1)"
+                .into(),
+        );
+    }
     match q.view.as_deref().unwrap_or("all") {
         "image" => clauses.push("kind = 'image' AND is_live = 0".into()),
         "video" => clauses.push("kind = 'video'".into()),
@@ -1720,6 +1796,46 @@ fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn resolve_media_path(state: &AppState, path: &str) -> PathBuf {
+    let path = PathBuf::from(path);
+    if path.is_absolute() {
+        return path;
+    }
+    let direct = state.base.join(&path);
+    if direct.is_file() {
+        return direct;
+    }
+    // 旧版本曾把收藏目录记录成 output\收藏\xxx 这样的相对路径；
+    // 按配置里的实际目录名找到后缀，再拼到当前配置目录下。
+    let cfg = state.config();
+    for configured in [&cfg.favorite_dir, &cfg.groups_dir, &cfg.trash_dir] {
+        if configured.trim().is_empty() {
+            continue;
+        }
+        let dir = Path::new(configured);
+        let Some(name) = dir.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let marker = format!("{name}\\");
+        if let Some(index) = path.to_string_lossy().find(&marker) {
+            let tail = &path.to_string_lossy()[index + marker.len()..];
+            let candidate = dir.join(tail);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let marker = format!("{name}/");
+        if let Some(index) = path.to_string_lossy().find(&marker) {
+            let tail = &path.to_string_lossy()[index + marker.len()..];
+            let candidate = dir.join(tail);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    direct
+}
+
 async fn serve_thumb(state: AppState, id: i64, preview: bool, headers: HeaderMap) -> Response {
     let Some(item) = state.db.media_by_id(id) else {
         return (StatusCode::NOT_FOUND, "媒体不存在").into_response();
@@ -1745,7 +1861,8 @@ async fn serve_thumb(state: AppState, id: i64, preview: bool, headers: HeaderMap
     }
 
     let st = state.clone();
-    let item2 = item.clone();
+    let mut item2 = item.clone();
+    item2.path = util::path_string(&resolve_media_path(&state, &item.path));
     let result = tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, kind)).await;
     let path = match result {
         Ok(Ok(path)) => path,
@@ -1783,7 +1900,7 @@ async fn media_file(
     let Some(item) = state.db.media_by_id(id) else {
         return (StatusCode::NOT_FOUND, "媒体不存在").into_response();
     };
-    let path = PathBuf::from(&item.path);
+    let path = resolve_media_path(&state, &item.path);
     if !path.is_file() {
         return (StatusCode::NOT_FOUND, "文件不存在").into_response();
     }

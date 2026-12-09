@@ -976,7 +976,11 @@ impl Db {
             return 0;
         };
         conn.query_row(
-            "SELECT COUNT(*) FROM media WHERE source='favorite' AND missing=0",
+            "SELECT COUNT(*) FROM (
+               SELECT 1 FROM media
+               WHERE source='favorite' AND missing=0
+               GROUP BY size, width, height, mtime
+             )",
             [],
             |r| r.get(0),
         )

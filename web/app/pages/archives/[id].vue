@@ -570,6 +570,11 @@ onBeforeUnmount(() => {
             <span><b>{{ formatBytes(archive.size) }}</b> 文件大小</span>
             <span><b>{{ formatDateTime(new Date(archive.mtime * 1000).toISOString()) }}</b></span>
           </div>
+          <button v-if="resumeAt !== null && resumeAt > 0" type="button" class="archive-resume-link" @click="resume">
+            <UIcon name="i-lucide-history" />
+            <span>上次列表看到第 {{ resumeAt + 1 }} 张</span>
+            <b>继续查看</b>
+          </button>
         </div>
       </header>
 
@@ -593,21 +598,26 @@ onBeforeUnmount(() => {
 
       <section v-else ref="gridRef" class="reader-shell">
         <div class="toolbar reader-toolbar archive-reader-toolbar">
-          <div class="archive-toolbar-state">
-            <span v-if="cacheReady" class="archive-cache-status">
-              <UIcon name="i-lucide-folder-check" />
-              解压缓存 {{ archive.cache?.files }} 张 · {{ formatBytes(archive.cache?.bytes) }}
+          <div class="archive-toolbar-state archive-stat-chips">
+            <span class="archive-stat-chip">
+              <UIcon name="i-lucide-images" />
+              {{ totalEntries }} 张
             </span>
-            <span v-else-if="extracting || cacheProgress?.queued" class="archive-cache-status is-extracting" aria-live="polite">
+            <span class="archive-stat-chip">{{ formatBytes(archive.size) }}</span>
+            <span v-if="cacheReady" class="archive-stat-chip is-ready">
+              <UIcon name="i-lucide-folder-check" />
+              已缓存 {{ formatBytes(archive.cache?.bytes) }}
+            </span>
+            <span v-else-if="extracting || cacheProgress?.queued" class="archive-stat-chip is-extracting" aria-live="polite">
               <UIcon
                 :name="extracting ? 'i-lucide-loader-circle' : 'i-lucide-list-clock'"
                 :class="{ 'animate-spin': extracting }"
               />
               {{ cacheProgressLabel }}
             </span>
-            <span v-else class="archive-cache-status is-empty">
+            <span v-else class="archive-stat-chip is-empty">
               <UIcon name="i-lucide-folder-minus" />
-              {{ cacheStatusError || (cacheProgress?.error ? cacheProgressLabel : '暂无解压缓存') }}
+              {{ cacheStatusError || (cacheProgress?.error ? cacheProgressLabel : '未缓存') }}
             </span>
           </div>
 
@@ -631,12 +641,11 @@ onBeforeUnmount(() => {
                 <UIcon name="i-lucide-plus" />
               </button>
             </div>
-            <div class="archive-page-summary">
+            <div v-if="pageCount > 1" class="archive-page-summary">
               <b>{{ page }}</b> / {{ pageCount }} 页
               <span class="archive-loaded-count">
                 {{ visiblePageCount > 1 ? `自第 ${page} 页起 · 已显示 ${pageEntries.length} 张` : `本页 ${pageEntries.length} 张` }} · 共 {{ totalEntries }} 张
               </span>
-              <span class="archive-page-size">每页 {{ pageSize }} 张</span>
             </div>
             <label v-if="pageCount > 1" class="archive-page-jump">
               <span>跳至</span>
@@ -673,12 +682,6 @@ onBeforeUnmount(() => {
             <small v-if="cachePercent !== null">{{ cachePercent }}%</small>
           </div>
         </div>
-
-        <button v-if="resumeAt !== null" type="button" class="reader-resume" @click="resume">
-          <UIcon name="i-lucide-history" />
-          <span>上次列表看到第 {{ resumeAt + 1 }} 张</span>
-          <b>继续查看</b>
-        </button>
 
         <div
           :key="`${archive.id}-${page}-${sort}-${dir}`"

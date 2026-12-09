@@ -12,6 +12,39 @@ const tree = useTree()
 const hasChildren = computed(() => props.node.children.length > 0)
 const expanded = computed(() => Boolean(props.forceExpanded) || tree.isExpanded(props.node.path))
 const active = computed(() => props.activePath === props.node.path)
+
+function focusRow(row: HTMLElement, direction: 1 | -1) {
+  const rows = [...document.querySelectorAll<HTMLElement>('.tree-row')]
+  const index = rows.indexOf(row)
+  const next = rows[index + direction]
+  next?.focus()
+}
+
+function onKeydown(event: KeyboardEvent) {
+  const row = event.currentTarget as HTMLElement
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    emit('select', props.node.path)
+    return
+  }
+  if (event.key === 'ArrowRight' && hasChildren.value && !expanded.value) {
+    event.preventDefault()
+    tree.toggle(props.node.path)
+    return
+  }
+  if (event.key === 'ArrowLeft' && hasChildren.value && expanded.value) {
+    event.preventDefault()
+    tree.toggle(props.node.path)
+    return
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    focusRow(row, 1)
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    focusRow(row, -1)
+  }
+}
 </script>
 
 <template>
@@ -20,12 +53,19 @@ const active = computed(() => props.activePath === props.node.path)
       class="tree-row"
       :class="{ 'is-active': active }"
       :style="{ paddingLeft: `${8 + level * 14}px` }"
+      role="treeitem"
+      tabindex="0"
+      :aria-level="level + 1"
+      :aria-selected="active"
+      :aria-expanded="hasChildren ? expanded : undefined"
       @click="emit('select', node.path)"
+      @keydown="onKeydown"
     >
       <button
         v-if="hasChildren"
         class="tree-chevron"
         type="button"
+        tabindex="-1"
         :aria-label="`${expanded ? '折叠' : '展开'} ${node.name}`"
         :aria-expanded="expanded"
         @click.stop="tree.toggle(node.path)"

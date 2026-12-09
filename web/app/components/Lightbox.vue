@@ -63,6 +63,7 @@ let wheelLockedUntil = 0
 let touchStart: { x: number; y: number } | null = null
 let pinchStart: { distance: number; zoom: number } | null = null
 
+const thumbFallback = ref(false)
 const current = computed(() => props.items[props.index])
 const isImage = computed(() => current.value?.kind === 'image' && !failed.value)
 const isPhoto = computed(() => current.value?.kind === 'image')
@@ -111,6 +112,7 @@ const preferOriginal = computed(
 
 const src = computed(() => {
   if (!current.value) return ''
+  if (thumbFallback.value) return gallery.thumbUrl(current.value)
   if (failed.value || preferOriginal.value) {
     return gallery.fileUrl(current.value)
   }
@@ -132,6 +134,14 @@ const strip = computed(() => {
 })
 
 const minZoom = computed(() => (fitScale.value > 0 ? Math.min(1, fitScale.value) : 0.05))
+const zoomPercent = computed(() => Math.round(zoom.value * 100))
+const previewErrorMessage = computed(() => {
+  const value = ext.value.toLowerCase()
+  if (['heic', 'heif', 'tif', 'tiff', 'raw', 'cr2', 'nef', 'arw', 'dng', 'psd'].includes(value)) {
+    return `浏览器无法直接预览 ${ext.value} 格式`
+  }
+  return '原图缺失或无法读取'
+})
 const renderedWidth = computed(() => naturalWidth.value * zoom.value)
 const renderedHeight = computed(() => naturalHeight.value * zoom.value)
 const canPan = computed(() => {
@@ -171,7 +181,7 @@ function calculateFitScale() {
   if (!naturalWidth.value || !naturalHeight.value) return 1
   const stage = measureStage()
   if (!stage) return fitScale.value
-  return Math.min(1, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  return Math.min(2, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
 }
 
 function fitToScreen() {
@@ -186,7 +196,7 @@ function fitToScreen() {
 
 function resetView() {
   pendingHundred.value = false
-  zoom.value = fitScale.value > 0 ? Math.min(1, fitScale.value) : 1
+  zoom.value = fitScale.value > 0 ? fitScale.value : 1
   panX.value = 0
   panY.value = 0
   panning.value = false
@@ -223,7 +233,7 @@ function onImageLoad(event: Event) {
   naturalWidth.value = image.naturalWidth
   naturalHeight.value = image.naturalHeight
   const stage = measureStage()
-  if (stage) fitScale.value = Math.min(1, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  if (stage) fitScale.value = Math.min(2, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
   if (pendingHundred.value) {
     pendingHundred.value = false
     zoom.value = 1
@@ -235,9 +245,30 @@ function onImageLoad(event: Event) {
   loaded.value = true
 }
 
+function onImageError() {
+  if (!thumbFallback.value) {
+    thumbFallback.value = true
+    loaded.value = false
+    return
+  }
+  failed.value = true
+}
+
+function onBackdropClick() {
+  if (infoOpen.value) {
+    infoOpen.value = false
+    return
+  }
+  close()
+}
+
 function toggleZoom() {
-  if (Math.abs(zoom.value - 1) < 0.01) fitToScreen()
-  else setZoom(1)
+  const fit = fitScale.value || 1
+  if (Math.abs(zoom.value - fit) < 0.01) {
+    setZoom(fit >= 2 ? 4 : Math.min(4, Math.max(1, fit * 2)))
+  } else {
+    fitToScreen()
+  }
 }
 
 function zoomBy(delta: number) {
@@ -467,6 +498,10 @@ function onKey(event: KeyboardEvent) {
   if (!props.open || deleteConfirmOpen.value) return
   if (event.key === 'Escape') {
     event.preventDefault()
+    if (infoOpen.value) {
+      infoOpen.value = false
+      return
+    }
     if (zoom.value > Math.max(1, fitScale.value) + 0.005) {
       resetView()
       return
@@ -563,6 +598,7 @@ watch(
   () => {
     loaded.value = false
     failed.value = false
+    thumbFallback.value = false
     actionError.value = ''
     naturalWidth.value = 0
     naturalHeight.value = 0
@@ -605,6 +641,7 @@ watch(
       pendingHundred.value = false
       infoOpen.value = false
       barCollapsed.value = false
+      thumbFallback.value = false
       wheelLockedUntil = 0
       resetView()
       opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -629,7 +666,7 @@ function onResize() {
   const stage = measureStage()
   if (!stage) return
   const wasFit = Math.abs(zoom.value - fitScale.value) < 0.005
-  const next = Math.min(1, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  const next = Math.min(2, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
   fitScale.value = next
   if (wasFit || zoom.value < next) {
     zoom.value = next
@@ -666,7 +703,7 @@ onBeforeUnmount(() => {
       aria-modal="true"
       aria-label="图片预览"
       tabindex="-1"
-      @click.self="close"
+      @click.self="onBackdropClick"
     >
         <header v-if="!barCollapsed" class="lightbox-bar" @click.self="close">
           <div class="lightbox-bar-head">
@@ -685,6 +722,20 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <div class="lightbox-actions">
+            <div v-if="isPhoto" class="lightbox-zoom lightbox-zoom--bar" aria-label="缩放控制">
+              <button type="button" class="lightbox-zoom-btn" title="缩小 (-)" aria-label="缩小" @click="zoomBy(-0.25)">
+                <LightboxIcon name="zoom-out" />
+              </button>
+              <button type="button" class="lightbox-zoom-value" title="查看 100%" aria-label="查看 100%" @click="goToHundred">
+                {{ zoomPercent }}%
+              </button>
+              <button type="button" class="lightbox-zoom-btn" title="放大 (+)" aria-label="放大" @click="zoomBy(0.25)">
+                <LightboxIcon name="zoom-in" />
+              </button>
+              <button type="button" class="lightbox-zoom-btn" title="适应屏幕 (0)" aria-label="适应屏幕" @click="fitToScreen">
+                <LightboxIcon name="maximize" />
+              </button>
+            </div>
             <button
               v-if="isPhoto"
               type="button"
@@ -798,7 +849,7 @@ onBeforeUnmount(() => {
         </button>
 
         <div class="lightbox-body" @wheel="onWheel">
-        <div ref="stageRef" class="lightbox-stage" @click.self="close">
+        <div ref="stageRef" class="lightbox-stage" @click.self="onBackdropClick">
           <button
             v-if="hasMultiple"
             type="button"
@@ -813,7 +864,7 @@ onBeforeUnmount(() => {
 
           <div
             class="lightbox-media"
-            :class="{ 'is-panning': panning }"
+            :class="{ 'is-panning': panning, 'has-error': failed }"
             title="双击切换 100% / 适应屏幕；滚轮切换上一张 / 下一张；Ctrl + 滚轮缩放；放大后拖动查看"
             @click.stop
             @dblclick.stop="toggleZoom"
@@ -854,12 +905,12 @@ onBeforeUnmount(() => {
               :class="{ 'is-loaded': loaded, 'is-zoomed': zoom > minZoom + 0.005 }"
               :style="imageStyle"
               @load="onImageLoad"
-              @error="failed = true"
+              @error="onImageError"
             />
 
             <div v-if="failed && current.kind === 'image'" class="lightbox-error">
               <UIcon name="i-lucide-file-warning" />
-              <p>浏览器无法直接预览这种格式</p>
+              <p>{{ previewErrorMessage }}</p>
               <a :href="gallery.fileUrl(current, true)" class="lightbox-download">
                 下载原文件
               </a>
@@ -879,7 +930,10 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <aside v-if="infoOpen && isPhoto" class="archive-viewer-info lightbox-info" aria-label="图片详情">
+        <aside v-if="infoOpen && isPhoto" class="archive-viewer-info lightbox-info" aria-label="图片详情" @click.stop>
+          <button type="button" class="lightbox-info-close" title="关闭详情" aria-label="关闭图片详情" @click="infoOpen = false">
+            <LightboxIcon name="x" />
+          </button>
           <p class="archive-viewer-kicker">
             <UIcon name="i-lucide-image" />
             图片详情
@@ -925,7 +979,7 @@ onBeforeUnmount(() => {
         </aside>
         </div>
 
-        <footer class="lightbox-foot" @click.self="close">
+        <footer class="lightbox-foot" @click.self="onBackdropClick">
           <p v-if="actionError" class="lightbox-action-error">
             <UIcon name="i-lucide-circle-alert" /> {{ actionError }}
           </p>

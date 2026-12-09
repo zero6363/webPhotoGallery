@@ -10525,3 +10525,430 @@ html.dark .error-primary {
 }
 
 
+
+/* ---------- interaction audit 2026-12-09 ---------- */
+
+/* D1/D8 灯箱：顶部缩放组、详情面板让出顶栏、错误态不再被压扁 */
+.lightbox-zoom.lightbox-zoom--bar {
+  position: static;
+  right: auto;
+  bottom: auto;
+  transform: none;
+  margin-right: 6px;
+  padding: 2px;
+  border-radius: 9px;
+  box-shadow: none;
+}
+
+.lightbox-zoom--bar .lightbox-zoom-btn,
+.lightbox-zoom--bar .lightbox-zoom-value {
+  min-width: 32px;
+  height: 30px;
+}
+
+.lightbox-info-close {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.lightbox-info-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+}
+
+.lightbox-info h2 {
+  padding-right: 34px;
+}
+
+.lightbox-media.has-error,
+.archive-viewer-media.has-error {
+  width: min(360px, 78vw);
+  min-height: 230px;
+}
+
+.lightbox-error p {
+  max-width: 100%;
+  margin: 0;
+  line-height: 1.55;
+}
+
+.lightbox-download {
+  white-space: nowrap;
+}
+
+@media (min-width: 721px) {
+  .lightbox-info,
+  .archive-lightbox .archive-viewer-info {
+    top: 72px;
+    height: calc(100% - 72px);
+    bottom: auto;
+  }
+
+  .lightbox-bar {
+    z-index: 6;
+  }
+}
+
+@media (max-width: 1200px) {
+  .lightbox-zoom.lightbox-zoom--bar {
+    display: none;
+  }
+}
+
+/* D4 分页：翻页按钮与页码提示 */
+.gallery-page-step {
+  width: 26px;
+  height: 26px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.gallery-page-step:hover:not(:disabled) {
+  border-color: rgba(146, 201, 178, 0.4);
+  color: var(--text);
+}
+
+.gallery-page-step:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.gallery-page-notice {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.gallery-page-foot {
+  min-height: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 22px 0 8px;
+  color: var(--faint);
+  font-size: 11.5px;
+}
+
+.gallery-page-foot button {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gallery-page-foot button:hover:not(:disabled) {
+  border-color: rgba(146, 201, 178, 0.4);
+  color: var(--text);
+}
+
+.gallery-page-foot button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* D9 移动端触控热区 */
+@media (max-width: 720px) {
+  .theme-switch button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .gallery-page-step {
+    width: 44px;
+    height: 44px;
+  }
+
+  .gallery-page-jump input,
+  .archive-page-jump input {
+    width: 52px;
+    height: 44px;
+    font-size: 13px;
+  }
+
+  .gallery-page-jump button,
+  .archive-page-jump button {
+    height: 44px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+
+  .archive-card-delete {
+    width: 44px;
+    height: 44px;
+  }
+
+  .archive-unindexed-delete {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+/* D10 移动端设置 TOC：滚动吸附与清晰边缘 */
+@media (max-width: 1023px) {
+  .settings-page .settings-toc {
+    scroll-snap-type: x proximity;
+    scroll-padding-inline: 16px;
+    padding-right: 44px;
+    mask-image: linear-gradient(to right, transparent 0, #000 14px, #000 calc(100% - 30px), transparent 100%);
+  }
+
+  .settings-page .settings-toc a {
+    scroll-snap-align: center;
+  }
+}
+
+/* D12 压缩包详情：统计 chips */
+.archive-stat-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.archive-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.archive-stat-chip.is-ready {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.archive-stat-chip.is-extracting,
+.archive-stat-chip.is-empty {
+  color: var(--faint);
+}
+
+/* D15 焦点压缩包：图片上加深色 scrim，文字始终可读 */
+.archive-feature-media::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: linear-gradient(90deg, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0.18) 62%, rgba(0, 0, 0, 0));
+}
+
+.archive-feature-media > * {
+  position: relative;
+  z-index: 2;
+}
+
+/* D13 未索引压缩包：折叠分区 + 紧凑文件行 */
+.archive-unindexed {
+  margin: 18px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.archive-unindexed-head {
+  width: 100%;
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.archive-unindexed-head:hover {
+  background: var(--surface-hover);
+}
+
+.archive-unindexed-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.archive-unindexed-title em {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--faint);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 500;
+}
+
+.archive-unindexed-head small {
+  flex: 1;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+
+.archive-unindexed-list {
+  border-top: 1px solid var(--line);
+}
+
+.archive-unindexed-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 0;
+  border-top: 1px solid var(--line);
+}
+
+.archive-unindexed-row:first-child {
+  border-top: 0;
+}
+
+.archive-unindexed-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 4px 0 14px;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 11px;
+}
+
+.archive-unindexed-main:hover {
+  background: var(--surface-hover);
+}
+
+.archive-unindexed-main strong {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-unindexed-main span,
+.archive-unindexed-main em {
+  flex: 0 0 auto;
+  color: var(--faint);
+  font-size: 10px;
+  font-style: normal;
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-unindexed-delete {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--faint);
+  cursor: pointer;
+}
+
+.archive-unindexed-delete:hover:not(:disabled) {
+  border-color: rgba(240, 180, 166, 0.35);
+  color: #f0b4a6;
+}
+
+/* D16 树节点键盘焦点 */
+.tree-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+/* D17 登录页禁用态与副标题 */
+.login-sub {
+  margin: -14px 0 18px;
+  color: var(--accent);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+
+.login-submit:disabled {
+  border: 1px solid var(--line-strong);
+  background: var(--surface-2);
+  color: var(--faint);
+  box-shadow: none;
+}
+
+/* follow-up: 详情面板完全避开实际两行顶栏，移动端列数按钮补足 44px */
+@media (min-width: 721px) {
+  .lightbox-info,
+  .archive-lightbox .archive-viewer-info {
+    top: 104px;
+    height: calc(100% - 104px);
+  }
+}
+
+@media (max-width: 720px) {
+  .page > .toolbar .column-control {
+    height: 44px;
+  }
+
+  .page > .toolbar .column-control button {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+  }
+
+  .page > .toolbar .sort-dir,
+  .page > .toolbar .display-trigger {
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+  }
+}
+
+/* 移动端 TOC 只做右侧渐隐，避免首项文字被左侧遮罩切掉 */
+@media (max-width: 1023px) {
+  .settings-page .settings-toc {
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 30px), transparent 100%);
+  }
+}
