@@ -23,9 +23,12 @@ const props = withDefaults(
 
 const emit = defineEmits<{ confirm: []; cancel: [] }>()
 const messageId = useId()
+const titleId = useId()
 const cardRef = ref<HTMLElement | null>(null)
 const cancelButton = ref<HTMLButtonElement | null>(null)
+const confirmButton = ref<HTMLButtonElement | null>(null)
 let opener: HTMLElement | null = null
+let previousOverflow = ''
 
 function cancel() {
   if (!props.busy) emit('cancel')
@@ -47,9 +50,12 @@ watch(
     if (!import.meta.client) return
     if (value) {
       opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      previousOverflow = document.body.style.overflow
+      document.body.style.overflow = 'hidden'
       await nextTick()
       cancelButton.value?.focus()
     } else {
+      document.body.style.overflow = previousOverflow
       const target = opener
       opener = null
       await nextTick()
@@ -73,13 +79,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           role="alertdialog"
           aria-modal="true"
           :aria-label="title"
+          :aria-labelledby="titleId"
           :aria-describedby="messageId"
           tabindex="-1"
         >
           <div class="confirm-icon" :class="{ 'is-danger': danger }">
             <UIcon :name="danger ? 'i-lucide-triangle-alert' : 'i-lucide-circle-help'" />
           </div>
-          <h2>{{ title }}</h2>
+          <h2 :id="titleId">{{ title }}</h2>
           <p :id="messageId">{{ message }}</p>
           <div class="confirm-actions">
             <button ref="cancelButton" type="button" class="ghost-btn" :disabled="busy" @click="cancel">{{ cancelLabel }}</button>

@@ -56,6 +56,9 @@ const naturalHeight = ref(0)
 const fitScale = ref(1)
 const pendingHundred = ref(false)
 const slideshowPlaying = ref(false)
+const keyHintVisible = ref(false)
+const KEY_HINT_KEY = 'gallery.lightbox.keyhint'
+let keyHintTimer: ReturnType<typeof setTimeout> | null = null
 let slideshowTimer: ReturnType<typeof setTimeout> | null = null
 let panStart = { x: 0, y: 0, panX: 0, panY: 0 }
 let opener: HTMLElement | null = null
@@ -97,8 +100,8 @@ const slideshowNoAnimation = computed(
 const atStart = computed(() => globalIndex.value <= 1)
 const atEnd = computed(() => globalIndex.value >= totalCount.value)
 const deleteIsUnfavorite = computed(() => props.deleteMode === 'unfavorite')
-const deleteActionLabel = computed(() => (deleteIsUnfavorite.value ? '取消收藏' : '删除到删除目录'))
-const deleteConfirmTitle = computed(() => (deleteIsUnfavorite.value ? '取消收藏？' : '删除这张图片？'))
+const deleteActionLabel = computed(() => (deleteIsUnfavorite.value ? '移出收藏' : '删除到删除目录'))
+const deleteConfirmTitle = computed(() => (deleteIsUnfavorite.value ? '移出收藏？' : '删除这张图片？'))
 const deleteConfirmMessage = computed(() => {
   if (!current.value) return ''
   return deleteIsUnfavorite.value
@@ -598,6 +601,35 @@ function onVideoEnded() {
   }
 }
 
+const keyHintText = computed(() =>
+  isMobileSwipe()
+    ? '上下滑动切换 · 双指缩放 · 双击切换缩放'
+    : '滚轮或 ← → 切换 · Ctrl + 滚轮缩放 · 双击切换 100%'
+)
+
+function clearKeyHint() {
+  if (keyHintTimer) {
+    clearTimeout(keyHintTimer)
+    keyHintTimer = null
+  }
+  keyHintVisible.value = false
+}
+
+function maybeShowKeyHint() {
+  if (!import.meta.client) return
+  try {
+    if (localStorage.getItem(KEY_HINT_KEY)) return
+    localStorage.setItem(KEY_HINT_KEY, '1')
+  } catch {
+    return
+  }
+  keyHintVisible.value = true
+  keyHintTimer = setTimeout(() => {
+    keyHintVisible.value = false
+    keyHintTimer = null
+  }, 4600)
+}
+
 watch(
   () => current.value?.id,
   () => {
@@ -652,8 +684,10 @@ watch(
       opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
       await nextTick()
       closeButton.value?.focus()
+      maybeShowKeyHint()
     } else {
       stopSlideshow()
+      clearKeyHint()
       deleteConfirmOpen.value = false
       infoOpen.value = false
       barCollapsed.value = false
@@ -680,9 +714,22 @@ function onResize() {
   }
 }
 
-watch(infoOpen, async () => {
+let infoResizeTimer: ReturnType<typeof setTimeout> | null = null
+watch(infoOpen, async (open) => {
   await nextTick()
-  onResize()
+  if (infoResizeTimer) {
+    clearTimeout(infoResizeTimer)
+    infoResizeTimer = null
+  }
+  // 面板滑入完成后再重新适配，避免图片和面板同时抖动
+  if (open) {
+    infoResizeTimer = setTimeout(() => {
+      onResize()
+      infoResizeTimer = null
+    }, 220)
+  } else {
+    onResize()
+  }
 })
 
 onMounted(() => {
@@ -693,6 +740,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   clearSlideshowTimer()
+  clearKeyHint()
+  if (infoResizeTimer) clearTimeout(infoResizeTimer)
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onResize)
   if (import.meta.client) document.body.style.overflow = ''
@@ -830,6 +879,7 @@ onBeforeUnmount(() => {
             >
               <LightboxIcon name="download" />
             </a>
+            <span class="lightbox-bar-sep" aria-hidden="true" />
             <button
               type="button"
               class="lightbox-btn is-danger"
@@ -838,7 +888,7 @@ onBeforeUnmount(() => {
               :aria-label="deleteActionLabel"
               @click="deleteConfirmOpen = true"
             >
-              <LightboxIcon name="trash" />
+              <LightboxIcon :name="deleteIsUnfavorite ? 'heart-off' : 'trash'" />
             </button>
             <button ref="closeButton" type="button" class="lightbox-btn" title="关闭 (Esc)" aria-label="关闭预览" @click="close">
               <LightboxIcon name="x" />
@@ -858,6 +908,13 @@ onBeforeUnmount(() => {
           <LightboxIcon name="chevron-down" />
           菜单
         </button>
+
+        <Transition name="keyhint">
+          <p v-if="keyHintVisible" class="lightbox-keyhint" aria-live="polite">
+            <UIcon name="i-lucide-keyboard" />
+            {{ keyHintText }}
+          </p>
+        </Transition>
 
         <div class="lightbox-body" :class="{ 'has-info': infoOpen && isPhoto }" @wheel="onWheel">
         <div ref="stageRef" class="lightbox-stage" @click.self="onBackdropClick">
@@ -1030,7 +1087,7 @@ onBeforeUnmount(() => {
       :open="deleteConfirmOpen"
       :title="deleteConfirmTitle"
       :message="deleteConfirmMessage"
-      :confirm-label="deleteIsUnfavorite ? '取消收藏' : '移动到删除目录'"
+      :confirm-label="deleteIsUnfavorite ? '移出收藏' : '移动到删除目录'"
       danger
       :busy="busy"
       @cancel="deleteConfirmOpen = false"

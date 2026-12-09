@@ -115,6 +115,22 @@ interface ServerInfo {
   version: string
 }
 
+interface UpdateInfo {
+  current: string
+  latest: string
+  has_update: boolean
+  release_name: string
+  release_url: string
+  published_at: string | null
+  notes: string
+  asset_name: string | null
+  asset_size: number | null
+  download_url: string | null
+  can_self_update: boolean
+  reason: string | null
+  busy_reason: string | null
+}
+
 type PickerTarget = 'newRoot' | 'favorite' | 'trash' | 'thumb' | 'zip' | 'replace'
 
 const api = useApi()
@@ -149,6 +165,13 @@ const cache = ref({
 const server = ref<ServerInfo | null>(null)
 const serverLoading = ref(true)
 const serverError = ref(false)
+const updateInfo = ref<UpdateInfo | null>(null)
+const updateChecking = ref(false)
+const updateApplying = ref(false)
+const updateError = ref('')
+const updateMessage = ref('')
+const updateRestarting = ref(false)
+const updateConfirmOpen = ref(false)
 const webAddress = computed(() => {
   if (server.value?.lan_url) return server.value.lan_url
   if (server.value?.local_url) return server.value.local_url
@@ -182,6 +205,7 @@ const tocItems = computed(() => {
   if (isDesktopMode.value) items.push({ id: 'settings-desktop', label: '桌面体验' })
   items.push({ id: 'settings-storage', label: '存储与缓存' })
   if (isDesktopMode.value) items.push({ id: 'settings-migrate', label: '导入旧数据' })
+  if (isDesktopMode.value) items.push({ id: 'settings-update', label: '版本更新' })
   items.push({ id: 'settings-about', label: '关于' })
   return items
 })
@@ -504,6 +528,56 @@ async function loadServerInfo() {
     serverError.value = true
   } finally {
     serverLoading.value = false
+  }
+}
+
+function formatUpdateSize(bytes: number | null) {
+  if (!bytes) return '大小未知'
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+async function checkUpdate() {
+  if (!isDesktopMode.value || updateChecking.value || updateRestarting.value) return
+  updateChecking.value = true
+  updateError.value = ''
+  try {
+    updateInfo.value = await api<UpdateInfo>('/api/update/check')
+  } catch (e: any) {
+    updateError.value = e?.data?.message || e?.message || '检查更新失败'
+  } finally {
+    updateChecking.value = false
+  }
+}
+
+function requestUpdate() {
+  if (!updateInfo.value?.has_update || updateApplying.value || updateRestarting.value) return
+  if (updateInfo.value.busy_reason) {
+    updateError.value = updateInfo.value.busy_reason
+    return
+  }
+  if (!updateInfo.value.can_self_update) {
+    updateError.value = updateInfo.value.reason || '当前版本不支持自动更新'
+    return
+  }
+  updateError.value = ''
+  updateConfirmOpen.value = true
+}
+
+async function confirmUpdate() {
+  if (!updateInfo.value?.has_update || updateApplying.value) return
+  updateApplying.value = true
+  updateError.value = ''
+  updateMessage.value = ''
+  try {
+    await api('/api/update/apply', { method: 'POST' })
+    updateConfirmOpen.value = false
+    updateRestarting.value = true
+    updateMessage.value = '新版已下载，程序即将退出并自动覆盖重启，请稍候…'
+  } catch (e: any) {
+    updateConfirmOpen.value = false
+    updateError.value = e?.data?.message || e?.message || '更新失败'
+  } finally {
+    updateApplying.value = false
   }
 }
 
@@ -883,6 +957,7 @@ async function confirmClearOrphanCache() {
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
   await Promise.all([load(), loadCache(), loadServerInfo(), scan.ensure()])
+  if (isDesktopMode.value) void checkUpdate()
   await nextTick()
   bindTocScroll()
 })
@@ -1482,6 +1557,73 @@ onBeforeUnmount(() => {
 
       <OldDataImport v-if="isDesktopMode" />
 
+      <section v-if="isDesktopMode" id="settings-update" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-update' }">
+        <div class="settings-section-head">
+          <h2>版本更新</h2>
+          <p>自动对比 GitHub Release 版本；发现新版后下载并覆盖当前程序，重启完成更新。</p>
+        </div>
+        <div class="settings-card update-card">
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>相屿版本</strong>
+              <span v-if="updateInfo">当前 v{{ updateInfo.current }} · GitHub 最新 v{{ updateInfo.latest }}</span>
+              <span v-else>当前 v{{ settings?.version || '—' }}</span>
+            </div>
+            <div class="settings-inline">
+              <span v-if="updateInfo?.has_update" class="update-badge">有新版本</span>
+              <button type="button" class="ghost-btn" :disabled="updateChecking || updateRestarting" @click="checkUpdate">
+                <UIcon :name="updateChecking ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'" :class="{ 'animate-spin': updateChecking }" />
+                {{ updateChecking ? '检查中…' : '检查更新' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="updateInfo?.has_update" class="update-release">
+            <div class="update-release-head">
+              <div>
+                <strong>{{ updateInfo.release_name }}</strong>
+                <span v-if="updateInfo.published_at">发布于 {{ updateInfo.published_at.slice(0, 10) }}</span>
+              </div>
+              <button
+                type="button"
+                class="ghost-btn update-apply"
+                :disabled="updateApplying || updateRestarting || !!updateInfo.busy_reason || !updateInfo.can_self_update"
+                @click="requestUpdate"
+              >
+                <UIcon :name="updateApplying ? 'i-lucide-loader-circle' : 'i-lucide-download'" :class="{ 'animate-spin': updateApplying }" />
+                {{ updateApplying ? '下载中…' : updateRestarting ? '等待重启…' : '下载并重启' }}
+              </button>
+            </div>
+            <p class="update-asset">
+              安装包 {{ updateInfo.asset_name || '未找到' }} · {{ formatUpdateSize(updateInfo.asset_size) }}
+            </p>
+            <p v-if="!updateInfo.can_self_update && updateInfo.reason" class="settings-warning">
+              <UIcon name="i-lucide-triangle-alert" /> {{ updateInfo.reason }}
+            </p>
+            <pre v-if="updateInfo.notes" class="update-notes">{{ updateInfo.notes }}</pre>
+            <a :href="updateInfo.release_url" target="_blank" rel="noreferrer" class="update-link">
+              查看 GitHub Release <UIcon name="i-lucide-external-link" />
+            </a>
+          </div>
+          <p v-else-if="updateInfo" class="update-ok">
+            <UIcon name="i-lucide-circle-check" /> 已是最新版本
+          </p>
+
+          <p v-if="updateInfo?.busy_reason" class="settings-warning">
+            <UIcon name="i-lucide-loader-circle" class="animate-spin" /> {{ updateInfo.busy_reason }}
+          </p>
+          <p v-if="updateError" class="settings-warning">
+            <UIcon name="i-lucide-triangle-alert" /> {{ updateError }}
+          </p>
+          <p v-if="updateMessage" class="update-success">
+            <UIcon name="i-lucide-circle-check" /> {{ updateMessage }}
+          </p>
+          <p class="update-note">
+            更新前会检查扫描、压缩包解压和旧数据导入任务；有任务进行中时不会退出或重启。自动更新仅支持正式版 <code>相屿.exe</code>。
+          </p>
+        </div>
+      </section>
+
       <section id="settings-about" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-about' }">
         <div class="settings-section-head">
           <h2>关于</h2>
@@ -1541,6 +1683,16 @@ onBeforeUnmount(() => {
         :busy="clearingArchive"
         @cancel="confirmArchiveCacheOpen = false"
         @confirm="confirmClearArchiveCache"
+      />
+
+      <ConfirmDialog
+        :open="updateConfirmOpen"
+        title="下载并重启更新？"
+        message="程序会先下载新版并校验，然后退出，由后台脚本覆盖 相屿.exe 并重新启动。若正在扫描、解压压缩包或导入旧数据，更新会被拒绝。"
+        confirm-label="下载并更新"
+        :busy="updateApplying"
+        @cancel="updateConfirmOpen = false"
+        @confirm="confirmUpdate"
       />
 
       <ConfirmDialog

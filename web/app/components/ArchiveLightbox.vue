@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ArchiveEntry } from '~/composables/useArchiveGallery'
+import { trapTabKey } from '~/utils/focusTrap'
 
 const props = defineProps<{
   open: boolean
@@ -24,6 +25,7 @@ const busy = ref(false)
 const infoOpen = ref(false)
 const barCollapsed = ref(false)
 const actionError = ref('')
+const rootRef = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const collapseButton = ref<HTMLButtonElement | null>(null)
 const showBarButton = ref<HTMLButtonElement | null>(null)
@@ -401,6 +403,10 @@ async function toggleFavorite() {
 
 function onKey(event: KeyboardEvent) {
   if (!props.open) return
+  if (event.key === 'Tab') {
+    trapTabKey(event, rootRef.value)
+    return
+  }
   if (event.key === 'Escape') {
     event.preventDefault()
     if (infoOpen.value) {
@@ -512,6 +518,7 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <div
       v-if="open && current"
+      ref="rootRef"
       class="lightbox archive-lightbox"
       :class="{
         'is-slideshow-fade': slideshowFade,

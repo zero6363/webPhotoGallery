@@ -11,6 +11,7 @@ pub mod migrate;
 pub mod scan;
 pub mod state;
 pub mod thumbs;
+pub mod update;
 pub mod util;
 pub(crate) mod zip_read;
 

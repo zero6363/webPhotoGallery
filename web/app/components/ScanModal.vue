@@ -61,6 +61,7 @@ const scopeText = computed(() => status.value.scope || '整个图库')
   <UModal
     v-model:open="open"
     :dismissible="true"
+    :close="{ 'aria-label': '关闭扫描弹窗', title: '关闭' }"
     :ui="{
       overlay: 'scan-modal-overlay',
       content: 'scan-modal-content max-w-lg',
@@ -154,15 +155,18 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <div :class="{ 'text-red-400': status.errors > 0 }"><b>{{ status.errors }}</b><span>错误</span></div>
         </div>
 
-        <p v-if="finished && status.total_ms" class="scan-timings">
-          <span>总耗时 {{ formatMs(status.total_ms) }}</span>
-          <span>收集 {{ formatMs(status.collect_ms) }}</span>
-          <span>媒体信息 {{ formatMs(status.media_info_ms) }}</span>
-          <span v-if="status.probe_ms">探测 {{ formatMs(status.probe_ms) }}（图片 {{ formatMs(status.image_probe_ms) }} / 视频 {{ formatMs(status.video_probe_ms) }}）</span>
-          <span>缩略图/封面 {{ formatMs(status.thumb_ms) }}（图片 {{ formatMs(status.image_thumb_ms) }} / 视频 {{ formatMs(status.video_thumb_ms) }}）</span>
-          <span v-if="status.archives">压缩包 {{ formatMs(status.archive_ms) }}</span>
-          <span>清理 {{ formatMs(status.cleanup_ms) }}</span>
-        </p>
+        <details v-if="finished && status.total_ms" class="scan-details">
+          <summary>技术细节（耗时）</summary>
+          <ul class="scan-timings">
+            <li><span>总耗时</span><b>{{ formatMs(status.total_ms) }}</b></li>
+            <li><span>收集</span><b>{{ formatMs(status.collect_ms) }}</b></li>
+            <li><span>媒体信息</span><b>{{ formatMs(status.media_info_ms) }}</b></li>
+            <li v-if="status.probe_ms"><span>探测</span><b>{{ formatMs(status.probe_ms) }}</b></li>
+            <li><span>缩略图 / 封面</span><b>{{ formatMs(status.thumb_ms) }}</b></li>
+            <li v-if="status.archives"><span>压缩包</span><b>{{ formatMs(status.archive_ms) }}</b></li>
+            <li><span>清理</span><b>{{ formatMs(status.cleanup_ms) }}</b></li>
+          </ul>
+        </details>
       </div>
     </template>
 

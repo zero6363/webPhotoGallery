@@ -331,6 +331,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/migrate/start", post(migrate_start))
         .route("/api/migrate/status", get(migrate_status))
         .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/update/check", get(update_check))
+        .route("/api/update/apply", post(update_apply))
         .route("/api/fs/list", get(fs_list))
         .route("/api/ffmpeg/test", post(ffmpeg_test))
         .route("/api/cache", get(cache_info))
@@ -2171,6 +2173,34 @@ async fn scan_start(
 
 async fn scan_status(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!(scan::status(&state)))
+}
+
+async fn update_check(State(state): State<AppState>) -> ApiResult<Json<crate::update::UpdateCheck>> {
+    crate::update::check(&state)
+        .await
+        .map(Json)
+        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, format!("检查更新失败：{err:#}")))
+}
+
+async fn update_apply(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    match crate::update::apply(&state).await {
+        Ok(result) => Ok(Json(json!({
+            "ok": true,
+            "restarting": true,
+            "version": result.version,
+            "target": result.target,
+        }))),
+        Err(crate::update::UpdateError::Busy(message)) => {
+            Err(ApiError::new(StatusCode::CONFLICT, message))
+        }
+        Err(crate::update::UpdateError::Unsupported(message)) => {
+            Err(ApiError::new(StatusCode::BAD_REQUEST, message))
+        }
+        Err(crate::update::UpdateError::Failed(err)) => Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("更新失败：{err:#}"),
+        )),
+    }
 }
 
 async fn migrate_preview(

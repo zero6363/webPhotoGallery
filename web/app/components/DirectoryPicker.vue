@@ -48,6 +48,10 @@ const visibleDirs = computed(() => {
   })
 })
 
+function isDrive(path: string) {
+  return /^[a-zA-Z]:[\\/]?$/.test(path.trim())
+}
+
 async function load(path = '') {
   loading.value = true
   error.value = ''
@@ -144,9 +148,12 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
               :key="root.path"
               type="button"
               class="picker-root-chip"
+              :class="{ 'is-home': !isDrive(root.path) }"
+              :title="root.path"
               @click="go(root.path)"
             >
-              {{ root.name }}
+              <UIcon :name="isDrive(root.path) ? 'i-lucide-hard-drive' : 'i-lucide-user'" />
+              <span>{{ isDrive(root.path) ? root.name : '用户目录' }}</span>
             </button>
           </div>
 
@@ -179,11 +186,11 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
 
           <footer class="picker-foot">
-            <span class="picker-hint">只能选择已存在的文件夹；路径会以绝对路径写入设置。</span>
-            <label class="picker-hidden-toggle">
-              <input v-model="showHidden" type="checkbox" />
+            <span class="picker-hint">只能选择已存在的文件夹</span>
+            <div class="picker-hidden-toggle">
+              <ToggleSwitch v-model="showHidden" label="显示隐藏目录" />
               <span>显示隐藏目录</span>
-            </label>
+            </div>
             <div class="picker-actions">
               <button type="button" class="ghost-btn" @click="emit('close')">取消</button>
               <button type="button" class="confirm-primary" :disabled="loading || !listing" @click="selectCurrent">
