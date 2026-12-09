@@ -885,7 +885,6 @@ onBeforeUnmount(() => {
             图片详情
           </p>
           <h2 v-if="showName" :title="current.name">{{ displayName }}</h2>
-          <p v-if="showFolder" class="archive-viewer-sub" :title="current.folder">{{ current.folder || '根目录' }}</p>
 
           <dl class="archive-viewer-facts">
             <div>
@@ -903,6 +902,10 @@ onBeforeUnmount(() => {
             <div>
               <dt>格式</dt>
               <dd>{{ ext }}</dd>
+            </div>
+            <div v-if="showFolder">
+              <dt>文件位置</dt>
+              <dd class="lightbox-info-path" :title="current.folder">{{ current.folder || '根目录' }}</dd>
             </div>
             <div v-if="showTakenAt">
               <dt>拍摄时间</dt>
