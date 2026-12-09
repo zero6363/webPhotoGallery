@@ -65,6 +65,11 @@ let pinchStart: { distance: number; zoom: number } | null = null
 
 const thumbFallback = ref(false)
 const current = computed(() => props.items[props.index])
+const MAX_FIT_SCALE = 3.5
+const ambientStyle = computed(() => {
+  if (!current.value) return undefined
+  return { backgroundImage: `url("${gallery.thumbUrl(current.value)}")` }
+})
 const isImage = computed(() => current.value?.kind === 'image' && !failed.value)
 const isPhoto = computed(() => current.value?.kind === 'image')
 const displayName = computed(() => fileName(current.value?.name || ''))
@@ -181,7 +186,7 @@ function calculateFitScale() {
   if (!naturalWidth.value || !naturalHeight.value) return 1
   const stage = measureStage()
   if (!stage) return fitScale.value
-  return Math.min(2, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  return Math.min(MAX_FIT_SCALE, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
 }
 
 function fitToScreen() {
@@ -233,7 +238,7 @@ function onImageLoad(event: Event) {
   naturalWidth.value = image.naturalWidth
   naturalHeight.value = image.naturalHeight
   const stage = measureStage()
-  if (stage) fitScale.value = Math.min(2, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  if (stage) fitScale.value = Math.min(MAX_FIT_SCALE, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
   if (pendingHundred.value) {
     pendingHundred.value = false
     zoom.value = 1
@@ -265,7 +270,7 @@ function onBackdropClick() {
 function toggleZoom() {
   const fit = fitScale.value || 1
   if (Math.abs(zoom.value - fit) < 0.01) {
-    setZoom(fit >= 2 ? 4 : Math.min(4, Math.max(1, fit * 2)))
+    setZoom(fit >= MAX_FIT_SCALE - 0.01 ? 4 : Math.min(4, Math.max(1, fit * 2)))
   } else {
     fitToScreen()
   }
@@ -666,7 +671,7 @@ function onResize() {
   const stage = measureStage()
   if (!stage) return
   const wasFit = Math.abs(zoom.value - fitScale.value) < 0.005
-  const next = Math.min(2, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+  const next = Math.min(MAX_FIT_SCALE, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
   fitScale.value = next
   if (wasFit || zoom.value < next) {
     zoom.value = next
@@ -674,6 +679,11 @@ function onResize() {
     panY.value = 0
   }
 }
+
+watch(infoOpen, async () => {
+  await nextTick()
+  onResize()
+})
 
 onMounted(() => {
   loadVideoSpeed()
@@ -705,6 +715,7 @@ onBeforeUnmount(() => {
       tabindex="-1"
       @click.self="onBackdropClick"
     >
+        <div class="lightbox-ambient" :style="ambientStyle" aria-hidden="true" />
         <header v-if="!barCollapsed" class="lightbox-bar" @click.self="close">
           <div class="lightbox-bar-head">
             <div class="lightbox-title">
@@ -848,7 +859,7 @@ onBeforeUnmount(() => {
           菜单
         </button>
 
-        <div class="lightbox-body" @wheel="onWheel">
+        <div class="lightbox-body" :class="{ 'has-info': infoOpen && isPhoto }" @wheel="onWheel">
         <div ref="stageRef" class="lightbox-stage" @click.self="onBackdropClick">
           <button
             v-if="hasMultiple"
@@ -979,7 +990,7 @@ onBeforeUnmount(() => {
         </aside>
         </div>
 
-        <footer class="lightbox-foot" @click.self="onBackdropClick">
+        <footer class="lightbox-foot" :class="{ 'has-info': infoOpen && isPhoto }" @click.self="onBackdropClick">
           <p v-if="actionError" class="lightbox-action-error">
             <UIcon name="i-lucide-circle-alert" /> {{ actionError }}
           </p>

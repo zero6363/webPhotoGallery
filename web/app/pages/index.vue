@@ -50,11 +50,23 @@ function closeDisplayMenuOnKey(event: KeyboardEvent) {
 }
 function closeDisplayMenuNow() {
   if (displayMenuEl.value) displayMenuEl.value.open = false
+  releaseFilterScrollLock()
+}
+function releaseFilterScrollLock() {
+  if (import.meta.client && window.innerWidth <= 760) {
+    document.body.style.overflow = ''
+  }
 }
 function focusFirstDisplayOption(event: Event) {
   const menu = event.target as HTMLDetailsElement
-  if (!menu.open) return
-  nextTick(() => menu.querySelector<HTMLInputElement>('input')?.focus())
+  if (!menu.open) {
+    releaseFilterScrollLock()
+    return
+  }
+  if (import.meta.client && window.innerWidth <= 760) {
+    document.body.style.overflow = 'hidden'
+  }
+  nextTick(() => menu.querySelector<HTMLElement>('.filter-panel-close')?.focus())
 }
 onMounted(() => {
   document.addEventListener('pointerdown', closeDisplayMenu)
@@ -132,6 +144,11 @@ async function switchView(next: (typeof views)[number]['value']) {
   if (next === view.value) return
   resetTimelineCollapse()
   await gallery.setView(next)
+}
+
+function onMobileViewChange(event: Event) {
+  const value = (event.target as HTMLSelectElement).value as (typeof views)[number]['value']
+  void switchView(value)
 }
 
 const api = useApi()
@@ -281,6 +298,12 @@ const timelineGroups = computed<TimelineVisibleGroup[]>(() => {
   }
   return [...groups.values()].sort((a, b) => b.start - a.start)
 })
+
+// 自定义列数作为上限：1 张单列、2 张两列，3 张以上恢复用户设定。
+function timelineGroupColumns(group: TimelineVisibleGroup) {
+  const count = Math.max(1, timelineGroupCount(group), group.items.length)
+  return Math.max(1, Math.min(timelineColumns.value, count))
+}
 
 type TimelineBucketGroup = {
   key: string
@@ -1149,6 +1172,7 @@ onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
   if (listSaveTimer) clearTimeout(listSaveTimer)
   if (listEnableTimer) clearTimeout(listEnableTimer)
+  releaseFilterScrollLock()
   if (timelineActiveFrame !== null) {
     window.cancelAnimationFrame(timelineActiveFrame)
     timelineActiveFrame = null
@@ -1179,7 +1203,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div class="toolbar">
+    <div class="toolbar gallery-toolbar">
       <div class="view-tabs" role="tablist">
         <button
           v-for="entry in views"
@@ -1195,6 +1219,15 @@ onBeforeUnmount(() => {
           <em>{{ viewCount(entry.value) }}</em>
         </button>
       </div>
+
+      <label class="mobile-view-select">
+        <UIcon name="i-lucide-layout-grid" />
+        <select :value="view" aria-label="切换图库视图" @change="onMobileViewChange">
+          <option v-for="entry in views" :key="entry.value" :value="entry.value">
+            {{ entry.label }} · {{ viewCount(entry.value) }}
+          </option>
+        </select>
+      </label>
 
       <div v-if="showToolbarFilters" class="toolbar-right">
         <label class="search-box">
@@ -1216,7 +1249,7 @@ onBeforeUnmount(() => {
           </button>
         </label>
 
-        <div v-if="view !== 'timeline'" class="sort-box">
+        <div v-if="view !== 'timeline'" class="sort-box toolbar-inline-filter">
           <select v-model="sort" aria-label="排序方式" @change="gallery.setSort(sort)">
             <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
               {{ entry.label }}
@@ -1227,7 +1260,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="view !== 'timeline'" class="column-control" title="调整列数">
+        <div v-if="view !== 'timeline'" class="column-control toolbar-inline-filter" title="调整列数">
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
           </button>
@@ -1237,41 +1270,84 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="view !== 'timeline' && pageCount > 1" class="archive-page-summary gallery-page-summary">
-          <button type="button" class="gallery-page-step" :disabled="pagedPage <= 1" aria-label="上一页" @click="goToPage(pagedPage - 1)">
-            <UIcon name="i-lucide-chevron-left" />
-          </button>
-          <b>第 {{ pagedPage }}</b> / {{ pageCount }} 页
-          <button type="button" class="gallery-page-step" :disabled="pagedPage >= pageCount" aria-label="下一页" @click="goToPage(pagedPage + 1)">
-            <UIcon name="i-lucide-chevron-right" />
-          </button>
-        </div>
         <span v-if="pageNotice" class="gallery-page-notice" role="status">{{ pageNotice }}</span>
 
-        <label v-if="view !== 'timeline' && pageCount > 1" class="archive-page-jump gallery-page-jump">
-          <span>跳至</span>
-          <input
-            v-model="pageInput"
-            type="text"
-            inputmode="numeric"
-            :max="pageCount"
-            aria-label="跳转到页码"
-            @keyup.enter="jumpPage"
-          />
-          <span>页</span>
-          <button type="button" @click="jumpPage">跳转</button>
-        </label>
-
-        <details ref="displayMenuEl" class="display-menu gallery-display-menu" @toggle="focusFirstDisplayOption">
-          <summary class="display-trigger" title="显示属性">
+        <details ref="displayMenuEl" class="display-menu gallery-display-menu toolbar-filter-menu" @toggle="focusFirstDisplayOption">
+          <summary class="display-trigger toolbar-filter-trigger" title="筛选、分页与显示属性">
             <UIcon name="i-lucide-sliders-horizontal" />
-            <span>显示</span>
+            <span>筛选</span>
+            <em v-if="view !== 'timeline' && pageCount > 1">{{ pagedPage }}/{{ pageCount }}</em>
           </summary>
-          <div class="display-panel">
-            <label><input v-model="listDisplay.name" type="checkbox" @change="gallery.markDisplayTouched()" /> 文件名</label>
-            <label><input v-model="listDisplay.size" type="checkbox" @change="gallery.markDisplayTouched()" /> 文件大小</label>
-            <label><input v-model="listDisplay.dimensions" type="checkbox" @change="gallery.markDisplayTouched()" /> 图片尺寸</label>
-            <p>默认沿用设置页的图库属性</p>
+          <div class="display-panel toolbar-filter-panel">
+            <div class="filter-panel-head">
+              <strong>筛选与分页</strong>
+              <button type="button" class="filter-panel-close" aria-label="关闭筛选" @click="closeDisplayMenuNow">
+                <UIcon name="i-lucide-x" />
+              </button>
+            </div>
+
+            <div v-if="view !== 'timeline'" class="filter-panel-section filter-panel-copy">
+              <span class="filter-panel-label">排序</span>
+              <div class="sort-box">
+                <select v-model="sort" aria-label="排序方式" @change="gallery.setSort(sort)">
+                  <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
+                    {{ entry.label }}
+                  </option>
+                </select>
+                <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" @click="gallery.toggleDir()">
+                  <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
+                </button>
+              </div>
+            </div>
+
+            <div v-if="view !== 'timeline'" class="filter-panel-section filter-panel-copy">
+              <span class="filter-panel-label">列数</span>
+              <div class="column-control" title="调整列数">
+                <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
+                  <UIcon name="i-lucide-minus" />
+                </button>
+                <span>{{ columns }}</span>
+                <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
+                  <UIcon name="i-lucide-plus" />
+                </button>
+              </div>
+            </div>
+
+            <div v-if="view !== 'timeline' && pageCount > 1" class="filter-panel-section">
+              <span class="filter-panel-label">分页</span>
+              <div class="filter-page-row">
+                <button type="button" class="gallery-page-step" :disabled="pagedPage <= 1" aria-label="上一页" @click="goToPage(pagedPage - 1)">
+                  <UIcon name="i-lucide-chevron-left" />
+                </button>
+                <span>第 <b>{{ pagedPage }}</b> / {{ pageCount }} 页</span>
+                <button type="button" class="gallery-page-step" :disabled="pagedPage >= pageCount" aria-label="下一页" @click="goToPage(pagedPage + 1)">
+                  <UIcon name="i-lucide-chevron-right" />
+                </button>
+              </div>
+              <label class="archive-page-jump gallery-page-jump filter-page-jump">
+                <span>跳至</span>
+                <input
+                  v-model="pageInput"
+                  type="text"
+                  inputmode="numeric"
+                  :max="pageCount"
+                  aria-label="跳转到页码"
+                  @keyup.enter="jumpPage"
+                />
+                <span>页</span>
+                <button type="button" @click="jumpPage">跳转</button>
+              </label>
+            </div>
+
+            <div class="filter-panel-section">
+              <span class="filter-panel-label">显示属性</span>
+              <label class="filter-check-row"><input v-model="listDisplay.name" type="checkbox" @change="gallery.markDisplayTouched()" /> 文件名</label>
+              <label class="filter-check-row"><input v-model="listDisplay.size" type="checkbox" @change="gallery.markDisplayTouched()" /> 文件大小</label>
+              <label class="filter-check-row"><input v-model="listDisplay.dimensions" type="checkbox" @change="gallery.markDisplayTouched()" /> 图片尺寸</label>
+              <p>默认沿用设置页的图库属性</p>
+            </div>
+
+            <button type="button" class="filter-panel-done" @click="closeDisplayMenuNow">完成</button>
           </div>
         </details>
       </div>
@@ -1318,8 +1394,8 @@ onBeforeUnmount(() => {
           <span>当天按小时分隔</span>
         </label>
         <div class="timeline-setting timeline-column-setting">
-          <span>列数</span>
-          <div class="column-control timeline-column-control" title="调整时间线列数">
+          <span>列数上限</span>
+          <div class="column-control timeline-column-control" title="时间线每组最多显示多少列">
             <button type="button" aria-label="减少时间线列数" :disabled="timelineColumns <= 1" @click="stepTimelineColumns(-1)">
               <UIcon name="i-lucide-minus" />
             </button>
@@ -1329,7 +1405,7 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <span class="timeline-settings-hint">越久远越接近绝对日期</span>
+        <span class="timeline-settings-hint">每组按图片数收窄 · 越久远越接近绝对日期</span>
       </div>
       <PhotoGrid
         v-if="!timelineGroups.length"
@@ -1382,8 +1458,9 @@ onBeforeUnmount(() => {
             <div v-if="!isTimelineGroupCollapsed(group.key)" :id="`timeline-group-${group.key}`">
               <PhotoGrid
                 class="timeline-photo-grid"
+                :class="{ 'is-single-group': timelineGroupColumns(group) === 1 }"
                 :items="group.items"
-                :columns="timelineColumns"
+                :columns="timelineGroupColumns(group)"
                 flow
                 @open="openInGroup(group.items, $event)"
               />

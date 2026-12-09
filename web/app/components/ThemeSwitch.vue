@@ -30,4 +30,13 @@ function setTheme(mode: 'light' | 'dark') {
       <UIcon name="i-lucide-moon" />
     </button>
   </div>
+  <button
+    type="button"
+    class="theme-toggle-mobile"
+    :aria-label="isDark ? '切换到白天模式' : '切换到黑天模式'"
+    :title="isDark ? '切换到白天模式' : '切换到黑天模式'"
+    @click="setTheme(isDark ? 'light' : 'dark')"
+  >
+    <UIcon :name="isDark ? 'i-lucide-sun' : 'i-lucide-moon'" />
+  </button>
 </template>

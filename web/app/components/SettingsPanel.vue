@@ -244,12 +244,43 @@ function bindTocScroll() {
   updateTocActive()
 }
 
+const mobileOpenSection = ref('settings-scan')
+
+function settingsMobile() {
+  return import.meta.client && window.innerWidth <= 720
+}
+
+function toggleMobileSection(id: string) {
+  if (!settingsMobile()) return
+  mobileOpenSection.value = mobileOpenSection.value === id ? '' : id
+}
+
+function sectionIdFromHead(target: EventTarget | null) {
+  if (!settingsMobile() || !(target instanceof Element)) return ''
+  const head = target.closest('.settings-section-head')
+  if (!head) return ''
+  return head.closest<HTMLElement>('.settings-section')?.id || ''
+}
+
+function onSettingsContentClick(event: MouseEvent) {
+  const id = sectionIdFromHead(event.target)
+  if (id) toggleMobileSection(id)
+}
+
+function onSettingsContentKeydown(event: KeyboardEvent) {
+  const id = sectionIdFromHead(event.target)
+  if (id) toggleMobileSection(id)
+}
+
 function selectToc(id: string) {
   tocActive.value = id
   tocLockUntil = Date.now() + 1200
   tocUserScrolled = false
-  const section = document.getElementById(id)
-  section?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  if (settingsMobile()) mobileOpenSection.value = id
+  nextTick(() => {
+    const section = document.getElementById(id)
+    section?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
   if (import.meta.client) {
     history.replaceState(null, '', `#${id}`)
   }
@@ -683,6 +714,8 @@ async function save() {
       thumb_render_changed?: boolean
       thumb_cache_cleared?: boolean
       thumb_cache_error?: string | null
+      scan_scope_pruned_media?: number
+      scan_scope_pruned_archives?: number
       settings: Settings
     }>('/api/settings', { method: 'PUT', body: payload })
 
@@ -740,6 +773,14 @@ async function save() {
       notes.push('旧图片/视频缩略图缓存已清理，图库会按新参数重新生成')
     } else if (result.thumb_cache_error) {
       notes.push(result.thumb_cache_error)
+    }
+    const prunedMedia = result.scan_scope_pruned_media ?? 0
+    const prunedArchives = result.scan_scope_pruned_archives ?? 0
+    if (prunedMedia > 0 || prunedArchives > 0) {
+      const parts: string[] = []
+      if (prunedMedia > 0) parts.push(`${prunedMedia} 个照片/视频`)
+      if (prunedArchives > 0) parts.push(`${prunedArchives} 个压缩包`)
+      notes.push(`已从图库移除 ${parts.join('、')}`)
     }
     if (result.restart_required) {
       notes.push('监听地址或端口发生变化，重启应用后生效')
@@ -966,8 +1007,13 @@ onBeforeUnmount(() => {
           </nav>
         </div>
 
-        <div class="settings-content">
-      <section id="settings-scan" class="settings-section">
+        <div
+          class="settings-content"
+          @click="onSettingsContentClick"
+          @keydown.enter.prevent="onSettingsContentKeydown"
+          @keydown.space.prevent="onSettingsContentKeydown"
+        >
+      <section id="settings-scan" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-scan' }">
         <div class="settings-section-head">
           <h2>图库与扫描</h2>
           <p>扫描根目录可以添加多个，每个目录分别决定扫描照片/视频还是压缩包，互不影响。</p>
@@ -1039,7 +1085,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-display" class="settings-section">
+      <section id="settings-display" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-display' }">
         <div class="settings-section-head">
           <h2>显示与性能</h2>
           <p>缩略图尺寸影响加载速度和缓存占用；图片加载模式决定网格直接显示缩略图还是原图。</p>
@@ -1140,7 +1186,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-sort" class="settings-section">
+      <section id="settings-sort" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-sort' }">
         <div class="settings-section-head">
           <h2>相册排序</h2>
           <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。</p>
@@ -1168,7 +1214,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-info" class="settings-section">
+      <section id="settings-info" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-info' }">
         <div class="settings-section-head">
           <h2>信息显示</h2>
           <p>分别控制相册卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
@@ -1225,7 +1271,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-video" class="settings-section">
+      <section id="settings-video" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-video' }">
         <div class="settings-section-head">
           <h2>视频与 ffmpeg</h2>
           <p>视频缩略图依赖 ffmpeg。可以自动检测系统 PATH，也可以指定 ffmpeg.exe 的位置。</p>
@@ -1269,7 +1315,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-network" class="settings-section">
+      <section id="settings-network" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-network' }">
         <div class="settings-section-head">
           <h2>访问与网络</h2>
           <p>修改监听地址或端口需要重启应用。后台始终保留 127.0.0.1 回环访问；设置为 0.0.0.0 可以让同一局域网内的手机访问。</p>
@@ -1318,7 +1364,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section v-if="isDesktopMode" id="settings-desktop" class="settings-section">
+      <section v-if="isDesktopMode" id="settings-desktop" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-desktop' }">
         <div class="settings-section-head">
           <h2>桌面体验</h2>
           <p>以下选项由桌面壳接管；Web 模式下只保存配置，不会修改系统启动项。</p>
@@ -1357,7 +1403,7 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-storage" class="settings-section">
+      <section id="settings-storage" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-storage' }">
         <div class="settings-section-head">
           <h2>存储与缓存</h2>
           <p>缩略图、压缩包解压缓存以及收藏、删除目录都可以自定义；各类缓存可分别清理，互不影响。</p>
@@ -1436,7 +1482,7 @@ onBeforeUnmount(() => {
 
       <OldDataImport v-if="isDesktopMode" />
 
-      <section id="settings-about" class="settings-section">
+      <section id="settings-about" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-about' }">
         <div class="settings-section-head">
           <h2>关于</h2>
           <p>本地优先的相册与压缩包图库，所有索引和缩略图都留在本机。</p>

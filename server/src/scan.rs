@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::db::{ArchiveEntryRow, MediaUpsert};
 use crate::filehash;
 use crate::media;
@@ -76,6 +77,62 @@ fn scan_scope_label(path: Option<&str>) -> String {
         Some(value) if !value.trim().is_empty() => util::path_string(Path::new(value)),
         _ => "整个图库".into(),
     }
+}
+
+/// 设置页保存扫描内容后立即移除已关闭/已删除目录下的旧索引。
+/// 只处理原本或现在属于某个扫描根目录的记录，避免误删旧版导入数据。
+/// 返回（清理的媒体数，清理的压缩包数）。
+pub fn purge_scope_changes(
+    state: &AppState,
+    old_cfg: &Config,
+    new_cfg: &Config,
+) -> (usize, usize) {
+    let mut media_removed = 0usize;
+    for (id, path, _, _, thumb_key, source, missing) in state.db.all_media_paths() {
+        // 收藏目录独立管理；missing 记录是旧库导入时明确保留的条目。
+        if source == "favorite" || missing != 0 {
+            continue;
+        }
+        let p = Path::new(&path);
+        let old_scope = old_cfg.scan_option_for_scope(p);
+        let new_scope = new_cfg.scan_option_for_scope(p);
+        if old_scope.is_none() && new_scope.is_none() {
+            continue;
+        }
+        let still_allowed = new_scope.as_ref().is_some_and(|option| option.photos);
+        if still_allowed {
+            continue;
+        }
+        if state.db.delete_media(id).is_ok() {
+            crate::thumbs::drop_cache_for_key(state, &thumb_key);
+            media_removed += 1;
+        }
+    }
+
+    let mut archives_removed = 0usize;
+    for (id, path, _) in state.db.all_archive_paths() {
+        let p = Path::new(&path);
+        let old_scope = old_cfg.scan_option_for_scope(p);
+        let new_scope = new_cfg.scan_option_for_scope(p);
+        if old_scope.is_none() && new_scope.is_none() {
+            continue;
+        }
+        let still_allowed = new_scope.as_ref().is_some_and(|option| option.archives);
+        if still_allowed {
+            continue;
+        }
+        if let Some(archive) = state.db.archive_by_id(id) {
+            let _ = crate::archive_cache::drop_archive_cache(state, &archive);
+        }
+        if state.db.delete_archive(id).is_ok() {
+            archives_removed += 1;
+        }
+    }
+
+    if media_removed > 0 || archives_removed > 0 {
+        state.refresh_scan_counts();
+    }
+    (media_removed, archives_removed)
 }
 
 fn append_scan_warning(status: &mut ScanStatus, message: String) {

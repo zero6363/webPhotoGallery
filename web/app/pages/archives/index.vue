@@ -30,6 +30,23 @@ const deleteError = ref('')
 const coverFailed = ref<Record<number, boolean>>({})
 const coverRatios = ref<Record<number, number>>({})
 const coverLoaded = ref<Record<number, boolean>>({})
+const filterMenuEl = ref<HTMLDetailsElement | null>(null)
+
+function closeFilterMenuNow() {
+  if (filterMenuEl.value) filterMenuEl.value.open = false
+  if (import.meta.client && window.innerWidth <= 760) document.body.style.overflow = ''
+}
+
+function onFilterMenuToggle(event: Event) {
+  const menu = event.target as HTMLDetailsElement
+  if (!import.meta.client) return
+  if (!menu.open) {
+    document.body.style.overflow = ''
+    return
+  }
+  if (window.innerWidth <= 760) document.body.style.overflow = 'hidden'
+  nextTick(() => menu.querySelector<HTMLElement>('.filter-panel-close')?.focus())
+}
 
 function markCoverFailed(id: number) {
   coverFailed.value[id] = true
@@ -175,6 +192,20 @@ function jumpToArchiveStart() {
   )
 }
 
+function prevArchivePage() {
+  if (page.value <= 1) return
+  page.value -= 1
+  pageInput.value = String(page.value)
+  nextTick(jumpToArchiveStart)
+}
+
+function nextArchivePage() {
+  if (page.value >= pageCount.value) return
+  page.value += 1
+  pageInput.value = String(page.value)
+  nextTick(jumpToArchiveStart)
+}
+
 const ARCHIVE_RETURN_KEY = 'archives.return-focus'
 const ARCHIVE_RETURN_TTL = 5 * 60 * 1000
 
@@ -316,6 +347,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   if (timer) clearTimeout(timer)
+  if (import.meta.client && window.innerWidth <= 760) document.body.style.overflow = ''
 })
 </script>
 
@@ -343,7 +375,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div class="toolbar">
+    <div class="toolbar archive-toolbar">
       <div class="archive-source">
         <UIcon name="i-lucide-library" />
         <span>本地书架</span>
@@ -364,7 +396,7 @@ onBeforeUnmount(() => {
           </button>
         </label>
 
-        <div class="sort-box">
+        <div class="sort-box toolbar-inline-filter">
           <select v-model="sort" aria-label="排序方式" @change="changeSort">
             <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
               {{ entry.label }}
@@ -375,7 +407,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="column-control" title="调整列数">
+        <div class="column-control toolbar-inline-filter" title="调整列数">
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
           </button>
@@ -385,24 +417,76 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="pageCount > 1" class="archive-page-summary gallery-page-summary">
-          <b>第 {{ page }}</b> / {{ pageCount }} 页
-          <span class="gallery-loaded-count">本页 {{ pagedArchives.length }} / {{ indexedItems.length }} 个</span>
-        </div>
+        <details ref="filterMenuEl" class="display-menu gallery-display-menu archive-filter-menu toolbar-filter-menu" @toggle="onFilterMenuToggle">
+          <summary class="display-trigger toolbar-filter-trigger" title="筛选与分页">
+            <UIcon name="i-lucide-sliders-horizontal" />
+            <span>筛选</span>
+            <em v-if="pageCount > 1">{{ page }}/{{ pageCount }}</em>
+          </summary>
+          <div class="display-panel toolbar-filter-panel">
+            <div class="filter-panel-head">
+              <strong>筛选与分页</strong>
+              <button type="button" class="filter-panel-close" aria-label="关闭筛选" @click="closeFilterMenuNow">
+                <UIcon name="i-lucide-x" />
+              </button>
+            </div>
 
-        <label v-if="pageCount > 1" class="archive-page-jump gallery-page-jump">
-          <span>跳至</span>
-          <input
-            v-model="pageInput"
-            type="text"
-            inputmode="numeric"
-            :max="pageCount"
-            aria-label="跳转到页码"
-            @keyup.enter="jumpPage"
-          />
-          <span>页</span>
-          <button type="button" @click="jumpPage">跳转</button>
-        </label>
+            <div class="filter-panel-section filter-panel-copy">
+              <span class="filter-panel-label">排序</span>
+              <div class="sort-box">
+                <select v-model="sort" aria-label="排序方式" @change="changeSort">
+                  <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
+                    {{ entry.label }}
+                  </option>
+                </select>
+                <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" @click="toggleSortDir()">
+                  <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
+                </button>
+              </div>
+            </div>
+
+            <div class="filter-panel-section filter-panel-copy">
+              <span class="filter-panel-label">列数</span>
+              <div class="column-control" title="调整列数">
+                <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
+                  <UIcon name="i-lucide-minus" />
+                </button>
+                <span>{{ columns }}</span>
+                <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
+                  <UIcon name="i-lucide-plus" />
+                </button>
+              </div>
+            </div>
+
+            <div v-if="pageCount > 1" class="filter-panel-section">
+              <span class="filter-panel-label">分页</span>
+              <div class="filter-page-row">
+                <button type="button" class="gallery-page-step" :disabled="page <= 1" aria-label="上一页" @click="prevArchivePage">
+                  <UIcon name="i-lucide-chevron-left" />
+                </button>
+                <span>第 <b>{{ page }}</b> / {{ pageCount }} 页 · {{ pagedArchives.length }} 个</span>
+                <button type="button" class="gallery-page-step" :disabled="page >= pageCount" aria-label="下一页" @click="nextArchivePage">
+                  <UIcon name="i-lucide-chevron-right" />
+                </button>
+              </div>
+              <label class="archive-page-jump gallery-page-jump filter-page-jump">
+                <span>跳至</span>
+                <input
+                  v-model="pageInput"
+                  type="text"
+                  inputmode="numeric"
+                  :max="pageCount"
+                  aria-label="跳转到页码"
+                  @keyup.enter="jumpPage"
+                />
+                <span>页</span>
+                <button type="button" @click="jumpPage">跳转</button>
+              </label>
+            </div>
+
+            <button type="button" class="filter-panel-done" @click="closeFilterMenuNow">完成</button>
+          </div>
+        </details>
       </div>
     </div>
 

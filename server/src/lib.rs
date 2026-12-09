@@ -55,6 +55,15 @@ impl RunningServer {
             cfg.port = port;
         }
         let state = AppState::new(options.base.clone(), cfg.clone())?;
+        // 升级或异常退出后，旧索引可能还留着已关闭扫描类型的文件；
+        // 启动时按当前目录选项对齐一次，避免用户必须再保存一次设置才消失。
+        let (pruned_media, pruned_archives) = scan::purge_scope_changes(&state, &cfg, &cfg);
+        if pruned_media > 0 || pruned_archives > 0 {
+            println!(
+                "已按扫描内容移除失效索引：照片/视频 {}，压缩包 {}",
+                pruned_media, pruned_archives
+            );
+        }
         // 缩略图缓存按渲染参数分版本。启动时先对齐一次，覆盖旧版本升级、
         // 手工拷贝缓存目录等“数据库标记已更新但磁盘仍是旧图”的情况。
         let render_spec = thumbs::render_spec(&cfg);

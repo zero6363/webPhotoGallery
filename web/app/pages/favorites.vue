@@ -11,12 +11,10 @@ const maxColumns = 16
 const displayColumns = computed(() => {
   const n = items.value.length
   if (!n) return Math.min(columns.value, 2)
-  return Math.min(columns.value, Math.max(1, n))
-})
-const flowGrid = computed(() => {
-  const n = items.value.length
-  const cols = displayColumns.value
-  return n > cols && n <= 8 && n % cols === 1
+  let cols = Math.min(columns.value, Math.max(1, n))
+  // 5 张落在 4 列会只剩一张孤行；收一列后变成 3 + 2，仍保持左对齐。
+  if (cols > 2 && n > cols && n % cols === 1) cols -= 1
+  return cols
 })
 const { generation } = useScan()
 
@@ -25,7 +23,24 @@ const lightboxIndex = ref(0)
 const bootError = ref('')
 const mainEl = ref<HTMLElement | null>(null)
 const lightboxNavBusy = ref(false)
+const filterMenuEl = ref<HTMLDetailsElement | null>(null)
 const loadedCount = computed(() => items.value.length)
+
+function closeFilterMenuNow() {
+  if (filterMenuEl.value) filterMenuEl.value.open = false
+  if (import.meta.client && window.innerWidth <= 760) document.body.style.overflow = ''
+}
+
+function onFilterMenuToggle(event: Event) {
+  const menu = event.target as HTMLDetailsElement
+  if (!import.meta.client) return
+  if (!menu.open) {
+    document.body.style.overflow = ''
+    return
+  }
+  if (window.innerWidth <= 760) document.body.style.overflow = 'hidden'
+  nextTick(() => menu.querySelector<HTMLElement>('.filter-panel-close')?.focus())
+}
 
 useLoadMoreOnScroll({
   container: mainEl,
@@ -143,6 +158,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
+  if (import.meta.client && window.innerWidth <= 760) document.body.style.overflow = ''
 })
 </script>
 
@@ -161,14 +177,10 @@ onBeforeUnmount(() => {
           <b>{{ total }}</b>
           <span>项</span>
         </div>
-        <div class="figure">
-          <b>{{ items.length }}</b>
-          <span>已加载</span>
-        </div>
       </div>
     </header>
 
-    <div class="toolbar">
+    <div class="toolbar favorites-toolbar">
       <div class="favorites-source">
         <UIcon name="i-lucide-folder-heart" />
         <span>独立扫描 · 收藏目录</span>
@@ -194,7 +206,7 @@ onBeforeUnmount(() => {
           </button>
         </label>
 
-        <div class="sort-box">
+        <div class="sort-box toolbar-inline-filter">
           <select v-model="sort" aria-label="排序方式" @change="gallery.setSort(sort)">
             <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
               {{ entry.label }}
@@ -206,7 +218,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          class="column-control"
+          class="column-control toolbar-inline-filter"
           :title="displayColumns !== columns ? `短列表自动收窄为 ${displayColumns} 列；列数设置为 ${columns}` : '调整列数'"
         >
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
@@ -218,6 +230,47 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-plus" />
           </button>
         </div>
+
+        <details ref="filterMenuEl" class="display-menu gallery-display-menu favorites-filter-menu toolbar-filter-menu" @toggle="onFilterMenuToggle">
+          <summary class="display-trigger toolbar-filter-trigger" title="排序与列数">
+            <UIcon name="i-lucide-sliders-horizontal" />
+            <span>筛选</span>
+          </summary>
+          <div class="display-panel toolbar-filter-panel">
+            <div class="filter-panel-head">
+              <strong>排序与布局</strong>
+              <button type="button" class="filter-panel-close" aria-label="关闭筛选" @click="closeFilterMenuNow">
+                <UIcon name="i-lucide-x" />
+              </button>
+            </div>
+            <div class="filter-panel-section">
+              <span class="filter-panel-label">排序</span>
+              <div class="sort-box">
+                <select v-model="sort" aria-label="排序方式" @change="gallery.setSort(sort)">
+                  <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
+                    {{ entry.label }}
+                  </option>
+                </select>
+                <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" @click="gallery.toggleDir()">
+                  <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
+                </button>
+              </div>
+            </div>
+            <div class="filter-panel-section">
+              <span class="filter-panel-label">列数</span>
+              <div class="column-control" title="调整列数">
+                <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
+                  <UIcon name="i-lucide-minus" />
+                </button>
+                <span>{{ displayColumns }}</span>
+                <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
+                  <UIcon name="i-lucide-plus" />
+                </button>
+              </div>
+            </div>
+            <button type="button" class="filter-panel-done" @click="closeFilterMenuNow">完成</button>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -232,7 +285,6 @@ onBeforeUnmount(() => {
         :items="items"
         :loading="loading"
         :columns="displayColumns"
-        :flow="flowGrid"
         :empty-action="true"
         :empty-title="emptyTitle"
         :empty-hint="emptyHint"
@@ -249,7 +301,7 @@ onBeforeUnmount(() => {
       </PhotoGrid>
     </div>
 
-    <div v-if="items.length" class="infinite-foot" aria-live="polite">
+    <div v-if="items.length && (hasMore || loading)" class="infinite-foot" aria-live="polite">
       <span v-if="loading && hasMore">
         <UIcon name="i-lucide-loader-circle" class="animate-spin" />
         正在加载更多
@@ -258,7 +310,6 @@ onBeforeUnmount(() => {
         继续下滑加载更多
         <button type="button" class="infinite-more" @click="gallery.loadMore()">立即加载</button>
       </span>
-      <span v-else>已加载全部 {{ total }} 项</span>
     </div>
 
     <Lightbox

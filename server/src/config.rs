@@ -213,9 +213,9 @@ impl Config {
             })
     }
 
-    /// 扫描子目录时，向上寻找最近的扫描根目录选项；
-    /// 否则子目录重扫会错误地回退到全局开关。
-    pub fn scan_options_for_scope(&self, path: &Path) -> ScanRootOption {
+    /// 返回路径所属扫描根目录的有效选项；不在任何扫描目录内时返回 None。
+    /// 子目录优先使用最近的根目录选项；旧配置缺少逐目录选项时回退到全局开关。
+    pub fn scan_option_for_scope(&self, path: &Path) -> Option<ScanRootOption> {
         let path_key = scan_path_key(&path.to_string_lossy());
         let mut best: Option<(usize, ScanRootOption)> = None;
         for option in &self.scan_root_options {
@@ -231,7 +231,36 @@ impl Config {
                 best = Some((root_key.len(), option.clone()));
             }
         }
-        best.map(|(_, option)| option)
+        if best.is_some() {
+            return best.map(|(_, option)| option);
+        }
+
+        // 兼容旧配置：scan_root_options 为空时，按 scan_roots + 全局开关判断。
+        let mut legacy: Option<(usize, String)> = None;
+        for root in &self.scan_roots {
+            let root_key = scan_path_key(root);
+            if root_key.is_empty() {
+                continue;
+            }
+            let contains = path_key == root_key
+                || path_key
+                    .strip_prefix(&root_key)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if contains && legacy.as_ref().map(|(len, _)| root_key.len() > *len).unwrap_or(true) {
+                legacy = Some((root_key.len(), root.clone()));
+            }
+        }
+        legacy.map(|(_, root)| ScanRootOption {
+            path: root,
+            photos: self.scan_photos,
+            archives: self.scan_archives,
+        })
+    }
+
+    /// 扫描子目录时，向上寻找最近的扫描根目录选项；
+    /// 否则子目录重扫会错误地回退到全局开关。
+    pub fn scan_options_for_scope(&self, path: &Path) -> ScanRootOption {
+        self.scan_option_for_scope(path)
             .unwrap_or_else(|| self.scan_options_for(path))
     }
 
@@ -385,5 +414,46 @@ mod tests {
         assert!(!photos.archives);
         assert!(!books.photos);
         assert!(books.archives);
+    }
+
+    #[test]
+    fn scope_uses_nearest_root_option() {
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "scan_roots":["D:\\Photos","D:\\Photos\\Books"],
+                "scan_photos":true,
+                "scan_archives":true,
+                "scan_root_options":[
+                    {"path":"D:\\Photos","photos":true,"archives":true},
+                    {"path":"D:\\Photos\\Books","photos":false,"archives":true}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let parent = cfg
+            .scan_option_for_scope(std::path::Path::new(r"D:\Photos\Camera\a.jpg"))
+            .unwrap();
+        let child = cfg
+            .scan_option_for_scope(std::path::Path::new(r"D:\Photos\Books\a.zip"))
+            .unwrap();
+        assert!(parent.photos);
+        assert!(!child.photos);
+        assert!(cfg
+            .scan_option_for_scope(std::path::Path::new(r"D:\Other\a.jpg"))
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_roots_fall_back_to_global_flags_for_scope() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"scan_roots":["D:\\Photos"],"scan_photos":false,"scan_archives":true}"#,
+        )
+        .unwrap();
+        let option = cfg
+            .scan_option_for_scope(std::path::Path::new(r"D:\Photos\Camera\a.jpg"))
+            .unwrap();
+        assert!(!option.photos);
+        assert!(option.archives);
     }
 }

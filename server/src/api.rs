@@ -2524,6 +2524,7 @@ async fn put_settings(
     Json(payload): Json<SettingsUpdate>,
 ) -> ApiResult<Json<JsonValue>> {
     let mut cfg = state.config();
+    let old_cfg = cfg.clone();
     let old_render_spec = thumbs::render_spec(&cfg);
     let old_host = cfg.host.clone();
     let old_port = cfg.port;
@@ -2741,6 +2742,11 @@ async fn put_settings(
     *state.config.write().unwrap() = cfg.clone();
     *state.ffmpeg.write().unwrap() = detected;
 
+    // 逐目录扫描内容是“当前可见内容”的一部分：关闭照片/视频或压缩包扫描后，
+    // 立即移除旧索引，避免设置页保存后图库仍显示已排除的文件。
+    let (scan_scope_pruned_media, scan_scope_pruned_archives) =
+        scan::purge_scope_changes(&state, &old_cfg, &cfg);
+
     let render_changed = old_render_spec != thumbs::render_spec(&cfg);
     let mut thumb_cache_cleared = false;
     let mut thumb_cache_error: Option<String> = None;
@@ -2773,6 +2779,8 @@ async fn put_settings(
         "thumb_render_changed": render_changed,
         "thumb_cache_cleared": thumb_cache_cleared,
         "thumb_cache_error": thumb_cache_error,
+        "scan_scope_pruned_media": scan_scope_pruned_media,
+        "scan_scope_pruned_archives": scan_scope_pruned_archives,
         "settings": settings_view(&state),
     })))
 }
