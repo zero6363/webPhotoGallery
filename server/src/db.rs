@@ -402,12 +402,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn all_media_paths(&self) -> Vec<(i64, String, i64, i64, String, String)> {
+    pub fn all_media_paths(&self) -> Vec<(i64, String, i64, i64, String, String, i64)> {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
         let mut stmt = match conn.prepare(
-            "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source FROM media",
+            "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source, COALESCE(missing, 0) FROM media",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
@@ -420,6 +420,7 @@ impl Db {
                 r.get::<_, i64>(3)?,
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
             ))
         });
         match rows {

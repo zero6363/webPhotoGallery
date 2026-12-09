@@ -76,19 +76,48 @@ pub fn thumb_dir(state: &AppState, media_kind: &str) -> PathBuf {
     state.config().thumb_root(&state.base).join(folder)
 }
 
-fn render_tag(state: &AppState) -> String {
-    let spec = render_spec(&state.config());
+pub fn render_tag(cfg: &crate::config::Config) -> String {
+    let spec = render_spec(cfg);
     crate::util::sha256_hex(&spec)
         .get(..12)
         .unwrap_or("render")
         .to_string()
 }
 
-pub fn cache_path(state: &AppState, key: &str, kind: &str, media_kind: &str) -> PathBuf {
+/// 按当前渲染参数计算缩略图文件路径。迁移旧库时也使用同一套路径，
+/// 否则复制过来的旧缩略图会落在当前版本不会读取的旧目录里。
+pub fn cache_path_at(
+    root: &Path,
+    render_tag: &str,
+    key: &str,
+    kind: &str,
+    media_kind: &str,
+) -> PathBuf {
+    let folder = if media_kind == "video" {
+        "videos"
+    } else {
+        "images"
+    };
     let prefix = if key.len() >= 2 { &key[..2] } else { "00" };
-    thumb_dir(state, media_kind)
+    root.join(folder)
         .join(prefix)
-        .join(format!("{}_{}_{}.jpg", key, kind, render_tag(state)))
+        .join(format!("{}_{}_{}.jpg", key, kind, render_tag))
+}
+
+pub fn cache_path(state: &AppState, key: &str, kind: &str, media_kind: &str) -> PathBuf {
+    cache_path_at(
+        &state.config().thumb_root(&state.base),
+        &render_tag(&state.config()),
+        key,
+        kind,
+        media_kind,
+    )
+}
+
+/// 迁移完成后把目标缓存标记为当前渲染参数，避免启动或首次整库扫描
+/// 把刚导入的缩略图当成旧版本缓存清空。
+pub fn mark_cache_current(cfg: &crate::config::Config, base: &Path) -> std::io::Result<()> {
+    write_cache_render_spec(&cfg.thumb_root(base), &render_spec(cfg))
 }
 
 pub fn ensure_thumb(state: &AppState, item: &MediaFull, kind: &str) -> Result<PathBuf> {
@@ -452,8 +481,9 @@ pub fn drop_missing_source_caches(state: &AppState) -> (u64, usize) {
     let mut freed = 0u64;
     let mut cleaned = 0usize;
     let mut seen_keys: HashSet<String> = HashSet::new();
-    for (_, path, _, _, thumb_key, _) in state.db.all_media_paths() {
-        if thumb_key.is_empty() || Path::new(&path).is_file() {
+    for (_, path, _, _, thumb_key, _, missing) in state.db.all_media_paths() {
+        // 旧库导入时保留的缺失记录，其缩略图是唯一的可见副本，缓存清理也不能碰。
+        if missing != 0 || thumb_key.is_empty() || Path::new(&path).is_file() {
             continue;
         }
         cleaned += 1;
@@ -523,4 +553,26 @@ pub fn wait_for_file(path: &Path, timeout: Duration) -> bool {
         sleep(Duration::from_millis(60));
     }
     path.is_file()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_path_at;
+    use std::path::Path;
+
+    #[test]
+    fn cache_path_uses_media_folder_and_render_tag() {
+        let path = cache_path_at(
+            Path::new("cache/thumbs"),
+            "abc123",
+            "deadbeef",
+            "grid",
+            "video",
+        );
+        assert!(path.ends_with(
+            Path::new("videos")
+                .join("de")
+                .join("deadbeef_grid_abc123.jpg")
+        ));
+    }
 }

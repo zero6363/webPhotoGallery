@@ -640,14 +640,11 @@ fn key_from_thumb_name(name: &str) -> Option<String> {
     Some(key.to_string())
 }
 
-fn cache_path(root: &Path, key: &str, kind: &str) -> PathBuf {
-    let prefix = if key.len() >= 2 { &key[..2] } else { "00" };
-    root.join(prefix).join(format!("{key}_{kind}.jpg"))
-}
-
 fn move_thumb(src: &Path, dest: &Path, quality: u8) -> Result<bool> {
     if dest.is_file() {
-        return Ok(path_key(src) == path_key(dest));
+        // 目标缓存已有同一 key 的缩略图（例如重复导入），直接复用，
+        // 不要因为源文件已经被上一次迁移移走而丢掉 thumb_key。
+        return Ok(true);
     }
     if !src.is_file() {
         return Ok(false);
@@ -695,21 +692,23 @@ fn move_thumb_pair(
     old_thumb: &Path,
     old_preview: Option<&Path>,
     thumb_root: &Path,
+    render_tag: &str,
     key: &str,
+    media_kind: &str,
     quality: u8,
     stats: &mut Stats,
 ) -> bool {
     let preview_is_same = old_preview
         .map(|preview| same_file(old_thumb, preview))
         .unwrap_or(false);
-    let grid = cache_path(thumb_root, key, "grid");
+    let grid = crate::thumbs::cache_path_at(thumb_root, render_tag, key, "grid", media_kind);
     match move_thumb(old_thumb, &grid, quality) {
         Ok(true) => stats.thumbs_moved += 1,
         Ok(false) => {}
         Err(_) => stats.thumbs_failed += 1,
     }
     if let Some(preview) = old_preview {
-        let dest = cache_path(thumb_root, key, "preview");
+        let dest = crate::thumbs::cache_path_at(thumb_root, render_tag, key, "preview", media_kind);
         if preview_is_same {
             // 旧库只有一个文件同时充当 grid 和 preview 时，先移动再在目标缓存里复制一份预览。
             if !dest.is_file() && grid.is_file() {
@@ -806,6 +805,8 @@ fn migrate_album(
     db_path: &Path,
     conn: &Connection,
     thumb_root: &Path,
+    render_tag: &str,
+    quality: u8,
     index: &ThumbIndex,
     opts: &Options,
     status: &Arc<Mutex<Status>>,
@@ -839,7 +840,7 @@ fn migrate_album(
         let file_path = resolve_old_path(source, &raw_path).to_string_lossy().to_string();
         let file_name: String = row.get(1).unwrap_or_default();
         let folder: String = row.get(2).unwrap_or_default();
-        let size: i64 = row.get(3).unwrap_or(0);
+        let mut size: i64 = row.get(3).unwrap_or(0);
         let width: u32 = row.get::<_, i64>(4).unwrap_or(0).max(0) as u32;
         let height: u32 = row.get::<_, i64>(5).unwrap_or(0).max(0) as u32;
         let taken_at: Option<String> = row.get(6).ok();
@@ -850,6 +851,18 @@ fn migrate_album(
         if !exists && !opts.keep_missing {
             stats.media_missing += 1;
             continue;
+        }
+        let mut mtime = 0i64;
+        if exists {
+            if let Ok(meta) = fs::metadata(&file_path) {
+                size = meta.len() as i64;
+                mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|value| value.as_secs() as i64)
+                    .unwrap_or(0);
+            }
         }
 
         let mut thumb_key = None;
@@ -878,8 +891,10 @@ fn migrate_album(
                             &found,
                             preview.as_deref(),
                             thumb_root,
+                            render_tag,
                             &key,
-                            82,
+                            "image",
+                            quality,
                             stats,
                         ) {
                             thumb_key = Some(key.clone());
@@ -902,7 +917,7 @@ fn migrate_album(
             None,
             None,
             size,
-            0,
+            mtime,
             taken_at,
             width,
             height,
@@ -924,6 +939,8 @@ fn migrate_gallery(
     db_path: &Path,
     conn: &Connection,
     thumb_root: &Path,
+    render_tag: &str,
+    quality: u8,
     index: &ThumbIndex,
     opts: &Options,
     status: &Arc<Mutex<Status>>,
@@ -974,8 +991,8 @@ fn migrate_gallery(
         let live_kind: Option<String> = row.get(5).ok();
         let live_path: Option<String> = row.get(6).ok();
         let live_offset: Option<i64> = row.get(7).ok();
-        let size: i64 = row.get(8).unwrap_or(0);
-        let mtime: i64 = row.get::<_, f64>(9).unwrap_or(0.0) as i64;
+        let mut size: i64 = row.get(8).unwrap_or(0);
+        let mut mtime: i64 = row.get::<_, f64>(9).unwrap_or(0.0) as i64;
         let taken_at: Option<String> = row.get(10).ok();
         let width: u32 = row.get::<_, i64>(11).unwrap_or(0).max(0) as u32;
         let height: u32 = row.get::<_, i64>(12).unwrap_or(0).max(0) as u32;
@@ -993,6 +1010,17 @@ fn migrate_gallery(
             stats.media_missing += 1;
             continue;
         }
+        if exists {
+            if let Ok(meta) = fs::metadata(&path) {
+                size = meta.len() as i64;
+                mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|value| value.as_secs() as i64)
+                    .unwrap_or(0);
+            }
+        }
         let mut thumb_key = None;
         if let Some(key) = old_key
             .as_deref()
@@ -1008,8 +1036,10 @@ fn migrate_gallery(
                         &found,
                         preview.as_deref(),
                         thumb_root,
+                        render_tag,
                         &key,
-                        82,
+                        if kind == "video" { "video" } else { "image" },
+                        quality,
                         stats,
                     ) {
                         thumb_key = Some(key.clone());
@@ -1150,6 +1180,7 @@ pub fn run(base: &Path, opts: &Options, status: &Arc<Mutex<Status>>) -> Result<S
         cfg.save(base)?;
     }
     let thumb_root = cfg.thumb_root(base);
+    let render_tag = crate::thumbs::render_tag(&cfg);
     let index = if opts.move_thumbnails {
         ThumbIndex::build(&discovery.thumb_dirs)
     } else {
@@ -1165,6 +1196,8 @@ pub fn run(base: &Path, opts: &Options, status: &Arc<Mutex<Status>>) -> Result<S
             db,
             &conn,
             &thumb_root,
+            &render_tag,
+            cfg.thumb_quality,
             &index,
             opts,
             status,
@@ -1189,6 +1222,8 @@ pub fn run(base: &Path, opts: &Options, status: &Arc<Mutex<Status>>) -> Result<S
             db,
             &conn,
             &thumb_root,
+            &render_tag,
+            cfg.thumb_quality,
             &index,
             opts,
             status,
@@ -1208,6 +1243,16 @@ pub fn run(base: &Path, opts: &Options, status: &Arc<Mutex<Status>>) -> Result<S
         }
     }
     drop(conn);
+    if let Err(err) = target_db.set_meta("thumb_render_spec", &crate::thumbs::render_spec(&cfg)) {
+        stats
+            .notes
+            .push(format!("写入缩略图渲染参数失败: {err}"));
+    }
+    if let Err(err) = crate::thumbs::mark_cache_current(&cfg, base) {
+        stats
+            .notes
+            .push(format!("写入缩略图缓存标记失败: {err}"));
+    }
     publish(status, "完成", &stats);
     Ok(stats)
 }

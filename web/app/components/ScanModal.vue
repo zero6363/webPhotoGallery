@@ -173,7 +173,7 @@ const scopeText = computed(() => status.value.scope || '整个图库')
         <span v-else-if="status.thumb_skipped" class="scan-hint">
           原图模式 · 图片缩略图跳过<template v-if="status.videos"> · 视频封面扫描期生成</template>
         </span>
-        <span v-else class="scan-hint">扫描只读文件信息 · 扫描期校验缩略图/视频封面 · 压缩包打开时索引</span>
+        <span v-else class="scan-hint">扫描会校验并补生成缩略图；参数未变时复用已有缓存 · 压缩包打开时索引</span>
         <div class="flex items-center gap-2">
           <UButton v-if="!scanBusy" color="primary" variant="solid" class="scan-action" @click="start()">
             {{ finished ? '重新扫描全库' : '开始扫描' }}

@@ -943,8 +943,13 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
 
     // 清理本次没有扫到的记录
     let cleanup_started = Instant::now();
-    for (id, path, _, _, thumb_key, source) in state.db.all_media_paths() {
+    for (id, path, _, _, thumb_key, source, missing) in state.db.all_media_paths() {
         if seen_media.contains(&path) {
+            continue;
+        }
+        // missing=1 是旧库导入时用户明确选择保留的记录。即使原图暂时不在，
+        // 也不能在整库扫描时把它和对应缩略图一起清掉；以后原图恢复后还能继续用。
+        if missing != 0 {
             continue;
         }
         let p = Path::new(&path);

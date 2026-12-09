@@ -68,6 +68,10 @@ impl RunningServer {
                 }
                 Err(err) => eprintln!("警告: 清理旧缩略图缓存失败（{err}），将继续使用现有缓存"),
             }
+        } else if state.db.get_meta("thumb_render_spec").as_deref() != Some(render_spec.as_str()) {
+            // 目录标记已经与当前参数一致时，数据库 meta 可能因迁移、手工拷贝
+            // 或旧版本升级而落后；这里顺手对齐，避免下一次整库扫描误清缓存。
+            let _ = state.db.set_meta("thumb_render_spec", &render_spec);
         }
         let bound = bind_server(&cfg.host, cfg.port)?;
         state.set_server_access(ServerAccess {
