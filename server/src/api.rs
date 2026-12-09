@@ -213,6 +213,7 @@ struct SettingsView {
     autostart: bool,
     close_to_tray: bool,
     start_minimized: bool,
+    update_check: String,
     show_file_name: bool,
     show_file_size: bool,
     show_dimensions: bool,
@@ -255,6 +256,7 @@ struct SettingsUpdate {
     autostart: Option<bool>,
     close_to_tray: Option<bool>,
     start_minimized: Option<bool>,
+    update_check: Option<String>,
     show_file_name: Option<bool>,
     show_file_size: Option<bool>,
     show_dimensions: Option<bool>,
@@ -2434,6 +2436,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         autostart: cfg.autostart,
         close_to_tray: cfg.close_to_tray,
         start_minimized: cfg.start_minimized,
+        update_check: cfg.update_check,
         show_file_name: cfg.show_file_name,
         show_file_size: cfg.show_file_size,
         show_dimensions: cfg.show_dimensions,
@@ -2690,7 +2693,7 @@ async fn put_settings(
     }
     if let Some(v) = payload.image_layout {
         let value = v.trim().to_ascii_lowercase();
-        if matches!(value.as_str(), "masonry" | "crop" | "contain") {
+        if matches!(value.as_str(), "masonry" | "crop" | "contain" | "justified") {
             cfg.image_layout = value;
         }
     }
@@ -2749,6 +2752,16 @@ async fn put_settings(
     }
     if let Some(v) = payload.start_minimized {
         cfg.start_minimized = v;
+    }
+    if let Some(v) = payload.update_check {
+        let value = v.trim().to_ascii_lowercase();
+        if !matches!(value.as_str(), "never" | "startup" | "daily" | "weekly") {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "更新检查频率只能是 never、startup、daily 或 weekly",
+            ));
+        }
+        cfg.update_check = value;
     }
     if let Some(v) = payload.show_file_name {
         cfg.show_file_name = v;

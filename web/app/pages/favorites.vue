@@ -5,6 +5,7 @@ useHead({ title: '收藏目录 · 相屿' })
 
 const gallery = useFavoriteGallery()
 const shared = useGallery()
+const { imageLayout } = useImageLayout()
 const { items, total, loading, hasMore, search, sort, dir } = gallery
 const { columns } = shared
 const maxColumns = 16
@@ -219,7 +220,9 @@ onBeforeUnmount(() => {
 
         <div
           class="column-control toolbar-inline-filter"
-          :title="displayColumns !== columns ? `短列表自动收窄为 ${displayColumns} 列；列数设置为 ${columns}` : '调整列数'"
+          :title="imageLayout === 'justified'
+            ? '调整图片密度（实际列数随横竖比例变化）'
+            : (displayColumns !== columns ? `短列表自动收窄为 ${displayColumns} 列；列数设置为 ${columns}` : '调整列数')"
         >
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
@@ -258,7 +261,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="filter-panel-section">
               <span class="filter-panel-label">列数</span>
-              <div class="column-control" title="调整列数">
+              <div class="column-control" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
                 <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
                   <UIcon name="i-lucide-minus" />
                 </button>

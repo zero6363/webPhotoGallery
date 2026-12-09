@@ -1,4 +1,4 @@
-const IMAGE_LAYOUTS = ['masonry', 'crop', 'contain'] as const
+const IMAGE_LAYOUTS = ['masonry', 'crop', 'contain', 'justified'] as const
 
 export type ImageLayout = (typeof IMAGE_LAYOUTS)[number]
 

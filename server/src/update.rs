@@ -203,7 +203,8 @@ pub async fn apply(state: &AppState) -> std::result::Result<ApplyResult, UpdateE
         let _ = std::fs::remove_file(&new_file);
         return Err(UpdateError::Busy(reason));
     }
-    if let Err(err) = spawn_replacer(&target, &new_file) {
+    let expected_sha256 = sha256_hex(&bytes);
+    if let Err(err) = spawn_replacer(&target, &new_file, &expected_sha256) {
         let _ = std::fs::remove_file(&new_file);
         return Err(UpdateError::failed(anyhow!(
             "启动更新程序失败：{err}"
@@ -360,6 +361,14 @@ fn update_file_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.new"))
 }
 
+fn backup_file_path(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(TARGET_EXE_NAME);
+    target.with_file_name(format!("{name}.bak"))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -386,36 +395,70 @@ fn powershell_path() -> PathBuf {
 }
 
 #[cfg(windows)]
-fn spawn_replacer(target: &Path, source: &Path) -> Result<()> {
+fn spawn_replacer(target: &Path, source: &Path, expected_sha256: &str) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let workdir = target.parent().unwrap_or_else(|| Path::new("."));
+    let backup = backup_file_path(target);
     let script = r#"
 $ErrorActionPreference = 'Stop'
+function Get-Sha256([string]$Path) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+      $hash = $sha.ComputeHash($stream)
+      return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+}
 $targetPid = [int]$env:GALLERY_UPDATE_PID
+$target = $env:GALLERY_UPDATE_TARGET
+$source = $env:GALLERY_UPDATE_SOURCE
+$backup = $env:GALLERY_UPDATE_BACKUP
+$workdir = $env:GALLERY_UPDATE_WORKDIR
+$expectedHash = $env:GALLERY_UPDATE_SHA256
+$replaced = $false
 try {
   while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {
     Start-Sleep -Milliseconds 200
   }
   Start-Sleep -Milliseconds 300
-  $copied = $false
-  for ($i = 0; $i -lt 20; $i++) {
+  if (-not (Test-Path -LiteralPath $target)) { throw '目标程序不存在' }
+  if (-not (Test-Path -LiteralPath $source)) { throw '待更新文件不存在' }
+  $sourceHash = Get-Sha256 $source
+  if ($sourceHash -ne $expectedHash) { throw '待更新文件 SHA-256 校验失败' }
+  if (Test-Path -LiteralPath $backup) {
+    Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
+  }
+  [System.IO.File]::Replace($source, $target, $backup, $true)
+  $targetHash = Get-Sha256 $target
+  if ($targetHash -ne $expectedHash) { throw '覆盖后 SHA-256 校验失败' }
+  $replaced = $true
+  Start-Process -FilePath $target -WorkingDirectory $workdir
+} catch {
+  $restored = $false
+  if (-not $replaced -and (Test-Path -LiteralPath $backup)) {
     try {
-      Copy-Item -LiteralPath $env:GALLERY_UPDATE_SOURCE -Destination $env:GALLERY_UPDATE_TARGET -Force
-      $copied = $true
-      break
+      Copy-Item -LiteralPath $backup -Destination $target -Force
+      $restored = $true
     } catch {
-      if ($i -eq 19) { throw }
-      Start-Sleep -Milliseconds 250
+      $restored = $false
     }
   }
-  if (-not $copied) { throw '覆盖目标程序失败' }
-  Start-Process -FilePath $env:GALLERY_UPDATE_TARGET -WorkingDirectory $env:GALLERY_UPDATE_WORKDIR
-} catch {
-  $message = "更新失败：$($_.Exception.Message)`r`n源文件：$env:GALLERY_UPDATE_SOURCE`r`n目标：$env:GALLERY_UPDATE_TARGET"
-  Set-Content -LiteralPath (Join-Path $env:GALLERY_UPDATE_WORKDIR 'update-error.log') -Value $message -Encoding utf8
+  if ($restored) {
+    try {
+      Start-Process -FilePath $target -WorkingDirectory $workdir
+    } catch {}
+  }
+  $message = "更新失败：$($_.Exception.Message)`r`n源文件：$source`r`n目标：$target`r`n备份：$backup`r`n已恢复备份：$restored"
+  Set-Content -LiteralPath (Join-Path $workdir 'update-error.log') -Value $message -Encoding utf8
 } finally {
-  Remove-Item -LiteralPath $env:GALLERY_UPDATE_SOURCE -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
 }
 "#;
     let mut command = Command::new(powershell_path());
@@ -431,6 +474,8 @@ try {
         .env("GALLERY_UPDATE_PID", std::process::id().to_string())
         .env("GALLERY_UPDATE_SOURCE", source)
         .env("GALLERY_UPDATE_TARGET", target)
+        .env("GALLERY_UPDATE_BACKUP", &backup)
+        .env("GALLERY_UPDATE_SHA256", expected_sha256)
         .env("GALLERY_UPDATE_WORKDIR", workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -441,7 +486,7 @@ try {
 }
 
 #[cfg(not(windows))]
-fn spawn_replacer(_target: &Path, _source: &Path) -> Result<()> {
+fn spawn_replacer(_target: &Path, _source: &Path, _expected_sha256: &str) -> Result<()> {
     Err(anyhow!("自动更新目前仅支持 Windows"))
 }
 
@@ -473,6 +518,19 @@ mod tests {
             },
         ];
         assert_eq!(pick_asset(&assets, "1.2.3").unwrap().name, "xiangyu-1.2.3.exe");
+    }
+
+    #[test]
+    fn backup_path_stays_next_to_the_target_exe() {
+        let target = Path::new(r"D:\apps\相屿.exe");
+        assert_eq!(
+            backup_file_path(target),
+            PathBuf::from(r"D:\apps\相屿.exe.bak")
+        );
+        assert_eq!(
+            update_file_path(target),
+            PathBuf::from(r"D:\apps\相屿.exe.new")
+        );
     }
 
     #[test]

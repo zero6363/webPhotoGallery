@@ -124,18 +124,6 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <UIcon name="i-lucide-triangle-alert" />
           <span>检测到视频，但当前没有可用的 ffmpeg。视频封面会在扫描时生成失败，请到设置 → 视频与 ffmpeg 配置 ffmpeg 路径。</span>
         </p>
-        <p v-else-if="thumbSkippedNote" class="scan-note">
-          <UIcon name="i-lucide-info" />
-          <span>原图浏览模式：本次扫描跳过图片缩略图；{{ status.videos > 0 ? '视频封面仍会生成，已计入上方进度。' : '只显示图片，不生成缩略图。' }}</span>
-        </p>
-        <p v-else-if="status.images + status.videos > 0" class="scan-note">
-          <UIcon name="i-lucide-info" />
-          <span>已识别 {{ status.images }} 张图片、{{ status.videos }} 个视频；扫描阶段生成或校验网格缩略图与视频封面，大图预览首次打开时生成。</span>
-        </p>
-        <p v-if="status.archives > 0" class="scan-note">
-          <UIcon name="i-lucide-info" />
-          <span>压缩包扫描只尝试靠前第一张图做封面，打开预览时才读取完整目录并建立索引。</span>
-        </p>
         <p v-if="status.warning" class="scan-warning">
           <UIcon name="i-lucide-info" />
           <span>{{ status.warning }}</span>
@@ -155,17 +143,31 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <div :class="{ 'text-red-400': status.errors > 0 }"><b>{{ status.errors }}</b><span>错误</span></div>
         </div>
 
-        <details v-if="finished && status.total_ms" class="scan-details">
-          <summary>技术细节（耗时）</summary>
-          <ul class="scan-timings">
-            <li><span>总耗时</span><b>{{ formatMs(status.total_ms) }}</b></li>
-            <li><span>收集</span><b>{{ formatMs(status.collect_ms) }}</b></li>
-            <li><span>媒体信息</span><b>{{ formatMs(status.media_info_ms) }}</b></li>
-            <li v-if="status.probe_ms"><span>探测</span><b>{{ formatMs(status.probe_ms) }}</b></li>
-            <li><span>缩略图 / 封面</span><b>{{ formatMs(status.thumb_ms) }}</b></li>
-            <li v-if="status.archives"><span>压缩包</span><b>{{ formatMs(status.archive_ms) }}</b></li>
-            <li><span>清理</span><b>{{ formatMs(status.cleanup_ms) }}</b></li>
-          </ul>
+        <details v-if="finished || thumbSkippedNote || status.archives > 0" class="scan-details">
+          <summary>本轮说明与耗时</summary>
+          <div class="scan-details-body">
+            <p v-if="thumbSkippedNote" class="scan-note">
+              <UIcon name="i-lucide-info" />
+              <span>原图浏览模式：本次扫描跳过图片缩略图；{{ status.videos > 0 ? '视频封面仍会生成，已计入上方进度。' : '只显示图片，不生成缩略图。' }}</span>
+            </p>
+            <p v-else-if="status.images + status.videos > 0" class="scan-note">
+              <UIcon name="i-lucide-info" />
+              <span>已识别 {{ status.images }} 张图片、{{ status.videos }} 个视频；扫描阶段生成或校验网格缩略图与视频封面，大图预览首次打开时生成。</span>
+            </p>
+            <p v-if="status.archives > 0" class="scan-note">
+              <UIcon name="i-lucide-info" />
+              <span>压缩包扫描只尝试靠前第一张图做封面，打开预览时才读取完整目录并建立索引。</span>
+            </p>
+            <ul v-if="finished && status.total_ms" class="scan-timings">
+              <li><span>总耗时</span><b>{{ formatMs(status.total_ms) }}</b></li>
+              <li><span>收集</span><b>{{ formatMs(status.collect_ms) }}</b></li>
+              <li><span>媒体信息</span><b>{{ formatMs(status.media_info_ms) }}</b></li>
+              <li v-if="status.probe_ms"><span>探测</span><b>{{ formatMs(status.probe_ms) }}</b></li>
+              <li><span>缩略图 / 封面</span><b>{{ formatMs(status.thumb_ms) }}</b></li>
+              <li v-if="status.archives"><span>压缩包</span><b>{{ formatMs(status.archive_ms) }}</b></li>
+              <li><span>清理</span><b>{{ formatMs(status.cleanup_ms) }}</b></li>
+            </ul>
+          </div>
         </details>
       </div>
     </template>

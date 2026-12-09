@@ -1651,6 +1651,7 @@ html.light .back-to-top:hover {
 .pager-jump input {
   width: 48px;
   height: 40px;
+  flex: 0 0 auto;
   padding: 0 5px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1789,16 +1790,16 @@ html.light .back-to-top:hover {
 }
 
 .scan-visual {
-  width: 54px;
-  height: 54px;
+  width: 46px;
+  height: 46px;
   display: grid;
   place-items: center;
   margin: 0 auto;
   border: 1px solid rgba(146, 201, 178, 0.2);
-  border-radius: 16px;
+  border-radius: 14px;
   background: rgba(146, 201, 178, 0.1);
-  color: #bcd6ff;
-  font-size: 24px;
+  color: var(--accent);
+  font-size: 22px;
 }
 
 .scan-visual.is-running {
@@ -1869,6 +1870,13 @@ html.light .back-to-top:hover {
 .scan-details {
   border-top: 1px solid var(--line);
   padding-top: 8px;
+}
+
+.scan-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
 }
 
 .scan-details summary {
@@ -2074,8 +2082,8 @@ html.light .back-to-top:hover {
 }
 
 .scan-stats span {
-  color: var(--faint);
-  font-size: 11px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .scan-footer {
@@ -3729,12 +3737,15 @@ html.light .reader-cache-clear {
 
 .settings-toc a {
   flex: 0 0 auto;
-  padding: 7px 10px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 38px;
+  padding: 0 12px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
   text-decoration: none;
   white-space: nowrap;
@@ -4073,9 +4084,9 @@ html.light .reader-cache-clear {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 26px;
+  min-height: 32px;
   margin-left: auto;
-  padding: 0 8px;
+  padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 7px;
   background: transparent;
@@ -4442,6 +4453,10 @@ html.light .reader-cache-clear {
   letter-spacing: 0.06em;
 }
 
+.update-frequency {
+  width: 148px;
+}
+
 .update-release {
   display: flex;
   flex-direction: column;
@@ -4521,6 +4536,12 @@ html.light .reader-cache-clear {
   gap: 6px;
   margin: 0;
   color: var(--accent);
+  font-size: 11px;
+}
+
+.update-idle {
+  margin: 0;
+  color: var(--faint);
   font-size: 11px;
 }
 
@@ -4673,16 +4694,16 @@ html.light .reader-cache-clear {
 
 .client-service-copy {
   flex: 0 0 auto;
-  min-height: 30px;
+  min-height: 34px;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0 9px;
+  padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 7px;
   background: rgba(255, 255, 255, 0.04);
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 11.5px;
   cursor: pointer;
 }
 
@@ -5847,6 +5868,9 @@ html.dark .error-primary {
   .update-apply {
     width: 100%;
     justify-content: center;
+  }
+  .update-frequency {
+    width: 100%;
   }
   .archive-grid {
     grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
@@ -7674,9 +7698,9 @@ html.light .pager-jump-btn {
 }
 
 .icon-btn {
-  width: 36px;
-  height: 36px;
-  flex-basis: 36px;
+  width: 40px;
+  height: 40px;
+  flex-basis: 40px;
   border: 1px solid transparent;
   border-radius: 7px;
   color: var(--muted);
@@ -7722,6 +7746,7 @@ html.light .pager-jump-btn {
 }
 
 .theme-switch button {
+  position: relative;
   width: 27px;
   height: 24px;
   display: grid;
@@ -7732,6 +7757,17 @@ html.light .pager-jump-btn {
   color: var(--faint);
   font-size: 14px;
   cursor: pointer;
+}
+
+.theme-switch button::after {
+  content: "";
+  position: absolute;
+  inset: -6px -4px;
+}
+
+.top-actions .scan-btn,
+.page-head-actions .settings-save {
+  min-height: 40px;
 }
 
 .theme-switch button:hover {
@@ -10542,7 +10578,7 @@ html.light .reader-cache-track {
 }
 
 .archive-viewer-hint {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 /* 灯箱控件：独立胶囊底，避免亮色/满屏图片上“消失” */
@@ -11161,6 +11197,12 @@ html.dark .error-primary {
     height: 44px;
   }
 
+  .gallery-page-foot button {
+    min-height: 44px;
+    padding: 0 14px;
+    font-size: 12px;
+  }
+
   .gallery-page-jump input,
   .archive-page-jump input {
     width: 52px;
@@ -11510,6 +11552,8 @@ html.dark .error-primary {
 .mobile-view-select select {
   min-width: 0;
   max-width: 84px;
+  align-self: stretch;
+  height: auto;
   border: 0;
   outline: 0;
   background: transparent;
@@ -11560,6 +11604,7 @@ html.dark .error-primary {
 .filter-panel-close {
   width: 32px;
   height: 32px;
+  flex: 0 0 auto;
   display: grid;
   place-items: center;
   border: 1px solid transparent;
@@ -11599,7 +11644,7 @@ html.dark .error-primary {
 .filter-panel-section .sort-box select {
   flex: 1;
   width: 100%;
-  min-width: 0;
+  min-width: 120px;
 }
 
 .filter-panel-section .column-control {
@@ -11823,13 +11868,49 @@ html.dark .error-primary {
     width: auto;
     max-height: min(82dvh, 640px);
     overflow-y: auto;
-    padding: 16px 16px calc(18px + env(safe-area-inset-bottom));
+    padding: 26px 16px calc(18px + env(safe-area-inset-bottom));
     border-radius: 18px 18px 0 0;
     border-right: 0;
     border-bottom: 0;
     border-left: 0;
     background: var(--surface);
     box-shadow: 0 -24px 60px rgba(0, 0, 0, 0.38);
+  }
+
+  .gallery-display-menu .display-panel::before {
+    content: "";
+    position: absolute;
+    top: 9px;
+    left: 50%;
+    width: 36px;
+    height: 4px;
+    margin-left: -18px;
+    border-radius: 999px;
+    background: var(--line-strong);
+  }
+
+  .gallery-display-menu .display-panel label {
+    min-height: 44px;
+  }
+
+  .gallery-display-menu .display-panel input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+  }
+
+  .gallery-display-menu .filter-page-jump input {
+    width: 64px;
+    height: 44px;
+  }
+
+  .gallery-display-menu .filter-panel-close {
+    width: 44px;
+    height: 44px;
+  }
+
+  .gallery-display-menu .gallery-page-step {
+    min-width: 44px;
+    height: 44px;
   }
 
   .filter-panel-done {
@@ -12146,4 +12227,123 @@ html.light .archive-feature-status {
 
 .settings-page .settings-section-head h2 {
   font-size: 18px;
+}
+
+/* ---------- 等比网格（按行填满，保留原图比例） ---------- */
+.photo-grid.is-layout-justified {
+  display: block;
+  column-count: unset;
+  column-gap: 0;
+}
+
+.justified-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.justified-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.justified-cell {
+  flex: 0 0 auto;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+@container (max-width: 72px) {
+  .justified-cell .photo-info {
+    display: none;
+  }
+}
+
+.justified-cell > .photo-card {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+}
+
+.justified-cell .photo-frame {
+  height: var(--media-height);
+  aspect-ratio: auto;
+}
+
+.justified-cell .photo-img {
+  object-fit: contain;
+}
+
+.favorites-grid .photo-grid.is-layout-justified .justified-cell > .photo-card {
+  max-width: none;
+  margin-right: 0;
+  margin-left: 0;
+}
+
+/* ---------- 小屏弹层触控兜底 ---------- */
+
+@media (max-width: 480px) {
+  .display-panel .filter-panel-done {
+    width: 100%;
+    flex: 0 0 auto;
+    min-height: 46px;
+  }
+
+  .display-panel .filter-check-row input {
+    flex: 0 0 auto;
+    width: 18px;
+    height: 18px;
+  }
+
+  .display-panel .filter-page-row .gallery-page-step {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+  }
+
+  .display-panel .filter-panel-close {
+    width: 44px;
+    height: 44px;
+    flex: 0 0 auto;
+  }
+
+  .display-panel .filter-page-jump input {
+    width: 64px;
+    height: 44px;
+    flex: 0 0 auto;
+  }
+}
+
+.tree-chevron {
+  position: relative;
+}
+
+.tree-chevron::after {
+  content: "";
+  position: absolute;
+  inset: -8px -6px;
+}
+
+@media (max-width: 480px) {
+  .pager-actions .gallery-page-step {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .pager-jump input {
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 720px) {
+  .gallery-display-menu .display-panel .filter-panel-done {
+    position: sticky;
+    bottom: calc(-1 * env(safe-area-inset-bottom, 0px));
+    margin-top: 10px;
+    box-shadow: 0 -12px 26px color-mix(in srgb, var(--bg) 70%, transparent);
+  }
 }

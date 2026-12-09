@@ -212,7 +212,7 @@ export function useGallery() {
     try {
       const data = await api<ClientConfig>('/api/config')
       clientConfig.value = { ...DEFAULT_CONFIG, ...data }
-      if (!['crop', 'contain', 'masonry'].includes(clientConfig.value.image_layout)) {
+      if (!['crop', 'contain', 'masonry', 'justified'].includes(clientConfig.value.image_layout)) {
         clientConfig.value.image_layout = DEFAULT_CONFIG.image_layout
       }
       const slideshowInterval = Number(clientConfig.value.slideshow_interval_ms)

@@ -13,7 +13,7 @@ type ArchiveSort = 'index' | 'name' | 'size' | 'area'
 const route = useRoute()
 const api = useApi()
 const gallery = useGallery()
-const { layoutClass } = useImageLayout()
+const { imageLayout, layoutClass } = useImageLayout()
 const { columns, pageSize, listDisplay } = gallery
 
 const archive = ref<ArchiveDetail | null>(null)
@@ -82,6 +82,26 @@ const pageEntries = computed(() => {
   const start = (page.value - 1) * pageSize.value
   return sortedEntries.value.slice(start, start + visiblePageCount.value * pageSize.value)
 })
+const pageRatioOverrides = ref<Record<number, number>>({})
+const pageRatios = computed(() => {
+  const overrides = pageRatioOverrides.value
+  return pageEntries.value.map((entry) => {
+    if (overrides[entry.index]) return overrides[entry.index]
+    if (entry.width > 0 && entry.height > 0) return entry.width / entry.height
+    return 4 / 3
+  })
+})
+function setArchiveRatio(entry: ArchiveEntry | undefined, ratio: number) {
+  if (!entry || !Number.isFinite(ratio) || ratio <= 0) return
+  if (pageRatioOverrides.value[entry.index] === ratio) return
+  pageRatioOverrides.value = { ...pageRatioOverrides.value, [entry.index]: ratio }
+}
+watch([() => archive.value?.id, page, sort, dir], () => {
+  pageRatioOverrides.value = {}
+})
+function entryAt(index: number) {
+  return pageEntries.value[index] || pageEntries.value[0]
+}
 const hasMore = computed(() => page.value - 1 + visiblePageCount.value < pageCount.value)
 const count = computed(() => entries.value.length)
 const pathParts = computed(() => (archive.value?.path || '').split(/[\\/]+/).filter(Boolean))
@@ -622,7 +642,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="archive-toolbar-right">
-            <div class="column-control archive-reader-columns" title="调整列数">
+            <div class="column-control archive-reader-columns" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
               <button
                 type="button"
                 aria-label="减少列数"
@@ -689,17 +709,38 @@ onBeforeUnmount(() => {
           :class="[layoutClass, { 'is-sparse': sparseGrid }]"
           :style="{ '--cols': effectiveColumns }"
         >
-          <ArchiveCard
-            v-for="(entry, i) in pageEntries"
-            :key="entry.index"
-            :data-photo-index="i"
-            :archive-id="archive.id"
-            :entry="entry"
-            :show-name="showArchiveName"
-            :show-size="showArchiveSize"
-            :show-dimensions="showArchiveDimensions"
-            @open="openAt((page - 1) * pageSize + i)"
-          />
+          <JustifiedGrid
+            v-if="imageLayout === 'justified'"
+            :ratios="pageRatios"
+            :columns="effectiveColumns"
+          >
+            <template #default="{ index }">
+              <ArchiveCard
+                :key="pageEntries[index]?.index ?? index"
+                :archive-id="archive.id"
+                :entry="entryAt(index)"
+                :data-photo-index="index"
+                :show-name="showArchiveName"
+                :show-size="showArchiveSize"
+                :show-dimensions="showArchiveDimensions"
+                @ratio="setArchiveRatio(entryAt(index), $event)"
+                @open="openAt((page - 1) * pageSize + index)"
+              />
+            </template>
+          </JustifiedGrid>
+          <template v-else>
+            <ArchiveCard
+              v-for="(entry, i) in pageEntries"
+              :key="entry.index"
+              :data-photo-index="i"
+              :archive-id="archive.id"
+              :entry="entry"
+              :show-name="showArchiveName"
+              :show-size="showArchiveSize"
+              :show-dimensions="showArchiveDimensions"
+              @open="openAt((page - 1) * pageSize + i)"
+            />
+          </template>
         </div>
 
         <div class="archive-infinite-foot" aria-live="polite">

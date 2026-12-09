@@ -64,6 +64,8 @@ pub struct Config {
     pub autostart: bool,
     pub close_to_tray: bool,
     pub start_minimized: bool,
+    #[serde(default = "default_update_check")]
+    pub update_check: String,
     #[serde(default = "default_true")]
     pub show_file_name: bool,
     #[serde(default = "default_true")]
@@ -88,6 +90,10 @@ pub struct Config {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_update_check() -> String {
+    "daily".into()
 }
 
 fn default_sort_key() -> String {
@@ -150,6 +156,7 @@ impl Default for Config {
             autostart: false,
             close_to_tray: true,
             start_minimized: false,
+            update_check: default_update_check(),
             show_file_name: true,
             show_file_size: true,
             show_dimensions: true,
@@ -381,6 +388,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
         assert_eq!(cfg.slideshow_interval_ms, 3000);
         assert_eq!(cfg.slideshow_animation, "fade");
+        assert_eq!(cfg.update_check, "daily");
     }
 
     #[test]

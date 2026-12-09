@@ -187,8 +187,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
           <footer class="picker-foot">
             <span class="picker-hint">只能选择已存在的文件夹</span>
-            <div class="picker-hidden-toggle">
-              <ToggleSwitch v-model="showHidden" label="显示隐藏目录" />
+            <div class="picker-hidden-toggle" @click="showHidden = !showHidden">
+              <ToggleSwitch v-model="showHidden" label="显示隐藏目录" @click.stop />
               <span>显示隐藏目录</span>
             </div>
             <div class="picker-actions">

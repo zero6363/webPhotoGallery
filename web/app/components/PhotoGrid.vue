@@ -1,5 +1,5 @@
 <script setup lang="ts">
-defineProps<{
+const props = defineProps<{
   items: PhotoItem[]
   loading?: boolean
   columns?: number
@@ -12,6 +12,16 @@ defineProps<{
 defineEmits<{ open: [index: number] }>()
 
 const { imageLayout, layoutClass } = useImageLayout()
+const justifiedRatios = computed(() =>
+  props.items.map((item) => {
+    if (item.width > 0 && item.height > 0) return item.width / item.height
+    return item.kind === 'video' ? 16 / 9 : 4 / 3
+  })
+)
+
+function itemAt(index: number) {
+  return props.items[index] || props.items[0]
+}
 </script>
 
 <template>
@@ -28,20 +38,40 @@ const { imageLayout, layoutClass } = useImageLayout()
       ]"
       :style="{ '--cols': columns || 5 }"
     >
-      <PhotoCard
-        v-for="(item, index) in items"
-        :key="item.id"
-        :item="item"
-        :data-photo-id="item.id"
-        :data-photo-index="index"
-        @open="$emit('open', index)"
-      />
+      <JustifiedGrid
+        v-if="imageLayout === 'justified'"
+        :ratios="justifiedRatios"
+        :columns="columns || 5"
+      >
+        <template #default="{ index }">
+          <PhotoCard
+            :key="itemAt(index)?.id ?? index"
+            :item="itemAt(index)"
+            :data-photo-id="itemAt(index)?.id"
+            :data-photo-index="index"
+            @open="$emit('open', index)"
+          />
+        </template>
+      </JustifiedGrid>
+      <template v-else>
+        <PhotoCard
+          v-for="(item, index) in items"
+          :key="item.id"
+          :item="item"
+          :data-photo-id="item.id"
+          :data-photo-index="index"
+          @open="$emit('open', index)"
+        />
+      </template>
     </div>
 
     <div
       v-else-if="loading"
       class="photo-grid"
-      :class="[{ 'is-compact': (columns || 5) >= 4 }, layoutClass]"
+      :class="[
+        { 'is-compact': (columns || 5) >= 4 },
+        imageLayout === 'justified' ? 'is-layout-crop' : layoutClass
+      ]"
       :style="{ '--cols': columns || 5 }"
     >
       <div

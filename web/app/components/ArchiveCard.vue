@@ -16,7 +16,7 @@ const props = withDefaults(
   }
 )
 
-defineEmits<{ open: [] }>()
+const emit = defineEmits<{ open: []; ratio: [ratio: number] }>()
 
 const loaded = ref(false)
 const failed = ref(false)
@@ -37,6 +37,8 @@ function onImageLoad(event: Event) {
   const image = event.target as HTMLImageElement
   if (image.naturalWidth > 0 && image.naturalHeight > 0) {
     naturalRatio.value = image.naturalWidth / image.naturalHeight
+    // 压缩包索引默认不读取每张图的宽高，等原图解码后把真实比例交给网格重排。
+    emit('ratio', naturalRatio.value)
   }
   loaded.value = true
 }

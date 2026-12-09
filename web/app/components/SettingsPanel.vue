@@ -76,6 +76,7 @@ interface Settings {
   autostart: boolean
   close_to_tray: boolean
   start_minimized: boolean
+  update_check: string
   show_file_name: boolean
   show_file_size: boolean
   show_dimensions: boolean
@@ -172,6 +173,10 @@ const updateError = ref('')
 const updateMessage = ref('')
 const updateRestarting = ref(false)
 const updateConfirmOpen = ref(false)
+const UPDATE_CHECK_AT_KEY = 'gallery.update_checked_at'
+const UPDATE_CHECK_SESSION_KEY = 'gallery.update_checked_session'
+const UPDATE_CHECK_POLL_MS = 30 * 60 * 1000
+let autoCheckTimer: ReturnType<typeof setInterval> | null = null
 const webAddress = computed(() => {
   if (server.value?.lan_url) return server.value.lan_url
   if (server.value?.local_url) return server.value.local_url
@@ -266,6 +271,18 @@ function bindTocScroll() {
     scrollRoot?.addEventListener('touchmove', markTocUserScroll, { passive: true })
   }
   updateTocActive()
+}
+
+function unbindTocScroll() {
+  if (!import.meta.client) return
+  scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
+  scrollRoot?.removeEventListener('wheel', markTocUserScroll)
+  scrollRoot?.removeEventListener('touchmove', markTocUserScroll)
+  scrollRoot = null
+  if (tocFrame) {
+    window.cancelAnimationFrame(tocFrame)
+    tocFrame = 0
+  }
 }
 
 const mobileOpenSection = ref('settings-scan')
@@ -429,6 +446,7 @@ const form = reactive({
   autostart: false,
   close_to_tray: true,
   start_minimized: false,
+  update_check: 'daily',
   show_file_name: true,
   show_file_size: true,
   show_dimensions: true,
@@ -442,6 +460,13 @@ const form = reactive({
 })
 
 const originalImageMode = computed(() => form.gallery_image_mode === 'original')
+
+const UPDATE_CHECK_VALUES = ['never', 'startup', 'daily', 'weekly'] as const
+
+function normalizeUpdateCheck(value: unknown) {
+  const text = String(value || '')
+  return UPDATE_CHECK_VALUES.includes(text as (typeof UPDATE_CHECK_VALUES)[number]) ? text : 'daily'
+}
 
 function normalizeSlideshowInterval() {
   const value = Number(form.slideshow_interval_ms)
@@ -466,7 +491,7 @@ async function load() {
       sort_key: data.sort_key || 'mtime',
       sort_dir: data.sort_dir || 'desc',
       gallery_image_mode: data.gallery_image_mode === 'original' ? 'original' : 'thumb',
-      image_layout: ['crop', 'contain', 'masonry'].includes(data.image_layout)
+      image_layout: ['crop', 'contain', 'masonry', 'justified'].includes(data.image_layout)
         ? data.image_layout
         : 'masonry',
       slideshow_interval_ms: Math.max(300, Number(data.slideshow_interval_ms) || 3000),
@@ -486,6 +511,7 @@ async function load() {
       autostart: data.autostart,
       close_to_tray: data.close_to_tray,
       start_minimized: data.start_minimized,
+      update_check: normalizeUpdateCheck(data.update_check),
       show_file_name: data.show_file_name !== false,
       show_file_size: data.show_file_size !== false,
       show_dimensions: data.show_dimensions !== false,
@@ -546,7 +572,37 @@ async function checkUpdate() {
     updateError.value = e?.data?.message || e?.message || '检查更新失败'
   } finally {
     updateChecking.value = false
+    try {
+      localStorage.setItem(UPDATE_CHECK_AT_KEY, String(Date.now()))
+      sessionStorage.setItem(UPDATE_CHECK_SESSION_KEY, '1')
+    } catch {
+      // 存储不可用时只影响自动检查节流
+    }
   }
+}
+
+function updateCheckIntervalMs(frequency: string) {
+  if (frequency === 'daily') return 24 * 60 * 60 * 1000
+  if (frequency === 'weekly') return 7 * 24 * 60 * 60 * 1000
+  return 0
+}
+
+async function maybeAutoCheck() {
+  if (!isDesktopMode.value) return
+  const frequency = normalizeUpdateCheck(settings.value?.update_check)
+  if (frequency === 'never') return
+  try {
+    if (frequency === 'startup') {
+      if (sessionStorage.getItem(UPDATE_CHECK_SESSION_KEY) === '1') return
+    } else {
+      const interval = updateCheckIntervalMs(frequency)
+      const last = Number(localStorage.getItem(UPDATE_CHECK_AT_KEY) || 0)
+      if (last > 0 && Date.now() - last < interval) return
+    }
+  } catch {
+    // 无法读取本地记录时按到期处理
+  }
+  await checkUpdate()
 }
 
 function requestUpdate() {
@@ -572,7 +628,7 @@ async function confirmUpdate() {
     await api('/api/update/apply', { method: 'POST' })
     updateConfirmOpen.value = false
     updateRestarting.value = true
-    updateMessage.value = '新版已下载，程序即将退出并自动覆盖重启，请稍候…'
+    updateMessage.value = '新版已下载，程序即将退出；后台会先把旧版备份为 相屿.exe.bak，再覆盖并重启，请稍候…'
   } catch (e: any) {
     updateConfirmOpen.value = false
     updateError.value = e?.data?.message || e?.message || '更新失败'
@@ -763,6 +819,7 @@ async function save() {
     autostart: form.autostart,
     close_to_tray: form.close_to_tray,
     start_minimized: form.start_minimized,
+    update_check: form.update_check,
     show_file_name: form.show_file_name,
     show_file_size: form.show_file_size,
     show_dimensions: form.show_dimensions,
@@ -805,7 +862,7 @@ async function save() {
       sort_dir: result.settings.sort_dir || 'desc',
       gallery_image_mode:
         result.settings.gallery_image_mode === 'original' ? 'original' : 'thumb',
-      image_layout: ['crop', 'contain', 'masonry'].includes(result.settings.image_layout)
+      image_layout: ['crop', 'contain', 'masonry', 'justified'].includes(result.settings.image_layout)
         ? result.settings.image_layout
         : 'masonry',
       slideshow_interval_ms: Math.max(
@@ -957,9 +1014,21 @@ async function confirmClearOrphanCache() {
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
   await Promise.all([load(), loadCache(), loadServerInfo(), scan.ensure()])
-  if (isDesktopMode.value) void checkUpdate()
+  if (isDesktopMode.value) {
+    void maybeAutoCheck()
+    autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
+  }
   await nextTick()
   bindTocScroll()
+})
+
+onUnmounted(() => {
+  window.removeEventListener('beforeunload', beforeUnload)
+  if (autoCheckTimer) {
+    clearInterval(autoCheckTimer)
+    autoCheckTimer = null
+  }
+  unbindTocScroll()
 })
 
 watch(loading, async (value) => {
@@ -1193,8 +1262,9 @@ onBeforeUnmount(() => {
                 <option value="masonry">瀑布流（按原图比例）</option>
                 <option value="crop">固定宽高 · 裁剪填满</option>
                 <option value="contain">固定宽高 · 完整显示</option>
+                <option value="justified">等比网格</option>
               </select>
-              <small>瀑布流保留每张图的原始比例；固定宽高会统一卡片高度，裁剪填满会截掉边缘，完整显示会补全空白。</small>
+              <small>瀑布流保留每张图的原始比例；固定宽高会统一卡片高度，裁剪填满会截掉边缘，完整显示会补全空白；等比网格按行填满并保留原图比例，横竖混排时行高会略有变化。</small>
             </label>
             <label class="field">
               <span>幻灯片切换间隔</span>
@@ -1560,9 +1630,23 @@ onBeforeUnmount(() => {
       <section v-if="isDesktopMode" id="settings-update" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-update' }">
         <div class="settings-section-head">
           <h2>版本更新</h2>
-          <p>自动对比 GitHub Release 版本；发现新版后下载并覆盖当前程序，重启完成更新。</p>
+          <p>按设置的频率检查 GitHub Release 版本；自动检查只查询版本，下载和重启始终手动确认。</p>
         </div>
         <div class="settings-card update-card">
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>检查频率</strong>
+              <span>只检查版本，不会自动下载或重启。</span>
+            </div>
+            <div class="settings-inline">
+              <select v-model="form.update_check" class="field-input update-frequency" aria-label="更新检查频率">
+                <option value="never">不检查</option>
+                <option value="startup">每次启动</option>
+                <option value="daily">每天</option>
+                <option value="weekly">每周</option>
+              </select>
+            </div>
+          </div>
           <div class="settings-row">
             <div class="settings-label">
               <strong>相屿版本</strong>
@@ -1608,6 +1692,9 @@ onBeforeUnmount(() => {
           <p v-else-if="updateInfo" class="update-ok">
             <UIcon name="i-lucide-circle-check" /> 已是最新版本
           </p>
+          <p v-else class="update-idle">
+            尚未检查更新。点击「检查更新」获取 GitHub 最新版本。
+          </p>
 
           <p v-if="updateInfo?.busy_reason" class="settings-warning">
             <UIcon name="i-lucide-loader-circle" class="animate-spin" /> {{ updateInfo.busy_reason }}
@@ -1619,7 +1706,7 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-circle-check" /> {{ updateMessage }}
           </p>
           <p class="update-note">
-            更新前会检查扫描、压缩包解压和旧数据导入任务；有任务进行中时不会退出或重启。自动更新仅支持正式版 <code>相屿.exe</code>。
+            自动检查只查询版本，不会下载、覆盖或重启；下载和重启始终需要点击并二次确认。更新成功后旧版会保留为 <code>相屿.exe.bak</code>；覆盖失败会尝试自动恢复。更新前会检查扫描、压缩包解压和旧数据导入任务；有任务进行中时不会退出或重启。自动覆盖仅支持正式版 <code>相屿.exe</code>。
           </p>
         </div>
       </section>
@@ -1688,7 +1775,7 @@ onBeforeUnmount(() => {
       <ConfirmDialog
         :open="updateConfirmOpen"
         title="下载并重启更新？"
-        message="程序会先下载新版并校验，然后退出，由后台脚本覆盖 相屿.exe 并重新启动。若正在扫描、解压压缩包或导入旧数据，更新会被拒绝。"
+        message="程序会先下载新版并校验，然后退出；后台会先把当前 相屿.exe 备份为 相屿.exe.bak，再覆盖并重新启动。若覆盖失败，会尝试用备份恢复。扫描、解压压缩包或导入旧数据时，更新会被拒绝。"
         confirm-label="下载并更新"
         :busy="updateApplying"
         @cancel="updateConfirmOpen = false"

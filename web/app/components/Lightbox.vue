@@ -106,7 +106,7 @@ const deleteConfirmMessage = computed(() => {
   if (!current.value) return ''
   return deleteIsUnfavorite.value
     ? `「${current.value.name}」会从收藏目录移除，原图仍保留。`
-    : `「${current.value.name}」会被移动到删除目录，原图可通过设置里的删除目录找回。`
+    : `「${current.value.name}」会被移动到删除目录，之后可在该目录中找回。`
 })
 
 const showName = computed(() => gallery.clientConfig.value.lightbox_show_file_name !== false)

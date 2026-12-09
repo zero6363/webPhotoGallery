@@ -6,6 +6,7 @@ import { formatTimelineGroupLabel, timelineGroupKey, timelineGroupStart } from '
 useHead({ title: '文件夹图库 · 相屿' })
 
 const gallery = useGallery()
+const { imageLayout } = useImageLayout()
 const { view, folder, treeMode, items, total, loading, hasMore, columns, pageSize, pageCount, search, sort, dir, listDisplay, fetchTimelineBuckets, loadTimelineWindow, timelineWindowTo } = gallery
 const { generation, openModal } = useScan()
 const summary = useState('shell.summary', () => ({
@@ -1263,7 +1264,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div v-if="view !== 'timeline'" class="column-control toolbar-inline-filter" title="调整列数">
+        <div v-if="view !== 'timeline'" class="column-control toolbar-inline-filter" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
           </button>

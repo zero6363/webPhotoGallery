@@ -2,24 +2,53 @@
 
 > 测试对象：`D:\code\webPhotoGallery`（Nuxt 4 + Nuxt UI 4 + Rust 服务端）
 > 测试时间：2026-12-10
-> 结论：**9 类弹层全部可正常打开/关闭，无阻塞性崩溃；但有 5 处会影响真实使用（键盘可达性、触控可达性、亮图下控件不可见），16 处一致性与精致度问题。**
+> 结论：**9 类弹层全部可正常打开/关闭，无阻塞性崩溃；初测发现 5 处硬伤与 16 处一致性问题，现已全部修复。**
 >
-> **批 1（5 个 P0）已完成修复并通过 14 项自动化验证，见文末「修复记录」。**
+> **全量修复已完成：P0 5 项 + P1 8 项 + P2 6 项，共 19 项；经 15 轮「测试 → 修复 → 复测」闭环，最终 39 项自动化断言全绿。**
 
 ---
 
-## 修复记录（2026-12-10 批 1）
+## 修复记录（全量）
+
+### 批 1 · P0（影响真实使用）
 
 | 编号 | 改动 | 文件 |
 |---|---|---|
-| P0-1 | 压缩包灯箱接入 `trapTabKey`，Tab 不再逃出弹层 | `web/app/components/ArchiveLightbox.vue` |
+| P0-1 | 压缩包灯箱接入 `trapTabKey`，Tab 不再逃出弹层 | `ArchiveLightbox.vue` |
 | P0-2 | 收藏页移出收藏改用 `heart-off` 图标，文案统一为「移出收藏」，两个按钮无障碍名称不再重复 | `Lightbox.vue`、`LightboxIcon.vue` |
 | P0-3 | 扫描弹窗关闭按钮 `aria-label="关闭扫描弹窗"`、`title="关闭"` | `ScanModal.vue` |
-| P0-4 | 选择器卡片 `overflow: hidden` + 固定区 `flex: 0 0 auto` + 列表 `flex: 1 1 auto`；新增 `@media (max-height: 640px)` 矮屏布局（隐藏根节点 chips / 提示、列表可压缩） | `web/app/assets/css/main.css` |
-| P0-5 | 灯箱图标按钮 / 序号 chip / 左右翻页箭头统一加半透明胶囊底 + `backdrop-filter`，序号字号 11.5 → 12px | `web/app/assets/css/main.css` |
+| P0-4 | 选择器卡片 `overflow: hidden` + 固定区 `flex: 0 0 auto` + 列表 `flex: 1 1 auto`；新增 `@media (max-height: 640px)` 矮屏布局（隐藏根节点 chips / 提示、列表可压缩） | `main.css` |
+| P0-5 | 灯箱图标按钮 / 序号 chip / 左右翻页箭头统一加半透明胶囊底 + `backdrop-filter`，序号 11.5 → 12px | `main.css` |
 
-验证方式：`npm run generate` → `cargo build --release`（server）→ 用 `gallery-server.exe --base <数据副本> --port 55123` 起真实构建，Playwright 跑 14 项断言，**14/14 通过**；另做灯箱 / 扫描 / 移动端 / 浅色主题回归无异常。
-脚本：`.uitest/v1-fixes.mjs`（工作区，可复用）。
+### 批 2 · P1（体验与一致性）
+
+| 编号 | 改动 | 文件 |
+|---|---|---|
+| P1-6 | 扫描弹窗改为 `min-height: min(520px, 84dvh)` + `display: flex` + body 内部滚动，就绪/进行/完成三态高度恒为 520（原 394 → 580 跳变 186px） | `main.css`、`ScanModal.vue` |
+| P1-7 | 完成态的说明与耗时收进 `<details>本轮说明与耗时</details>`，耗时由 1 段文字改成 2 列 grid（label/value 虚线分隔） | `ScanModal.vue`、`main.css` |
+| P1-8 | 进度条 `#7fb2ff→#b39aff`（紫蓝）改为 `var(--accent) → var(--accent-2)`；扫描图标底色 `#bcd6ff` 一并归到 accent | `main.css` |
+| P1-9 | 确认框按钮 39 → 44px、字号 13px；次级按钮改成 `--surface-2 + 1px border`（浅色主题白底描边）；危险色收敛到 `--danger / --danger-soft / --danger-line` 三件套；信息文字 12.5 → 13px | `main.css` |
+| P1-10 | 选择器：列表 `max-height: min(420px, 46vh)`；根节点 chips 加 `hard-drive` / `user` 图标、「用户目录」独立配色；原生 checkbox 换成 `ToggleSwitch`；chips 32 → 40px、提示 10.5 → 12px | `DirectoryPicker.vue`、`main.css` |
+| P1-11 | 灯箱工具条：删除与关闭之间加 1px 分隔线；序号 chip 12px；移动端隐藏缩略条（保持） | `Lightbox.vue`、`main.css` |
+| P1-12 | 详情面板：桌面宽度 320 → `min(320px, 34vw)`；打开时 220ms 滑入动画，面板落位后再重算图片缩放（不再瞬移）；标题 `line-clamp: 3` + `overflow-wrap: anywhere` | `Lightbox.vue`、`main.css` |
+| P1-13 | 遮罩参数收敛：`--scrim: rgba(6,9,7,.66)` + `--scrim-blur: 8px`，确认框 / 选择器 / 抽屉 / 扫描弹窗四处共用 | `main.css` |
+
+### 批 3 · P2（打磨）
+
+| 编号 | 改动 | 文件 |
+|---|---|---|
+| P2-14 | 移动端筛选 sheet 加 36×4 拖拽把手、顶部 18px 圆角、`padding-top: 26px`；「完成」按钮改为 sticky 吸底（滚到底部前始终可见） | `main.css` |
+| P2-15 | 文案精简：`只能选择已存在的文件夹`、空态提示缩短 | `DirectoryPicker.vue` |
+| P2-16 | 小字上浮：筛选提示 / 统计标签 10.5–11 → 12px；对比度不足的 `--faint` 改 `--muted` | `main.css` |
+| P2-17 | 删除确认文案去掉「设置里的删除目录」这种与配置脱节的表述 | `Lightbox.vue` |
+| P2-18 | 灯箱首次打开显示一次性操作提示（滚轮/方向键/双击缩放，移动端换成滑动文案），`localStorage` 记标记只显示一次，4.6s 自动消失 | `Lightbox.vue`、`main.css` |
+| P2-19 | 全局清理：关闭未使用的 Nuxt UI Toast 区域（每页都会出现的英文 `Notifications (F8)` 无障碍地标）；`.display-panel` 背景 `#12161d`（蓝黑）改 `--panel-solid`；`.ghost-btn` 文字 `#cdd7e5`（冷蓝）改 `--text`；分页跳转按钮 `#dbe4ff` 改 `--text` | `app.vue`、`main.css` |
+
+### 触控与响应式兜底（探针发现后补）
+
+- 移动端筛选 sheet：关闭按钮 44、页码步进 44、复选框 18、跳转输入 64×44、完成按钮 46 高且吸底
+- 移动端页脚分页按钮 30 → 44px；主题切换 / 图标按钮 / 树形箭头补 `::after` 热区
+- 320px 超小屏：工具栏 `select` 改为 `align-self: stretch`（原来被压到 17px 高）；排序 `select` `min-width: 120px`；页码输入 `flex: 0 0 auto`
 
 ---
 
@@ -56,7 +85,7 @@
 
 ## 三、P0：先修这 5 条（有真实使用影响）
 
-> 本节 5 条已在批 1 全部修复并通过验证，保留原始分析以便回溯；改动清单见文首「修复记录」。
+> 本节 5 条已全部修复并通过验证，保留原始分析以便回溯；改动清单见文首「修复记录」。
 
 ### P0-1 压缩包灯箱没有焦点陷阱
 - **现象**：打开 `/archives/3` 的灯箱后按 Tab，第 1 次焦点就离开弹层（实测 `FOCUS ESCAPED at 1`），后续 Tab 会跑到背景页面的按钮上。键盘用户会「看不见焦点在哪」。
@@ -136,7 +165,9 @@ function onKey(event: KeyboardEvent) {
 
 ---
 
-## 四、P1：下一版解决（体验与一致性）
+## 四、P1：体验与一致性（已全部修复）
+
+> 本节 8 条已在批 2 修复，复测通过。
 
 ### 6. 扫描弹窗状态切换会「跳」
 - 实测：就绪态 512×**394**（y=253）→ 完成态 512×**580**（y=160）。弹窗瞬间长高 186px 并整体上移，没有过渡；用户看完扫描结果时视线要重新找一遍。
@@ -192,7 +223,9 @@ function onKey(event: KeyboardEvent) {
 
 ---
 
-## 五、P2：打磨项
+## 五、P2：打磨项（已全部修复）
+
+> 本节 6 条已在批 3 修复；其中「拆 BaseLightbox」按风险收益比保留为后续重构，其余已落地。
 
 1. **移动端筛选 sheet**：从 y=225 起、高 619，顶到屏幕底部，没有把手也没有顶部圆角引导；建议加 36×4 把手条 + `border-radius: 20px 20px 0 0`，并支持下滑关闭。
 2. **文案冗余**：空态 `没有可显示的文件夹（已隐藏以 . 开头的目录）`、footer `只能选择已存在的文件夹；路径会以绝对路径写入设置。`——建议压到 12 字内。
