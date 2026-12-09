@@ -354,7 +354,6 @@ export function useGallery() {
 
   async function setFolder(next: string) {
     folder.value = next
-    treeMode.value = true
     timelineExclude.value = []
     timelineWindowTo.value = ''
     page.value = 1

@@ -6,7 +6,7 @@ import { formatTimelineGroupLabel, timelineGroupKey, timelineGroupStart } from '
 useHead({ title: '文件夹图库 · 相屿' })
 
 const gallery = useGallery()
-const { view, folder, items, total, loading, hasMore, columns, pageSize, pageCount, search, sort, dir, listDisplay, fetchTimelineBuckets, loadTimelineWindow, timelineWindowTo } = gallery
+const { view, folder, treeMode, items, total, loading, hasMore, columns, pageSize, pageCount, search, sort, dir, listDisplay, fetchTimelineBuckets, loadTimelineWindow, timelineWindowTo } = gallery
 const { generation, openModal } = useScan()
 const summary = useState('shell.summary', () => ({
   photos: 0,
@@ -155,15 +155,16 @@ const api = useApi()
 const folderCounts = ref<{ photos: number; videos: number; live: number; total: number } | null>(null)
 let folderCountSeq = 0
 watch(
-  folder,
-  async (value) => {
+  [folder, treeMode],
+  async ([value]) => {
     const seq = ++folderCountSeq
     if (!value) {
       folderCounts.value = null
       return
     }
     try {
-      const response = await api<{ folder_counts?: typeof folderCounts.value }>(`/api/summary?folder=${encodeURIComponent(value)}&tree=1`)
+      const treeParam = treeMode.value ? 1 : 0
+      const response = await api<{ folder_counts?: typeof folderCounts.value }>(`/api/summary?folder=${encodeURIComponent(value)}&tree=${treeParam}`)
       if (seq === folderCountSeq) folderCounts.value = response?.folder_counts ?? null
     } catch {
       if (seq === folderCountSeq) folderCounts.value = null
@@ -224,7 +225,9 @@ const emptyHint = computed(() => {
   if (view.value === 'live') return '扫描包含实况照片的目录后，会在这里单独归类。'
   if (view.value === 'timeline') return '扫描本地目录后，带拍摄时间或修改时间的媒体会按日期归档。'
   if (view.value === 'image') return '扫描包含图片的目录后，照片会出现在这里。'
-  if (folder.value) return '这个文件夹及其子文件夹里还没有可显示的媒体。'
+  if (folder.value) return treeMode.value
+    ? '这个文件夹及其子文件夹里还没有可显示的媒体。'
+    : '这个文件夹里还没有可显示的媒体；可以勾选左侧“包含子目录”查看下级目录。'
   return '扫描一个本地目录，把图片、视频和实况照片加入图库。'
 })
 
@@ -831,7 +834,7 @@ watch([view, timelineGroups], async () => {
   scheduleTimelineActiveUpdate()
 })
 
-watch([view, folder], () => {
+watch([view, folder, treeMode], () => {
   closeDisplayMenuNow()
   resetTimelineCollapse()
   if (view.value === 'timeline') void refreshTimelineBuckets()

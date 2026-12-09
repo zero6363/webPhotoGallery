@@ -70,6 +70,7 @@ export interface ArchiveDetail extends ArchiveItem {
 export function useArchiveGallery() {
   const api = useApi()
   const folder = useState<string>('archive.folder', () => '')
+  const treeMode = useState<boolean>('archive.treeMode', () => true)
   const search = useState<string>('archive.search', () => '')
   const sort = useState<string>('archive.sort', () => 'mtime')
   const dir = useState<string>('archive.dir', () => 'desc')
@@ -78,6 +79,7 @@ export function useArchiveGallery() {
   const loading = useState<boolean>('archive.loading', () => false)
   const recentArchiveId = useState<number | null>('archive.recentId', () => null)
   let configLoaded = false
+  let seq = 0
 
   async function ensureConfig() {
     if (configLoaded) return
@@ -96,27 +98,35 @@ export function useArchiveGallery() {
   }
 
   async function load() {
+    const my = ++seq
     loading.value = true
     try {
       await ensureConfig()
       const data = await api<{ items: ArchiveItem[]; total: number; recent_archive_id?: number | null }>('/api/archives', {
         query: {
           folder: folder.value || undefined,
+          tree: treeMode.value ? 1 : 0,
           search: search.value.trim() || undefined,
           sort: sort.value,
           dir: dir.value
         }
       })
+      if (my !== seq) return
       items.value = data.items
       total.value = data.total
       recentArchiveId.value = data.recent_archive_id ?? null
     } finally {
-      loading.value = false
+      if (my === seq) loading.value = false
     }
   }
 
   async function setFolder(next: string) {
     folder.value = next
+    await load()
+  }
+
+  async function setTreeMode(next: boolean) {
+    treeMode.value = next
     await load()
   }
 
@@ -130,5 +140,5 @@ export function useArchiveGallery() {
     return load()
   }
 
-  return { folder, search, sort, dir, items, total, loading, recentArchiveId, load, setFolder, setSort, toggleDir }
+  return { folder, treeMode, search, sort, dir, items, total, loading, recentArchiveId, load, setFolder, setTreeMode, setSort, toggleDir }
 }

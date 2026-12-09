@@ -7,7 +7,7 @@ const archives = useArchiveGallery()
 const api = useApi()
 const gallery = useGallery()
 const { columns, pageSize } = gallery
-const { folder, search, sort, dir, items, total, loading, recentArchiveId } = archives
+const { folder, treeMode, search, sort, dir, items, total, loading, recentArchiveId } = archives
 const maxColumns = 16
 const page = ref(1)
 const pageInput = ref('1')
@@ -142,6 +142,20 @@ async function deleteArchive() {
 
 const showToolbarFilters = computed(() => loading.value || items.value.length > 0 || total.value > 0 || Boolean(search.value.trim()))
 const showEmptyAction = computed(() => Boolean(search.value.trim()) || items.value.length === 0)
+const emptyTitle = computed(() => {
+  if (search.value.trim()) return '没有匹配的压缩包'
+  if (folder.value) return treeMode.value ? '这个目录及其子目录还没有压缩包' : '当前目录没有压缩包'
+  return '还没有发现压缩包'
+})
+const emptyHint = computed(() => {
+  if (search.value.trim()) return '换个关键词，或清空搜索查看全部压缩包。'
+  if (folder.value) {
+    return treeMode.value
+      ? '当前目录和下级目录里都没有可展示的压缩包。'
+      : '可以勾选左侧“包含子目录”，查看下级目录里的压缩包。'
+  }
+  return '扫描目录里的 zip / cbz 会自动出现在这里。'
+})
 
 const sortItems = [
   { value: 'name', label: '按文件名' },
@@ -334,7 +348,7 @@ watch(generation, () => {
 
 watch(total, clampPage)
 watch(pageSize, clampPage)
-watch([folder, sort, dir], resetPage)
+watch([folder, treeMode, sort, dir], resetPage)
 
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
@@ -723,8 +737,8 @@ onBeforeUnmount(() => {
 
     <div v-else class="empty-state">
       <div class="empty-icon"><UIcon name="i-lucide-archive" /></div>
-      <strong>{{ search ? '没有匹配的压缩包' : '还没有发现压缩包' }}</strong>
-      <p>{{ search ? '换个关键词，或清空搜索查看全部压缩包。' : '扫描目录里的 zip / cbz 会自动出现在这里。' }}</p>
+      <strong>{{ emptyTitle }}</strong>
+      <p>{{ emptyHint }}</p>
       <div v-if="showEmptyAction" class="empty-actions">
         <UButton
           v-if="search"

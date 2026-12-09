@@ -2,6 +2,7 @@ export interface TreeNode {
   name: string
   path: string
   count: number
+  direct_count?: number
   children: TreeNode[]
 }
 

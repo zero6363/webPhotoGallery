@@ -105,6 +105,7 @@ struct SummaryQuery {
 #[derive(Debug, Deserialize, Default)]
 struct ArchiveQuery {
     folder: Option<String>,
+    tree: Option<i32>,
     search: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
@@ -170,12 +171,14 @@ struct TreeNode {
     name: String,
     path: String,
     count: i64,
+    direct_count: i64,
     children: Vec<TreeNode>,
 }
 
 struct NodeAgg {
     name: String,
     count: i64,
+    direct_count: i64,
     children: Vec<String>,
 }
 
@@ -563,7 +566,7 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
         .filter(|value| !value.is_empty())
         .and_then(|folder| {
             let folder = folder.trim_end_matches(['\\', '/']).to_string();
-            let like = format!("{}\\%", util::escape_like(&folder));
+            let like = format!("{}\\\\%", util::escape_like(&folder));
             let conn = state.db.conn();
             let tree = q.tree.unwrap_or(1) == 1;
             let sql = if tree {
@@ -944,6 +947,7 @@ fn build_tree(folders: Vec<(String, i64)>, roots: &[String]) -> Vec<TreeNode> {
         NodeAgg {
             name: "全部".into(),
             count: 0,
+            direct_count: 0,
             children: Vec::new(),
         },
     );
@@ -994,6 +998,9 @@ fn build_tree(folders: Vec<(String, i64)>, roots: &[String]) -> Vec<TreeNode> {
                 current = child;
             }
         }
+        if let Some(node) = agg.get_mut(&current) {
+            node.direct_count += count;
+        }
         let mut cur = Some(current);
         while let Some(path) = cur {
             if let Some(node) = agg.get_mut(&path) {
@@ -1034,6 +1041,7 @@ fn node_from_agg(agg: &HashMap<String, NodeAgg>, path: &str) -> Option<TreeNode>
         name: node.name.clone(),
         path: path.to_string(),
         count: node.count,
+        direct_count: node.direct_count,
         children,
     })
 }
@@ -1049,6 +1057,7 @@ fn ensure_child(agg: &mut HashMap<String, NodeAgg>, parent: &str, child: &str, n
             NodeAgg {
                 name,
                 count: 0,
+                direct_count: 0,
                 children: Vec::new(),
             },
         );
@@ -1122,12 +1131,18 @@ async fn archives(
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
     if let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let folder = folder.trim_end_matches(['\\', '/']).to_string();
+        let under = format!("{}\\\\%", util::escape_like(&folder));
         clauses.push("path LIKE ? ESCAPE '\\'".into());
-        // 路径分隔符需为 ESCAPE '\' 写成两个反斜杠；末尾的百分号仍是通配符。
-        params.push(SqlValue::Text(format!(
-            "{}\\\\%",
-            util::escape_like(folder.trim_end_matches(['\\', '/']))
-        )));
+        params.push(SqlValue::Text(under));
+        if q.tree.unwrap_or(1) == 0 {
+            // 只保留直接位于该目录下的压缩包；排除再深一层的子目录内容。
+            clauses.push("path NOT LIKE ? ESCAPE '\\'".into());
+            params.push(SqlValue::Text(format!(
+                "{}\\\\%\\\\%",
+                util::escape_like(&folder)
+            )));
+        }
     }
     if let Some(search) = q.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         clauses.push("name LIKE ? ESCAPE '\\'".into());
@@ -2936,4 +2951,25 @@ async fn open_browser(State(state): State<AppState>) -> impl IntoResponse {
     };
     crate::open_in_browser(&url);
     Json(json!({"ok": true, "url": url}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_keeps_direct_and_recursive_counts() {
+        let roots = vec![r"D:\Photos".to_string()];
+        let folders = vec![
+            (r"D:\Photos".to_string(), 1),
+            (r"D:\Photos\Child".to_string(), 2),
+        ];
+        let tree = build_tree(folders, &roots);
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].count, 3);
+        assert_eq!(tree[0].direct_count, 1);
+        assert_eq!(tree[0].children.len(), 1);
+        assert_eq!(tree[0].children[0].count, 2);
+        assert_eq!(tree[0].children[0].direct_count, 2);
+    }
 }

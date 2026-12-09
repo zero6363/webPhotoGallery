@@ -11,9 +11,18 @@ const scan = useScan()
 const activePath = computed(() =>
   props.library === 'photos' ? gallery.folder.value : archives.folder.value
 )
+const includeChildren = computed(() =>
+  props.library === 'photos' ? gallery.treeMode.value : archives.treeMode.value
+)
 const total = computed(() => treeTotal.value)
 const query = ref('')
 const searching = computed(() => Boolean(query.value.trim()))
+
+function setIncludeChildren(event: Event) {
+  const checked = (event.target as HTMLInputElement).checked
+  if (props.library === 'photos') void gallery.setTreeMode(checked)
+  else void archives.setTreeMode(checked)
+}
 
 function filterNodes(list: TreeNode[]): TreeNode[] {
   const needle = query.value.trim().toLowerCase()
@@ -58,6 +67,18 @@ watch(() => scan.generation.value, loadTree)
       </button>
     </label>
 
+    <label
+      class="tree-scope"
+      title="勾选后，选中父目录会同时显示其子目录内容；关闭后只显示当前目录本身的内容"
+    >
+      <input type="checkbox" :checked="includeChildren" @change="setIncludeChildren" />
+      <span class="tree-scope-box" aria-hidden="true">
+        <UIcon name="i-lucide-check" />
+      </span>
+      <span class="tree-scope-text">包含子目录</span>
+      <span class="tree-scope-state">{{ includeChildren ? '含子级' : '仅本级' }}</span>
+    </label>
+
     <button
       type="button"
       class="tree-row tree-root"
@@ -79,6 +100,7 @@ watch(() => scan.generation.value, loadTree)
         :node="node"
         :level="0"
         :active-path="activePath"
+        :include-children="includeChildren"
         :force-expanded="searching"
         @select="select"
       />

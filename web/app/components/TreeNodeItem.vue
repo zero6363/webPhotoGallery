@@ -3,6 +3,7 @@ const props = defineProps<{
   node: TreeNode
   level: number
   activePath: string
+  includeChildren: boolean
   forceExpanded?: boolean
 }>()
 
@@ -75,7 +76,7 @@ function onKeydown(event: KeyboardEvent) {
       <span v-else class="tree-chevron is-empty" />
       <UIcon name="i-lucide-folder" class="tree-folder" />
       <span class="tree-name" :title="node.path">{{ node.name }}</span>
-      <span class="tree-count">{{ node.count }}</span>
+      <span class="tree-count">{{ includeChildren ? node.count : (node.direct_count ?? node.count) }}</span>
     </div>
     <div v-if="hasChildren && expanded">
       <TreeNodeItem
@@ -84,6 +85,7 @@ function onKeydown(event: KeyboardEvent) {
         :node="child"
         :level="level + 1"
         :active-path="activePath"
+        :include-children="includeChildren"
         :force-expanded="forceExpanded"
         @select="emit('select', $event)"
       />
