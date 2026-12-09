@@ -6,9 +6,17 @@ useHead({ title: '压缩包图库 · 相屿' })
 const archives = useArchiveGallery()
 const api = useApi()
 const gallery = useGallery()
-const { columns } = gallery
+const { columns, pageSize } = gallery
 const { folder, search, sort, dir, items, total, loading, recentArchiveId } = archives
 const maxColumns = 16
+const page = ref(1)
+const pageInput = ref('1')
+const mainEl = ref<HTMLElement | null>(null)
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const pagedArchives = computed(() => {
+  const start = (page.value - 1) * pageSize.value
+  return items.value.slice(start, start + pageSize.value)
+})
 const { generation, openModal } = useScan()
 const bootError = ref('')
 const deleteTarget = ref<ArchiveItem | null>(null)
@@ -37,16 +45,18 @@ function coverStyle(id: number) {
 }
 
 const featuredArchive = computed<ArchiveItem | null>(() => {
-  if (folder.value || search.value.trim() || !recentArchiveId.value) return null
+  if (page.value !== 1 || folder.value || search.value.trim() || !recentArchiveId.value) return null
   return (
-    items.value.find(
+    pagedArchives.value.find(
       (archive) => archive.id === recentArchiveId.value && archive.cache_ready
     ) || null
   )
 })
 const gridItems = computed(() => {
   const featured = featuredArchive.value
-  return featured ? items.value.filter((archive) => archive.id !== featured.id) : items.value
+  return featured
+    ? pagedArchives.value.filter((archive) => archive.id !== featured.id)
+    : pagedArchives.value
 })
 const featuredReadIndex = computed(() => {
   const archive = featuredArchive.value
@@ -135,15 +145,78 @@ function archiveCountText(archive: ArchiveItem) {
   return '待预览'
 }
 
+function resetPage() {
+  page.value = 1
+  pageInput.value = '1'
+}
+
+function clampPage() {
+  const target = Math.min(Math.max(page.value, 1), pageCount.value)
+  if (page.value !== target) page.value = target
+  pageInput.value = String(page.value)
+}
+
+function jumpToArchiveStart() {
+  const container = mainEl.value
+  if (!container) return
+  const anchor = container.querySelector<HTMLElement>(
+    '.archive-feature-wrap, .archive-section-head, .archive-grid'
+  )
+  if (!anchor) return
+  const containerRect = container.getBoundingClientRect()
+  const anchorRect = anchor.getBoundingClientRect()
+  container.scrollTop = Math.max(
+    0,
+    container.scrollTop + anchorRect.top - containerRect.top - 12
+  )
+}
+
+async function jumpPage() {
+  const parsed = Number.parseInt(pageInput.value, 10)
+  if (!Number.isFinite(parsed)) {
+    pageInput.value = String(page.value)
+    return
+  }
+  const target = Math.min(Math.max(parsed, 1), pageCount.value)
+  page.value = target
+  pageInput.value = String(target)
+  await nextTick()
+  jumpToArchiveStart()
+}
+
+function changeSort() {
+  resetPage()
+  archives.setSort(sort.value)
+}
+
+function toggleSortDir() {
+  resetPage()
+  archives.toggleDir()
+}
+
+function clearFolder() {
+  resetPage()
+  archives.setFolder('')
+}
+
 let timer: ReturnType<typeof setTimeout> | null = null
 watch(search, () => {
+  resetPage()
   if (timer) clearTimeout(timer)
   timer = setTimeout(() => archives.load(), 260)
 })
 
-watch(generation, () => archives.load())
+watch(generation, () => {
+  resetPage()
+  archives.load()
+})
+
+watch(total, clampPage)
+watch(pageSize, clampPage)
+watch([folder, sort, dir], resetPage)
 
 onMounted(async () => {
+  mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
   try {
     await archives.load()
   } catch {
@@ -201,12 +274,12 @@ onBeforeUnmount(() => {
         </label>
 
         <div class="sort-box">
-          <select v-model="sort" aria-label="排序方式" @change="archives.setSort(sort)">
+          <select v-model="sort" aria-label="排序方式" @change="changeSort">
             <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
               {{ entry.label }}
             </option>
           </select>
-          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="archives.toggleDir()">
+          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="toggleSortDir()">
             <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
           </button>
         </div>
@@ -220,11 +293,30 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-plus" />
           </button>
         </div>
+
+        <div v-if="pageCount > 1" class="archive-page-summary gallery-page-summary">
+          <b>第 {{ page }}</b> / {{ pageCount }} 页
+          <span class="gallery-loaded-count">本页 {{ pagedArchives.length }} / {{ total }} 个</span>
+        </div>
+
+        <label v-if="pageCount > 1" class="archive-page-jump gallery-page-jump">
+          <span>跳至</span>
+          <input
+            v-model="pageInput"
+            type="text"
+            inputmode="numeric"
+            :max="pageCount"
+            aria-label="跳转到页码"
+            @keyup.enter="jumpPage"
+          />
+          <span>页</span>
+          <button type="button" @click="jumpPage">跳转</button>
+        </label>
       </div>
     </div>
 
     <div v-if="folder" class="folder-chip-row">
-      <button type="button" class="folder-chip" @click="archives.setFolder('')">
+      <button type="button" class="folder-chip" @click="clearFolder()">
         <UIcon name="i-lucide-folder" />
         <span>{{ folder }}</span>
         <UIcon name="i-lucide-circle-x" />
