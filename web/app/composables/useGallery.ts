@@ -26,6 +26,8 @@ export interface ClientConfig {
   sort_dir: string
   gallery_image_mode: string
   image_layout: string
+  /// 图片之间的间距（像素），0 表示无间距
+  grid_gap: number
   slideshow_interval_ms: number
   slideshow_animation: string
   thumb_size: number
@@ -71,6 +73,7 @@ const DEFAULT_CONFIG: ClientConfig = {
   sort_dir: 'desc',
   gallery_image_mode: 'thumb',
   image_layout: 'masonry',
+  grid_gap: 8,
   slideshow_interval_ms: 3000,
   slideshow_animation: 'fade',
   thumb_size: 1024,

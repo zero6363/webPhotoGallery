@@ -1,6 +1,5 @@
 use crate::config::Config;
 use crate::db::{ArchiveEntryRow, MediaUpsert};
-use crate::filehash;
 use crate::media;
 use crate::state::{AppState, ScanStatus};
 use crate::thumbs;
@@ -8,7 +7,7 @@ use crate::util;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -572,44 +571,9 @@ enum ProcessOutcome {
     Unchanged,
 }
 
-#[derive(Clone, Debug)]
-struct IndexedMeta {
-    size: i64,
-    mtime: i64,
-    mtime_ns: i64,
-    sha256: Option<String>,
-}
-
-impl IndexedMeta {
-    fn from_record(record: &filehash::IndexRecord) -> Self {
-        let raw_mtime = if record.mtime.is_finite() && record.mtime > 0.0 {
-            record.mtime
-        } else {
-            0.0
-        };
-        let mtime = raw_mtime.floor() as i64;
-        let mtime_ns = ((raw_mtime - mtime as f64) * 1_000_000_000.0)
-            .round()
-            .clamp(0.0, 999_999_999.0) as i64;
-        let sha256 = record
-            .sha256
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(|value| value.to_ascii_lowercase());
-        Self {
-            size: record.size.max(0),
-            mtime,
-            mtime_ns,
-            sha256,
-        }
-    }
-}
-
 struct MediaJob {
     path: PathBuf,
     kind: &'static str,
-    indexed: Option<IndexedMeta>,
     source: &'static str,
     thumb: bool,
 }
@@ -617,15 +581,9 @@ struct MediaJob {
 fn process_media_job(state: &AppState, job: MediaJob) {
     let path_str = util::path_string(&job.path);
     let info_started = Instant::now();
-    let (outcome, probe_ms) = match &job.indexed {
-        Some(meta) => (
-            import_indexed_media(state, &job.path, job.kind, job.source, meta),
-            0,
-        ),
-        None => match process_media_timed(state, &job.path, job.kind, job.source) {
-            Ok((outcome, probe_ms)) => (Ok(outcome), probe_ms),
-            Err(err) => (Err(err), 0),
-        },
+    let (outcome, probe_ms) = match process_media_timed(state, &job.path, job.kind, job.source) {
+        Ok((outcome, probe_ms)) => (Ok(outcome), probe_ms),
+        Err(err) => (Err(err), 0),
     };
     let info_ms = info_started.elapsed().as_millis() as u64;
     match outcome {
@@ -827,82 +785,14 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         }),
         None => favorite_root.clone(),
     };
-    let use_filehash = requested.is_none();
-
-    let mut files: Vec<(PathBuf, &'static str, Option<IndexedMeta>)> = Vec::new();
+    let mut files: Vec<(PathBuf, &'static str)> = Vec::new();
     let mut favorite_files: Vec<(PathBuf, &'static str)> = Vec::new();
-    let mut archive_files: Vec<(PathBuf, Option<IndexedMeta>)> = Vec::new();
-    let mut external_roots: Vec<PathBuf> = Vec::new();
+    let mut archive_files: Vec<PathBuf> = Vec::new();
     for root in &kept {
         if is_cancelled(state) {
             return Ok(finish_cancelled_scan(state, scan_started));
         }
         let scan_options = cfg.scan_options_for_scope(root);
-
-        let index_result: anyhow::Result<Option<Vec<filehash::IndexRecord>>> = if use_filehash {
-            filehash::read(root)
-        } else {
-            Ok(None)
-        };
-        match index_result {
-            Ok(Some(records)) if records.is_empty() => {
-                eprintln!(
-                    "{} 的 filehash.db 没有 active 记录，回退到递归扫描",
-                    root.display()
-                );
-                state.set_scan_status(|s| {
-                    s.message = format!("filehash.db 为空，回退递归扫描：{}", root.display());
-                });
-            }
-            Ok(Some(records)) => {
-                external_roots.push(root.clone());
-                let mut imported = 0usize;
-                for record in records {
-                    if is_cancelled(state) {
-                        return Ok(finish_cancelled_scan(state, scan_started));
-                    }
-                    let Some(path) = external_file_path(
-                        &cfg,
-                        base,
-                        root,
-                        favorite_root.as_deref(),
-                        &record.rel_path,
-                    ) else {
-                        continue;
-                    };
-                    let ext = util::extension_lower(&path);
-                    let meta = IndexedMeta::from_record(&record);
-                    if scan_options.photos && util::is_image_ext(&ext) {
-                        files.push((path, "image", Some(meta)));
-                        imported += 1;
-                    } else if scan_options.photos && util::is_video_ext(&ext) {
-                        files.push((path, "video", Some(meta)));
-                        imported += 1;
-                    } else if scan_options.archives && util::is_archive_ext(&ext) {
-                        archive_files.push((path, Some(meta)));
-                        imported += 1;
-                    }
-                }
-                state.set_scan_status(|s| {
-                    s.message = format!(
-                        "{}：从 filehash.db 读取 {} 个文件",
-                        util::path_string(root),
-                        imported
-                    );
-                });
-                continue;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                eprintln!(
-                    "读取 {} 的 filehash.db 失败，回退到递归扫描: {err:#}",
-                    root.display()
-                );
-                state.set_scan_status(|s| {
-                    s.message = format!("filehash.db 不可用，回退递归扫描：{}", root.display());
-                });
-            }
-        }
 
         let walker = WalkDir::new(root).follow_links(false).into_iter();
         for entry in walker.filter_entry(|e| {
@@ -935,11 +825,11 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             }
             let ext = util::extension_lower(entry.path());
             if scan_options.photos && util::is_image_ext(&ext) {
-                files.push((entry.path().to_path_buf(), "image", None));
+                files.push((entry.path().to_path_buf(), "image"));
             } else if scan_options.photos && util::is_video_ext(&ext) {
-                files.push((entry.path().to_path_buf(), "video", None));
+                files.push((entry.path().to_path_buf(), "video"));
             } else if scan_options.archives && util::is_archive_ext(&ext) {
-                archive_files.push((entry.path().to_path_buf(), None));
+                archive_files.push(entry.path().to_path_buf());
             }
         }
     }
@@ -977,8 +867,8 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     }
     let collect_ms = scan_started.elapsed().as_millis() as u64;
     let total = files.len() + favorite_files.len() + archive_files.len();
-    let images = files.iter().filter(|(_, kind, _)| *kind == "image").count();
-    let videos = files.iter().filter(|(_, kind, _)| *kind == "video").count();
+    let images = files.iter().filter(|(_, kind)| *kind == "image").count();
+    let videos = files.iter().filter(|(_, kind)| *kind == "video").count();
     let image_total = images + favorite_files.iter().filter(|(_, kind)| *kind == "image").count();
     let video_total = videos + favorite_files.iter().filter(|(_, kind)| *kind == "video").count();
     // 原图浏览模式只跳过图片缩略图；视频封面是视频卡片正常浏览所必需的，
@@ -1051,12 +941,11 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     // 顺序模式（默认 1）与旧版本行为一致；多线程时每个文件独立完成
     // 索引和缩略图校验，不会改变单个文件的处理顺序语义。
     let mut jobs: Vec<MediaJob> = Vec::with_capacity(files.len() + favorite_files.len());
-    for (path, kind, indexed) in &files {
+    for (path, kind) in &files {
         seen_media.insert(util::path_string(path));
         jobs.push(MediaJob {
             path: path.clone(),
             kind,
-            indexed: indexed.clone(),
             source: "library",
             thumb: *kind == "video" || cfg.gallery_image_mode != "original",
         });
@@ -1066,7 +955,6 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         jobs.push(MediaJob {
             path: path.clone(),
             kind,
-            indexed: None,
             source: "favorite",
             thumb: *kind == "video" || cfg.gallery_image_mode != "original",
         });
@@ -1083,31 +971,26 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     }
 
     let archive_started = Instant::now();
-    for (path, indexed) in &archive_files {
+    for path in &archive_files {
         if is_cancelled(state) {
             return Ok(finish_cancelled_scan(state, scan_started));
         }
         let path_str = util::path_string(path);
         seen_archives.insert(path_str.clone());
-        let (size, mtime) = if let Some(meta) = indexed {
-            (meta.size, meta.mtime)
-        } else {
-            let Ok(meta) = fs::metadata(path) else {
-                state.set_scan_status(|s| {
-                    s.errors += 1;
-                    s.done += 1;
-                });
-                continue;
-            };
-            let size = meta.len() as i64;
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            (size, mtime)
+        let Ok(meta) = fs::metadata(path) else {
+            state.set_scan_status(|s| {
+                s.errors += 1;
+                s.done += 1;
+            });
+            continue;
         };
+        let size = meta.len() as i64;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
         let name = util::file_name(path);
         let fingerprint = util::sha256_hex(&format!("{}|{}|{}", path_str, size, mtime));
         let changed = existing_archives
@@ -1219,15 +1102,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         }
         let p = Path::new(&path);
         let in_roots = cleanup_roots.iter().any(|r| p.starts_with(r));
-        let in_external_index_root = external_roots
-            .iter()
-            .any(|root| is_same_or_child(p, root));
         if in_roots || (requested.is_none() && !p.exists()) {
-            // 外部索引可能只收录部分压缩包；仍存在且该目录仍启用压缩包扫描时，
-            // 不主动删除旧记录，避免“兼容索引”误删图库里的其他压缩包。
-            if in_external_index_root && cfg.scan_options_for_scope(p).archives && p.exists() {
-                continue;
-            }
             if let Some(archive) = state.db.archive_by_id(id) {
                 let _ = crate::archive_cache::drop_archive_cache(state, &archive);
             }
@@ -1243,11 +1118,6 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     state.db.set_meta("scan_done", "1")?;
     state.refresh_scan_counts();
     let cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
-    let external_note = if external_roots.is_empty() {
-        String::new()
-    } else {
-        format!("；{} 个目录使用 filehash.db", external_roots.len())
-    };
     let (thumb_total, thumb_done, thumb_errors, thumb_skipped) = state
         .scan
         .lock()
@@ -1278,114 +1148,11 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         s.finished_at = Some(util::now_local_string());
         s.current.clear();
         s.message = format!(
-            "完成：新增 {}，更新 {}，未变 {}，移除 {}，错误 {}{}{}",
-            s.added, s.updated, s.skipped, s.removed, s.errors, thumb_note, external_note
+            "完成：新增 {}，更新 {}，未变 {}，移除 {}，错误 {}{}",
+            s.added, s.updated, s.skipped, s.removed, s.errors, thumb_note
         );
     });
     Ok(ScanOutcome::Completed)
-}
-
-fn platform_path(path: PathBuf) -> PathBuf {
-    PathBuf::from(
-        path.to_string_lossy()
-            .replace('\\', "/")
-            .replace('/', &std::path::MAIN_SEPARATOR.to_string()),
-    )
-}
-
-fn external_file_path(
-    cfg: &crate::config::Config,
-    base: &Path,
-    root: &Path,
-    favorite_root: Option<&Path>,
-    rel_path: &str,
-) -> Option<PathBuf> {
-    let normalized = rel_path.trim().replace('\\', "/");
-    if normalized.is_empty() {
-        return None;
-    }
-    let rel = PathBuf::from(&normalized);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return None;
-    }
-    let path = platform_path(root.join(&rel));
-    if !path.is_file()
-        || favorite_root.is_some_and(|favorite| is_same_or_child(&path, favorite))
-        || cfg.is_under_excluded(base, &path)
-    {
-        return None;
-    }
-    if let Some(parent) = rel.parent() {
-        for component in parent.components() {
-            if let Component::Normal(name) = component {
-                if util::is_hidden_dir(&name.to_string_lossy()) {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(path)
-}
-
-fn import_indexed_media(
-    state: &AppState,
-    path: &Path,
-    kind: &str,
-    source: &str,
-    indexed: &IndexedMeta,
-) -> anyhow::Result<ProcessOutcome> {
-    let path_str = util::path_string(path);
-    // 走 filehash 索引时也要补创建时间：索引里只有修改时间，缺失时用它兜底。
-    let created_at = fs::metadata(path)
-        .ok()
-        .map(|meta| file_created(&meta, indexed.mtime))
-        .unwrap_or(indexed.mtime);
-    let existing = state.db.existing_fingerprint(&path_str);
-    if let Some((old_size, old_mtime, _, old_thumb, old_source)) = &existing {
-        if *old_size == indexed.size
-            && *old_mtime == indexed.mtime
-            && !old_thumb.is_empty()
-            && old_source == source
-        {
-            state.db.ensure_media_created_at(&path_str, created_at)?;
-            return Ok(ProcessOutcome::Unchanged);
-        }
-    }
-
-    let name = state
-        .db
-        .media_name_alias(&path_str)
-        .unwrap_or_else(|| util::file_name(path));
-    let thumb_key = indexed
-        .sha256
-        .as_ref()
-        .map(|sha| format!("fh{sha}"))
-        .unwrap_or_else(|| media::thumb_key(&path_str, indexed.size, indexed.mtime_ns));
-    let item = MediaUpsert {
-        path: path_str,
-        source: source.to_string(),
-        name,
-        folder: util::folder_string(path),
-        kind: kind.to_string(),
-        size: indexed.size,
-        mtime: indexed.mtime,
-        mtime_ns: indexed.mtime_ns,
-        created_at,
-        width: 0,
-        height: 0,
-        duration: None,
-        thumb_key,
-    };
-    state.db.upsert_media(&item)?;
-    Ok(if existing.is_some() {
-        ProcessOutcome::Updated
-    } else {
-        ProcessOutcome::Added
-    })
 }
 
 fn is_same_or_child(child: &Path, parent: &Path) -> bool {
@@ -1651,21 +1418,4 @@ fn file_mtime(meta: &fs::Metadata) -> (i64, i64) {
 
 pub fn status(state: &AppState) -> ScanStatus {
     state.scan.lock().map(|s| s.clone()).unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::platform_path;
-    use std::path::{Path, PathBuf};
-
-    #[test]
-    fn platform_path_normalizes_filehash_separators() {
-        let path = platform_path(PathBuf::from("D:/相册/a/b.png"));
-        assert!(path.ends_with(Path::new("a").join("b.png")));
-        if std::path::MAIN_SEPARATOR == '/' {
-            assert!(path.to_string_lossy().contains('/'));
-        } else {
-            assert!(!path.to_string_lossy().contains('/'));
-        }
-    }
 }

@@ -389,7 +389,7 @@ onBeforeUnmount(() => {
             <div v-else class="archive-feature-fallback">
               <UIcon name="i-lucide-file-archive" />
             </div>
-            <span class="archive-ext">{{ (featuredArchive.name.split('.').pop() || 'zip').toUpperCase() }} · {{ featuredArchive.image_count }} 张</span>
+            <span class="archive-ext">{{ (featuredArchive.name.split('.').pop() || 'zip').toLowerCase() }} {{ formatCompactBytes(featuredArchive.size) }}</span>
             <span class="archive-feature-status">
               <UIcon name="i-lucide-hard-drive-download" />
               已缓存 · 最近打开

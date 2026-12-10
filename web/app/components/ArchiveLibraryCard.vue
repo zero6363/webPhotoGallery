@@ -35,6 +35,15 @@ const showSize = computed(() => props.showSize ?? cardDisplay.value.size)
 const showDimensions = computed(() => props.showDimensions ?? cardDisplay.value.dimensions)
 const showTime = computed(() => cardDisplay.value.time)
 
+const archiveExtension = computed(() =>
+  (props.archive.name.split('.').pop() || 'zip').toLowerCase()
+)
+const extBadge = computed(() =>
+  props.archive.size > 0
+    ? `${archiveExtension.value} ${formatCompactBytes(props.archive.size)}`
+    : archiveExtension.value
+)
+
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
 
@@ -89,7 +98,7 @@ const meta = computed(() => {
           <UIcon name="i-lucide-file-archive" class="archive-icon" />
           <span>{{ archive.cache_ready ? '预览不可用' : '打开后生成预览' }}</span>
         </div>
-        <span class="archive-ext">{{ (archive.name.split('.').pop() || 'zip').toUpperCase() }}</span>
+        <span class="archive-ext" :title="`${archiveExtension.toUpperCase()} · ${formatBytes(archive.size)}`">{{ extBadge }}</span>
         <span class="archive-status" :class="{ 'is-ready': archive.indexed }" :title="archive.indexed ? '已建立索引' : '未建立索引'">
           <UIcon :name="archive.indexed ? 'i-lucide-images' : archive.entry_count > 0 ? 'i-lucide-list' : 'i-lucide-clock'" />
           {{ countText }}

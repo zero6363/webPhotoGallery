@@ -207,6 +207,7 @@ struct SettingsView {
     sort_dir: String,
     gallery_image_mode: String,
     image_layout: String,
+    grid_gap: u32,
     slideshow_interval_ms: u32,
     slideshow_animation: String,
     thumb_size: u32,
@@ -254,6 +255,7 @@ struct SettingsUpdate {
     sort_dir: Option<String>,
     gallery_image_mode: Option<String>,
     image_layout: Option<String>,
+    grid_gap: Option<u32>,
     slideshow_interval_ms: Option<u32>,
     slideshow_animation: Option<String>,
     thumb_size: Option<u32>,
@@ -663,6 +665,7 @@ async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
         "sort_dir": cfg.sort_dir,
         "gallery_image_mode": cfg.gallery_image_mode,
         "image_layout": cfg.image_layout,
+        "grid_gap": cfg.grid_gap,
         "slideshow_interval_ms": cfg.slideshow_interval_ms,
         "slideshow_animation": cfg.slideshow_animation,
         "thumb_size": cfg.thumb_size,
@@ -2560,6 +2563,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         sort_dir: cfg.sort_dir,
         gallery_image_mode: cfg.gallery_image_mode,
         image_layout: cfg.image_layout,
+        grid_gap: cfg.grid_gap,
         slideshow_interval_ms: cfg.slideshow_interval_ms,
         slideshow_animation: cfg.slideshow_animation,
         thumb_size: cfg.thumb_size,
@@ -2845,6 +2849,10 @@ async fn put_settings(
         if matches!(value.as_str(), "masonry" | "crop" | "contain" | "justified") {
             cfg.image_layout = value;
         }
+    }
+    // 图片间距：上限 200px 防止误输入把布局撑坏；0 表示无间距。
+    if let Some(v) = payload.grid_gap {
+        cfg.grid_gap = v.min(200);
     }
     if let Some(v) = payload.slideshow_interval_ms {
         cfg.slideshow_interval_ms = v.clamp(300, 3_600_000);

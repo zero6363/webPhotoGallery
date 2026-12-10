@@ -6,6 +6,21 @@ export function formatBytes(bytes: number | null | undefined) {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
+/** 紧凑体积，供卡片角标使用，如 2.2g、844m、320k。 */
+export function formatCompactBytes(bytes: number | null | undefined) {
+  const n = Math.max(0, Number(bytes || 0))
+  if (n < 1024) return `${Math.round(n)}b`
+  if (n < 1024 * 1024) return `${Math.round(n / 1024)}k`
+  const trim = (value: number, digits: number) =>
+    value.toFixed(digits).replace(/\.0+$/, '')
+  if (n < 1024 * 1024 * 1024) {
+    const m = n / 1024 / 1024
+    return `${trim(m, m >= 100 ? 0 : 1)}m`
+  }
+  const g = n / 1024 / 1024 / 1024
+  return `${trim(g, g >= 100 ? 0 : 1)}g`
+}
+
 export function parseLocalDate(value: string | null | undefined): Date | null {
   if (!value) return null
   const d = new Date(value)

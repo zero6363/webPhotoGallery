@@ -108,10 +108,13 @@ watch(
     refreshSummary()
   }
 )
+const { clientConfig } = useGallery()
+const gridGapStyle = computed(() => ({ '--grid-gap': `${clientConfig.value.grid_gap ?? 8}px` }))
+
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :style="gridGapStyle">
     <a class="skip-link" href="#main-content">跳到主要内容</a>
 
     <header class="topbar">

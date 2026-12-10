@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { buildJustifiedRows, JUSTIFIED_GAP } from '~/utils/justifiedLayout'
+import { buildJustifiedRows } from '~/utils/justifiedLayout'
+
+const { clientConfig } = useGallery()
 
 const props = withDefaults(
   defineProps<{
@@ -9,7 +11,7 @@ const props = withDefaults(
   }>(),
   {
     columns: 5,
-    gap: JUSTIFIED_GAP
+    gap: 8
   }
 )
 
@@ -27,7 +29,12 @@ function measure() {
 }
 
 const rows = computed(() =>
-  buildJustifiedRows(props.ratios, availableWidth.value, props.columns, props.gap)
+  buildJustifiedRows(
+    props.ratios,
+    availableWidth.value,
+    props.columns,
+    clientConfig.value.grid_gap ?? props.gap
+  )
 )
 
 onMounted(() => {

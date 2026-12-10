@@ -3,7 +3,6 @@ pub mod archive_cache;
 pub mod auth;
 pub mod config;
 pub mod db;
-pub mod filehash;
 #[cfg(windows)]
 pub mod heic;
 pub mod media;

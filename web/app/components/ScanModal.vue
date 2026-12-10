@@ -205,7 +205,7 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <UButton v-if="!scanBusy" color="primary" variant="solid" class="scan-action" @click="start()">
             {{ finished || cancelled ? '重新扫描全库' : '开始扫描' }}
           </UButton>
-          <UButton color="neutral" variant="ghost" class="scan-action" @click="open = false">关闭</UButton>
+          <UButton color="neutral" variant="ghost" class="scan-action scan-close" @click="open = false">关闭</UButton>
         </div>
       </div>
     </template>

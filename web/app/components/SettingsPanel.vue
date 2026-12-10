@@ -58,6 +58,7 @@ interface Settings {
   sort_dir: string
   gallery_image_mode: string
   image_layout: string
+  grid_gap: number
   slideshow_interval_ms: number
   slideshow_animation: string
   thumb_size: number
@@ -630,6 +631,7 @@ const form = reactive({
   sort_dir: 'desc',
   gallery_image_mode: 'thumb',
   image_layout: 'masonry',
+  grid_gap: 8,
   slideshow_interval_ms: 3000,
   slideshow_animation: 'fade',
   thumb_size: 1024,
@@ -674,6 +676,11 @@ function normalizeSlideshowInterval() {
     ? Math.min(3_600_000, Math.max(300, Math.round(value)))
     : 3000
 }
+function normalizeGridGap() {
+  const n = Math.round(Number(form.grid_gap) || 0)
+  form.grid_gap = Math.max(0, Math.min(200, n))
+}
+
 
 async function load() {
   loading.value = true
@@ -694,6 +701,7 @@ async function load() {
       image_layout: ['crop', 'contain', 'masonry', 'justified'].includes(data.image_layout)
         ? data.image_layout
         : 'masonry',
+      grid_gap: Math.max(0, Math.min(200, Math.round(Number(data.grid_gap) ?? 8))),
       slideshow_interval_ms: Math.max(300, Number(data.slideshow_interval_ms) || 3000),
       slideshow_animation: ['none', 'fade'].includes(data.slideshow_animation)
         ? data.slideshow_animation
@@ -1041,6 +1049,7 @@ async function save(): Promise<boolean> {
     sort_dir: form.sort_dir,
     gallery_image_mode: form.gallery_image_mode,
     image_layout: form.image_layout,
+    grid_gap: Math.max(0, Math.min(200, Math.round(Number(form.grid_gap) || 0))),
     slideshow_interval_ms: Math.max(300, Math.round(Number(form.slideshow_interval_ms) || 3000)),
     slideshow_animation: form.slideshow_animation,
     thumb_size: Number(form.thumb_size),
@@ -1103,6 +1112,7 @@ async function save(): Promise<boolean> {
       image_layout: ['crop', 'contain', 'masonry', 'justified'].includes(result.settings.image_layout)
         ? result.settings.image_layout
         : 'masonry',
+      grid_gap: Math.max(0, Math.min(200, Math.round(Number(result.settings.grid_gap) ?? 8))),
       slideshow_interval_ms: Math.max(
         300,
         Number(result.settings.slideshow_interval_ms) || 3000
@@ -1628,6 +1638,20 @@ onBeforeUnmount(() => {
                 <option value="justified">等比网格</option>
               </select>
               <small>瀑布流保留每张图的原始比例；固定宽高会统一卡片高度，裁剪填满会截掉边缘，完整显示会补全空白；等比网格按行填满并保留原图比例，横竖混排时行高会略有变化。</small>
+            </label>
+            <label class="field">
+              <span>图片间距</span>
+              <input
+                v-model.number="form.grid_gap"
+                type="number"
+                min="0"
+                max="200"
+                step="1"
+                class="field-input"
+                aria-label="图片间距（像素）"
+                @blur="normalizeGridGap"
+              />
+              <small>图片之间的间距，单位像素，范围 0-200。填 0 时图片紧挨、无边框间距。</small>
             </label>
             <label class="field">
               <span>幻灯片切换间隔</span>
