@@ -1093,9 +1093,10 @@ html.light .back-to-top:hover {
 }
 
 .favorites-grid .photo-grid .photo-card {
-  max-width: 380px;
-  margin-left: auto;
-  margin-right: auto;
+  /* 严格按列数展示：不再限宽居中，否则列数越多卡片越窄、看起来没按设置排。 */
+  max-width: none;
+  margin-left: 0;
+  margin-right: 0;
 }
 
 .photo-card {
@@ -10383,6 +10384,33 @@ html.light .reader-cachebar {
 
 /* ---------- image list layout preference ---------- */
 
+.favorites-grid .photo-grid.is-justified-fallback,
+.archive-photo-grid .photo-grid.is-justified-fallback,
+.photo-grid.is-justified-fallback {
+  /* 条目少于列数时，等比网格会放大填满整行；这里改成严格等宽列。 */
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 5), minmax(0, 1fr));
+  column-count: unset;
+  column-gap: 0;
+  gap: 8px;
+  align-items: start;
+}
+
+.photo-grid.is-justified-fallback .photo-card {
+  width: auto;
+  max-width: none;
+  margin: 0;
+}
+
+.photo-grid.is-justified-fallback .photo-frame {
+  aspect-ratio: 4 / 3;
+  height: auto;
+}
+
+.photo-grid.is-justified-fallback .photo-img {
+  object-fit: contain;
+}
+
 .photo-grid.is-layout-crop,
 .photo-grid.is-layout-contain {
   display: grid;
@@ -10636,13 +10664,14 @@ html.light .reader-cache-track {
 }
 
 .favorites-grid.is-sparse .photo-grid {
-  width: min(100%, calc(var(--cols, 1) * 380px + (var(--cols, 1) - 1) * 10px));
-  margin-inline: auto;
+  /* 条目少也保持用户选择的列数，不再整体收窄居中。 */
+  width: 100%;
+  margin-inline: 0;
 }
 
 /* 等比网格内部还有一层 .justified-grid，不能再按列拆外层，否则整块会被塞进第一列。 */
-.favorites-grid.is-sparse .photo-grid.is-layout-justified,
-.archive-photo-grid.is-sparse .photo-grid.is-layout-justified {
+.favorites-grid.is-sparse .photo-grid.is-layout-justified:not(.is-justified-fallback),
+.archive-photo-grid.is-sparse .photo-grid.is-layout-justified:not(.is-justified-fallback) {
   display: block;
 }
 
@@ -13212,3 +13241,60 @@ html.light .client-service-card {
     font-size: 11.5px;
   }
 }
+
+/* 压缩包列表卡片：状态/数量/时间全部做成封面角标，body 只留文件名/大小/尺寸 */
+.archive-status {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel-solid) 80%, transparent);
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(6px);
+}
+.archive-status svg { font-size: 10px; }
+.archive-status.is-ready {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.archive-cover-badges {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  z-index: 2;
+}
+.archive-cache,
+.archive-count,
+.archive-date {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--panel-solid) 80%, transparent);
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  letter-spacing: 0.02em;
+  backdrop-filter: blur(6px);
+}
+.archive-cache svg,
+.archive-count svg { font-size: 10px; }
+.archive-date { margin-left: auto; }
+.archive-count { color: var(--muted); }

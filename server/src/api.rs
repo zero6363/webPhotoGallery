@@ -235,6 +235,7 @@ struct SettingsView {
     lightbox_show_file_size: bool,
     lightbox_show_dimensions: bool,
     lightbox_show_taken_at: bool,
+    lightbox_show_created_at: bool,
     lightbox_show_folder: bool,
     version: &'static str,
 }
@@ -278,6 +279,7 @@ struct SettingsUpdate {
     lightbox_show_file_size: Option<bool>,
     lightbox_show_dimensions: Option<bool>,
     lightbox_show_taken_at: Option<bool>,
+    lightbox_show_created_at: Option<bool>,
     lightbox_show_folder: Option<bool>,
 }
 
@@ -679,13 +681,16 @@ async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
         "lightbox_show_file_size": cfg.lightbox_show_file_size,
         "lightbox_show_dimensions": cfg.lightbox_show_dimensions,
         "lightbox_show_taken_at": cfg.lightbox_show_taken_at,
+        "lightbox_show_created_at": cfg.lightbox_show_created_at,
         "lightbox_show_folder": cfg.lightbox_show_folder,
         "version": state.version,
     }))
 }
 
+/// 时间线、年月筛选和日期筛选统一使用文件修改时间。
+/// 拍摄时间（EXIF）已下线，时间维度只剩创建时间与修改时间。
 fn timeline_timestamp_expr() -> &'static str {
-    "COALESCE(NULLIF(taken_at, ''), replace(datetime(mtime, 'unixepoch', 'localtime'), ' ', 'T'))"
+    "replace(datetime(mtime, 'unixepoch', 'localtime'), ' ', 'T')"
 }
 
 fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
@@ -743,11 +748,11 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
         params.push(SqlValue::Text(format!("%{}%", util::escape_like(search))));
     }
     if let Some(ym) = q.ym.as_deref().filter(|s| !s.is_empty()) {
-        clauses.push("substr(taken_at, 1, 7) = ?".into());
+        clauses.push(format!("substr({timeline_ts}, 1, 7) = ?"));
         params.push(SqlValue::Text(ym.to_string()));
     }
     if let Some(date) = q.date.as_deref().filter(|s| !s.is_empty()) {
-        clauses.push("substr(taken_at, 1, 10) = ?".into());
+        clauses.push(format!("substr({timeline_ts}, 1, 10) = ?"));
         params.push(SqlValue::Text(date.to_string()));
     }
     if let Some(from) = q.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -797,7 +802,9 @@ fn photo_order(q: &PhotosQuery) -> String {
     let col = match q.sort.as_deref().unwrap_or("mtime") {
         "name" => "name COLLATE NOCASE",
         "size" => "size",
-        "taken_at" => timeline_timestamp_expr(),
+        "created_at" => "created_at",
+        // 旧前端仍可能传 taken_at，统一回落到修改时间。
+        "taken_at" => "mtime",
         _ => "mtime",
     };
     format!("{} {}, id DESC", col, dir)
@@ -819,7 +826,7 @@ async fn photos(
         |r| r.get(0),
     )?;
     let sql = format!(
-        "SELECT id, name, folder, kind, is_live, width, height, size, mtime, taken_at, duration, COALESCE(thumb_key,''),
+        "SELECT id, name, folder, kind, is_live, width, height, size, mtime, created_at, duration, COALESCE(thumb_key,''),
                 (media.source = 'favorite' OR EXISTS (SELECT 1 FROM collection_items ci
                         JOIN collections c ON c.id = ci.collection_id
                         WHERE c.kind = 'favorite'
@@ -843,7 +850,7 @@ async fn photos(
             height: r.get::<_, i64>(6)? as u32,
             size: r.get(7)?,
             mtime: r.get(8)?,
-            taken_at: r.get(9)?,
+            created_at: r.get(9)?,
             duration: r.get(10)?,
             thumb_key: r.get(11)?,
             is_favorite: r.get::<_, i64>(12)? != 0,
@@ -1129,8 +1136,10 @@ fn is_child_or_same(child: &str, parent: &str) -> bool {
 async fn months(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
     let conn = state.db.conn();
     let mut stmt = conn.prepare(
-        "SELECT substr(taken_at,1,7) AS ym, COUNT(*) FROM media
-         WHERE source='library' AND missing = 0 AND taken_at IS NOT NULL AND taken_at <> ''
+        "SELECT substr(replace(datetime(mtime, 'unixepoch', 'localtime'), ' ', 'T'), 1, 7) AS ym,
+                COUNT(*)
+         FROM media
+         WHERE source='library' AND missing = 0 AND mtime > 0
          GROUP BY ym ORDER BY ym DESC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -1400,7 +1409,6 @@ async fn archive_detail(
                 "is_image": entry.is_image,
                 "width": entry.width,
                 "height": entry.height,
-                "taken_at": entry.taken_at,
                 "mtime": entry.mtime,
                 "is_favorite": favorite_indices.contains(&entry.index),
             })
@@ -1470,7 +1478,6 @@ async fn archive_entries_page(
                 "is_image": entry.is_image,
                 "width": entry.width,
                 "height": entry.height,
-                "taken_at": entry.taken_at,
                 "mtime": entry.mtime,
                 "is_favorite": favorite_indices.contains(&entry.index),
             })
@@ -2584,6 +2591,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         lightbox_show_file_size: cfg.lightbox_show_file_size,
         lightbox_show_dimensions: cfg.lightbox_show_dimensions,
         lightbox_show_taken_at: cfg.lightbox_show_taken_at,
+        lightbox_show_created_at: cfg.lightbox_show_created_at,
         lightbox_show_folder: cfg.lightbox_show_folder,
         version: state.version,
     }
@@ -2813,8 +2821,11 @@ async fn put_settings(
     }
     if let Some(v) = payload.sort_key {
         let value = v.trim().to_ascii_lowercase();
-        if matches!(value.as_str(), "mtime" | "taken_at" | "name" | "size") {
+        if matches!(value.as_str(), "mtime" | "created_at" | "name" | "size") {
             cfg.sort_key = value;
+        } else if value == "taken_at" {
+            // 旧配置里的拍摄时间排序统一回落到修改时间。
+            cfg.sort_key = "mtime".into();
         }
     }
     if let Some(v) = payload.sort_dir {
@@ -2927,6 +2938,9 @@ async fn put_settings(
     }
     if let Some(v) = payload.lightbox_show_taken_at {
         cfg.lightbox_show_taken_at = v;
+    }
+    if let Some(v) = payload.lightbox_show_created_at {
+        cfg.lightbox_show_created_at = v;
     }
     if let Some(v) = payload.lightbox_show_folder {
         cfg.lightbox_show_folder = v;

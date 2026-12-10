@@ -56,13 +56,8 @@ const lightboxIndex = ref(0)
 const resumeAt = ref<number | null>(null)
 const suspendAutoLoad = ref(true)
 
+// 与其他四个列表一致：1-16 列都由用户决定，不再按视口偷偷降级。
 const maxColumns = 16
-const viewportWidth = ref(import.meta.client ? window.innerWidth : 1440)
-const responsiveMaxColumns = computed(() => {
-  if (viewportWidth.value < 640) return 2
-  if (viewportWidth.value < 900) return 3
-  return maxColumns
-})
 const displayColumns = computed(() => Math.min(columns.value, maxColumns))
 const readerSortItems = [
   { value: 'mtime', label: '按修改时间' },
@@ -75,11 +70,7 @@ function closeDetailMenu() {
 }
 
 const effectiveColumns = computed(() =>
-  Math.min(
-    displayColumns.value,
-    responsiveMaxColumns.value,
-    Math.max(1, totalEntries.value)
-  )
+  Math.min(displayColumns.value, Math.max(1, totalEntries.value))
 )
 const sparseGrid = computed(() => totalEntries.value > 0 && totalEntries.value < displayColumns.value)
 const pageRatioOverrides = ref<Record<number, number>>({})
@@ -456,14 +447,9 @@ async function navigateArchiveLightbox(delta: number) {
   }
 }
 
-function syncViewportWidth() {
-  viewportWidth.value = window.innerWidth
-}
-
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
   mainEl.value?.scrollTo({ top: 0 })
-  if (import.meta.client) window.addEventListener('resize', syncViewportWidth)
   try {
     await gallery.ensureConfig()
     await load()
@@ -485,7 +471,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stopCachePoll()
   if (searchTimer) clearTimeout(searchTimer)
-  if (import.meta.client) window.removeEventListener('resize', syncViewportWidth)
 })
 </script>
 
@@ -673,7 +658,7 @@ onBeforeUnmount(() => {
             :sort-options="readerSortItems"
             search-label="搜索包内文件名"
             placeholder="搜索包内文件名"
-            :max-columns="responsiveMaxColumns"
+            :max-columns="maxColumns"
             :column-title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'"
             @update:search="readerSearch = $event"
             @update:columns="columns = $event"
@@ -738,7 +723,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="archive-infinite-foot" aria-live="polite">
-          <span v-if="hasMore">继续下滑加载下一页 · 第 {{ page }} / {{ pageCount }} 页</span>
+          <span v-if="hasMore">下滑或点击加载下一页 · 第 {{ page }} / {{ pageCount }} 页</span>
           <span v-else>共 {{ totalEntries }} 张 · 已加载 {{ pageEntries.length }} 张</span>
         </div>
       </section>

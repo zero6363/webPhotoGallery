@@ -1339,6 +1339,11 @@ fn import_indexed_media(
     indexed: &IndexedMeta,
 ) -> anyhow::Result<ProcessOutcome> {
     let path_str = util::path_string(path);
+    // 走 filehash 索引时也要补创建时间：索引里只有修改时间，缺失时用它兜底。
+    let created_at = fs::metadata(path)
+        .ok()
+        .map(|meta| file_created(&meta, indexed.mtime))
+        .unwrap_or(indexed.mtime);
     let existing = state.db.existing_fingerprint(&path_str);
     if let Some((old_size, old_mtime, _, old_thumb, old_source)) = &existing {
         if *old_size == indexed.size
@@ -1346,6 +1351,7 @@ fn import_indexed_media(
             && !old_thumb.is_empty()
             && old_source == source
         {
+            state.db.ensure_media_created_at(&path_str, created_at)?;
             return Ok(ProcessOutcome::Unchanged);
         }
     }
@@ -1368,9 +1374,7 @@ fn import_indexed_media(
         size: indexed.size,
         mtime: indexed.mtime,
         mtime_ns: indexed.mtime_ns,
-        // 外部库只有文件修改时间，没有 EXIF/媒体元数据；不把 mtime
-        // 伪装成拍摄时间，避免详情页显示错误的日期。
-        taken_at: None,
+        created_at,
         width: 0,
         height: 0,
         duration: None,
@@ -1512,7 +1516,6 @@ pub(crate) fn index_zip(state: &AppState, archive_id: i64, path: &Path) -> anyho
             is_image,
             width: 0,
             height: 0,
-            taken_at: None,
             mtime: entry.mtime,
         });
     }
@@ -1551,6 +1554,7 @@ fn process_media_timed(
     let meta = fs::metadata(path)?;
     let size = meta.len() as i64;
     let (mtime, mtime_ns) = file_mtime(&meta);
+    let created_at = file_created(&meta, mtime);
     let path_str = util::path_string(path);
     let existing = state.db.existing_fingerprint(&path_str);
     if let Some((old_size, old_mtime, old_mtime_ns, thumb, old_source)) = &existing {
@@ -1560,15 +1564,17 @@ fn process_media_timed(
             && !thumb.is_empty()
             && old_source == source
         {
+            // 内容没变，但创建时间可能不同（旧库回填的是修改时间），补写一次。
+            state.db.ensure_media_created_at(&path_str, created_at)?;
             return Ok((ProcessOutcome::Unchanged, 0));
         }
     }
 
     let probe_started = Instant::now();
     let probe = if kind == "video" {
-        media::probe_video(path, mtime, state.ffmpeg_path().as_deref())
+        media::probe_video(path, state.ffmpeg_path().as_deref())
     } else {
-        media::probe_image(path, mtime)
+        media::probe_image(path)
     };
     let probe_ms = probe_started.elapsed().as_millis() as u64;
     // 旧库第一次扫描只回填 mtime_ns，继续复用旧缓存键，避免全库重新生成缩略图。
@@ -1593,7 +1599,7 @@ fn process_media_timed(
         size,
         mtime,
         mtime_ns,
-        taken_at: probe.taken_at,
+        created_at,
         width: probe.width,
         height: probe.height,
         duration: probe.duration,
@@ -1618,6 +1624,16 @@ pub(crate) fn index_media_file(
     source: &str,
 ) -> anyhow::Result<()> {
     process_media(state, path, kind, source).map(|_| ())
+}
+
+/// 文件创建时间；某些文件系统或跨盘拷贝会缺失，缺失时回退修改时间。
+fn file_created(meta: &fs::Metadata, fallback: i64) -> i64 {
+    meta.created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .filter(|secs| *secs > 0)
+        .unwrap_or(fallback)
 }
 
 fn file_mtime(meta: &fs::Metadata) -> (i64, i64) {

@@ -33,7 +33,7 @@ function onImageLoad(event: Event) {
 const showName = computed(() => cardDisplay.value.name)
 const showSize = computed(() => cardDisplay.value.size)
 const showDimensions = computed(() => cardDisplay.value.dimensions)
-const showTakenAt = computed(() => cardDisplay.value.takenAt)
+const showTime = computed(() => cardDisplay.value.time)
 const showFolder = computed(() => cardDisplay.value.folder)
 
 // 视频仍使用缩略图；图片在“原图模式”下直接请求原文件，
@@ -48,10 +48,9 @@ const imageSrc = computed(() => {
   return gallery.thumbUrl(props.item)
 })
 
-const takenText = computed(() =>
-  formatDateTime(
-    props.item.taken_at || new Date((props.item.mtime || 0) * 1000).toISOString()
-  )
+// 拍摄时间已下线，卡片统一显示文件修改时间。
+const timeText = computed(() =>
+  formatDateTime(new Date((props.item.mtime || 0) * 1000).toISOString())
 )
 const folderText = computed(() => {
   const parts = (props.item.folder || '').split(/[\\/]+/).filter(Boolean)
@@ -63,7 +62,7 @@ const meta = computed(() => {
   if (showDimensions.value && props.item.width && props.item.height) {
     bits.push(`${props.item.width}×${props.item.height}`)
   }
-  if (showTakenAt.value && (props.item.taken_at || props.item.mtime)) bits.push(takenText.value)
+  if (showTime.value && props.item.mtime) bits.push(timeText.value)
   if (showFolder.value && folderText.value) bits.push(folderText.value)
   return bits.join(' · ')
 })

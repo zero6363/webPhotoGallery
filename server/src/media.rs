@@ -1,6 +1,5 @@
-use crate::util::{format_unix, sha256_hex};
+use crate::util::sha256_hex;
 use anyhow::Result;
-use chrono::NaiveDateTime;
 use exif::{In, Reader, Tag};
 use std::fs::File;
 use std::io::BufReader;
@@ -10,7 +9,6 @@ use std::path::Path;
 pub struct Probe {
     pub width: u32,
     pub height: u32,
-    pub taken_at: Option<String>,
     pub duration: Option<f64>,
     pub orientation: u8,
 }
@@ -19,12 +17,9 @@ pub fn thumb_key(path: &str, size: i64, mtime_ns: i64) -> String {
     sha256_hex(&format!("m2|{}|{}|{}", path, size, mtime_ns))
 }
 
-pub fn probe_image(path: &Path, mtime: i64) -> Probe {
-    let fallback = format_unix(mtime);
-    let mut probe = Probe {
-        taken_at: Some(fallback.clone()),
-        ..Default::default()
-    };
+/// 只读取尺寸与方向。拍摄时间不再解析：列表统一使用文件创建时间和修改时间。
+pub fn probe_image(path: &Path) -> Probe {
+    let mut probe = Probe::default();
     if let Ok(reader) = image::ImageReader::open(path) {
         if let Ok(reader) = reader.with_guessed_format() {
             if let Ok((w, h)) = reader.into_dimensions() {
@@ -43,22 +38,11 @@ pub fn probe_image(path: &Path, mtime: i64) -> Probe {
     if let Ok(file) = File::open(path) {
         let mut buf = BufReader::new(file);
         if let Ok(exif) = Reader::new().read_from_container(&mut buf) {
-            for field in exif.fields() {
-                if field.tag == Tag::Orientation {
-                    if let Some(v) = field.value.get_uint(0) {
-                        probe.orientation = v as u8;
-                    }
-                }
-                if probe.taken_at.as_deref() == Some(fallback.as_str())
-                    && matches!(
-                        field.tag,
-                        Tag::DateTimeOriginal | Tag::DateTimeDigitized | Tag::DateTime
-                    )
-                {
-                    if let Some(parsed) = parse_exif_datetime(&field.display_value().to_string()) {
-                        probe.taken_at = Some(parsed);
-                    }
-                }
+            if let Some(v) = exif
+                .get_field(Tag::Orientation, In::PRIMARY)
+                .and_then(|f| f.value.get_uint(0))
+            {
+                probe.orientation = v as u8;
             }
         }
     }
@@ -74,22 +58,8 @@ pub fn orientation(path: &Path) -> Option<u8> {
         .map(|v| v as u8)
 }
 
-fn parse_exif_datetime(raw: &str) -> Option<String> {
-    let raw = raw.trim().trim_matches('\0').trim();
-    if raw.len() < 19 {
-        return None;
-    }
-    let raw = &raw[..19];
-    NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
-        .ok()
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
-}
-
-pub fn probe_video(path: &Path, mtime: i64, ffmpeg: Option<&Path>) -> Probe {
-    let mut probe = Probe {
-        taken_at: Some(format_unix(mtime)),
-        ..Default::default()
-    };
+pub fn probe_video(path: &Path, ffmpeg: Option<&Path>) -> Probe {
+    let mut probe = Probe::default();
     let Some(ffmpeg) = ffmpeg else {
         return probe;
     };

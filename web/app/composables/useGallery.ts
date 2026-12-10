@@ -8,7 +8,8 @@ export interface PhotoItem {
   height: number
   size: number
   mtime: number
-  taken_at: string | null
+  /// 文件创建时间（Unix 秒）。拍摄时间已下线，时间维度只有创建与修改。
+  created_at: number
   duration: number | null
   thumb_key: string
   is_favorite: boolean
@@ -42,7 +43,10 @@ export interface ClientConfig {
   lightbox_show_file_name: boolean
   lightbox_show_file_size: boolean
   lightbox_show_dimensions: boolean
+  /// 列表卡片是否显示时间（修改时间）
   lightbox_show_taken_at: boolean
+  /// 灯箱详情是否显示修改时间 / 创建时间
+  lightbox_show_created_at: boolean
   lightbox_show_folder: boolean
   version: string
 }
@@ -131,24 +135,44 @@ export function useGallery() {
   const search = useState<string>('gallery.search', () => '')
   const sort = useState<string>('gallery.sort', () => 'mtime')
   const dir = useState<string>('gallery.dir', () => 'desc')
-  const items = useState<PhotoItem[]>('gallery.items', () => [])
-  const total = useState<number>('gallery.total', () => 0)
-  const loading = useState<boolean>('gallery.loading', () => true)
-  const hasMore = useState<boolean>('gallery.hasMore', () => false)
-  const page = useState<number>('gallery.page', () => 1)
-  const startPage = useState<number>('gallery.startPage', () => 1)
-  const columns = useState<number>('gallery.columns', () => initialColumns())
   const timelineExclude = useState<string[]>('gallery.timelineExclude', () => [])
   const timelineWindowTo = useState<string>('gallery.timelineWindowTo', () => '')
   const clientConfig = useState<ClientConfig>('app.clientConfig', () => ({ ...DEFAULT_CONFIG }))
   const configLoaded = useState<boolean>('app.clientConfig.loaded', () => false)
   const pageSize = computed(() => clientConfig.value.page_size || DEFAULT_CONFIG.page_size)
-  const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
-  let seq = 0
+  const columns = useListColumns('gallery.columns', initialColumns)
 
-  if (import.meta.client) {
-    watch(columns, (v) => localStorage.setItem('gallery.columns', String(v)))
-  }
+  // 分页骨架统一走 usePagedList，这里只描述“请求怎么发”。
+  const paged = usePagedList<PhotoItem>({
+    key: 'gallery',
+    pageSize,
+    initialLoading: true,
+    beforeLoad: () => ensureConfig(),
+    request: ({ offset, limit }) =>
+      api<{ items: PhotoItem[]; total: number; has_more: boolean }>('/api/photos', {
+        query: {
+          view: view.value,
+          mode: displayMode.value === 'timeline' ? 'timeline' : undefined,
+          folder: folder.value || undefined,
+          tree: treeMode.value ? 1 : 0,
+          search: search.value.trim() || undefined,
+          sort: sort.value,
+          dir: dir.value,
+          exclude:
+            displayMode.value === 'timeline' && timelineExclude.value.length
+              ? timelineExclude.value.join('|')
+              : undefined,
+          to:
+            displayMode.value === 'timeline' && timelineWindowTo.value
+              ? timelineWindowTo.value
+              : undefined,
+          offset,
+          limit
+        }
+      })
+  })
+  const { items, total, loading, hasMore, page, startPage, pageCount, load, reload, loadPage, loadMore } =
+    paged
 
   if (import.meta.client && !configSyncReady) {
     configSyncReady = true
@@ -190,7 +214,7 @@ export function useGallery() {
         clientConfig.value.slideshow_animation = DEFAULT_CONFIG.slideshow_animation
       }
       if (firstLoad) {
-        if (['mtime', 'taken_at', 'name', 'size'].includes(clientConfig.value.sort_key)) {
+        if (['mtime', 'created_at', 'name', 'size'].includes(clientConfig.value.sort_key)) {
           sort.value = clientConfig.value.sort_key
         }
         if (['asc', 'desc'].includes(clientConfig.value.sort_dir)) {
@@ -202,63 +226,6 @@ export function useGallery() {
       // 后端未启动时保留默认值，页面会显示空状态
     }
     return clientConfig.value
-  }
-
-  async function load(reset = true, limitOverride?: number) {
-    const my = ++seq
-    if (!reset && (!hasMore.value || loading.value)) return
-    loading.value = true
-    try {
-      await ensureConfig()
-      const limit = limitOverride ?? pageSize.value
-      // reset=true 按当前 page 取整页；翻页时直接请求目标页，不补前面页。
-      const offset = reset ? (page.value - 1) * pageSize.value : page.value * pageSize.value
-      const data = await api<{
-        items: PhotoItem[]
-        total: number
-        has_more: boolean
-      }>('/api/photos', {
-        query: {
-          view: view.value,
-          mode: displayMode.value === 'timeline' ? 'timeline' : undefined,
-          folder: folder.value || undefined,
-          tree: treeMode.value ? 1 : 0,
-          search: search.value.trim() || undefined,
-          sort: sort.value,
-          dir: dir.value,
-          exclude: displayMode.value === 'timeline' && timelineExclude.value.length
-            ? timelineExclude.value.join('|')
-            : undefined,
-          to: displayMode.value === 'timeline' && timelineWindowTo.value
-            ? timelineWindowTo.value
-            : undefined,
-          offset,
-          limit
-        }
-      })
-      if (my !== seq) return
-      if (reset) {
-        items.value = data.items
-        startPage.value = page.value
-      } else {
-        items.value.push(...data.items)
-        page.value += 1
-      }
-      total.value = data.total
-      hasMore.value = data.has_more
-    } finally {
-      if (my === seq) loading.value = false
-    }
-  }
-
-  async function reload() {
-    page.value = 1
-    await load(true)
-  }
-
-  async function loadPage(target: number) {
-    page.value = Math.min(Math.max(Math.trunc(target), 1), pageCount.value)
-    await load(true)
   }
 
   async function setDisplayMode(next: GalleryDisplayMode) {
@@ -320,11 +287,6 @@ export function useGallery() {
 
   async function refreshCurrentPage() {
     await load(true, Math.max(items.value.length, pageSize.value))
-  }
-
-  async function loadMore() {
-    if (!hasMore.value || loading.value) return
-    await load(false)
   }
 
   async function setView(next: GalleryView) {

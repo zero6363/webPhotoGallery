@@ -4,7 +4,6 @@ import type { ArchiveItem } from '~/composables/useArchiveGallery'
 useHead({ title: '压缩包图库 · 相屿' })
 
 const archives = useArchiveGallery()
-const api = useApi()
 const gallery = useGallery()
 const { imageLayout } = useImageLayout()
 const { columns, pageSize } = gallery
@@ -16,10 +15,6 @@ let archiveResizeObserver: ResizeObserver | null = null
 const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
 const { generation, openModal } = useScan()
 const bootError = ref('')
-const deleteTarget = ref<ArchiveItem | null>(null)
-const confirmDelete = ref(false)
-const deleting = ref(false)
-const deleteError = ref('')
 const coverFailed = ref<Record<number, boolean>>({})
 const coverRatios = ref<Record<number, number>>({})
 const coverLoaded = ref<Record<number, boolean>>({})
@@ -106,29 +101,6 @@ const featuredRemaining = computed(() => {
   return Math.max(0, archive.image_count - featuredStrip.value.length)
 })
 
-function requestDelete(archive: ArchiveItem) {
-  deleteTarget.value = archive
-  deleteError.value = ''
-  confirmDelete.value = true
-}
-
-async function deleteArchive() {
-  if (!deleteTarget.value || deleting.value) return
-  deleting.value = true
-  deleteError.value = ''
-  try {
-    await api(`/api/archives/${deleteTarget.value.id}/delete`, { method: 'POST' })
-    confirmDelete.value = false
-    deleteTarget.value = null
-    await archives.reload()
-  } catch (e: any) {
-    deleteError.value = e?.data?.message || e?.message || '删除压缩包失败，请稍后重试'
-    confirmDelete.value = false
-  } finally {
-    deleting.value = false
-  }
-}
-
 const showToolbarFilters = computed(() => loading.value || items.value.length > 0 || total.value > 0 || Boolean(search.value.trim()))
 const showEmptyAction = computed(() => Boolean(search.value.trim()) || items.value.length === 0)
 const emptyTitle = computed(() => {
@@ -156,12 +128,6 @@ const imageTotal = computed(() =>
   items.value.reduce((sum, a) => sum + (a.indexed ? a.image_count || 0 : 0), 0)
 )
 const hasUnindexed = computed(() => items.value.some((a) => !a.indexed))
-
-function archiveMetaText(archive: ArchiveItem) {
-  if (archive.indexed) return `${archive.entry_count} 个条目`
-  if (archive.entry_count > 0) return `扫描到 ${archive.entry_count} 个文件 · 待识别图片`
-  return '打开后建立索引'
-}
 
 function archiveCountText(archive: ArchiveItem) {
   if (archive.indexed) return `${archive.image_count} 张图`
@@ -403,11 +369,6 @@ onBeforeUnmount(() => {
       <button type="button" @click="archives.load()">重试</button>
     </div>
 
-    <div v-if="deleteError" class="notice-error">
-      <UIcon name="i-lucide-circle-alert" />
-      <span>{{ deleteError }}</span>
-    </div>
-
     <template v-if="hasAnyArchive">
       <section v-if="featuredArchive" class="archive-feature-wrap" :data-archive-id="featuredArchive.id">
         <NuxtLink
@@ -465,16 +426,6 @@ onBeforeUnmount(() => {
           </div>
         </NuxtLink>
 
-        <button
-          type="button"
-          class="archive-card-delete archive-feature-delete"
-          :disabled="deleting"
-          :aria-label="`删除压缩包 ${featuredArchive.name}`"
-          title="删除压缩包"
-          @click.prevent.stop="requestDelete(featuredArchive)"
-        >
-          <UIcon name="i-lucide-trash-2" />
-        </button>
       </section>
 
       <section v-if="featuredStrip.length >= 4" class="archive-strip">
@@ -522,12 +473,9 @@ onBeforeUnmount(() => {
             :archive="archiveAt(index)"
             :cover-failed="Boolean(coverFailed[archiveAt(index).id])"
             :cover-loaded="Boolean(coverLoaded[archiveAt(index).id])"
-            :deleting="deleting"
-            :meta-text="archiveMetaText(archiveAt(index))"
-            :count-text="archiveCountText(archiveAt(index))"
+              :count-text="archiveCountText(archiveAt(index))"
             :date-text="formatDateTime(new Date(archiveAt(index).mtime * 1000).toISOString())"
             @open="rememberArchiveOpen(archiveAt(index))"
-            @delete="requestDelete(archiveAt(index))"
             @cover-load="onCoverLoad(archiveAt(index).id, $event)"
             @cover-error="markCoverFailed(archiveAt(index).id)"
           />
@@ -547,12 +495,9 @@ onBeforeUnmount(() => {
           :cover-style="archive.cover && !coverFailed[archive.id] ? coverStyle(archive.id) : undefined"
           :cover-failed="Boolean(coverFailed[archive.id])"
           :cover-loaded="Boolean(coverLoaded[archive.id])"
-          :deleting="deleting"
-          :meta-text="archiveMetaText(archive)"
           :count-text="archiveCountText(archive)"
           :date-text="formatDateTime(new Date(archive.mtime * 1000).toISOString())"
           @open="rememberArchiveOpen(archive)"
-          @delete="requestDelete(archive)"
           @cover-load="onCoverLoad(archive.id, $event)"
           @cover-error="markCoverFailed(archive.id)"
         />
@@ -569,7 +514,7 @@ onBeforeUnmount(() => {
         正在加载更多压缩包
       </span>
       <span v-else-if="hasMore">
-        继续下滑加载更多 · 已显示 {{ items.length }} / {{ total }} 个
+        已显示 {{ items.length }} / {{ total }} 个 · 下滑或点击继续加载
         <button type="button" class="infinite-more" @click="loadMore()">立即加载</button>
       </span>
       <span v-else>已加载全部 {{ items.length }} 个压缩包</span>
@@ -613,15 +558,5 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <ConfirmDialog
-      :open="confirmDelete"
-      title="删除这个压缩包？"
-      :message="deleteTarget ? `「${deleteTarget.name}」会从压缩包图库移除，原文件移动到删除目录，解压缓存和缩略图会一并清除。` : ''"
-      confirm-label="移动到删除目录"
-      danger
-      :busy="deleting"
-      @cancel="confirmDelete = false"
-      @confirm="deleteArchive"
-    />
   </div>
 </template>

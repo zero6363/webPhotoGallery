@@ -112,7 +112,8 @@ const deleteConfirmMessage = computed(() => {
 const showName = computed(() => gallery.clientConfig.value.lightbox_show_file_name !== false)
 const showSize = computed(() => gallery.clientConfig.value.lightbox_show_file_size !== false)
 const showDimensions = computed(() => gallery.clientConfig.value.lightbox_show_dimensions !== false)
-const showTakenAt = computed(() => gallery.clientConfig.value.lightbox_show_taken_at === true)
+const showMtime = computed(() => gallery.clientConfig.value.lightbox_show_taken_at === true)
+const showCreatedAt = computed(() => gallery.clientConfig.value.lightbox_show_created_at === true)
 const showFolder = computed(() => gallery.clientConfig.value.lightbox_show_folder === true)
 const preferOriginal = computed(
   () => gallery.clientConfig.value.detail_show_original !== false
@@ -127,11 +128,18 @@ const src = computed(() => {
   return gallery.previewUrl(current.value)
 })
 
-const takenText = computed(() => {
+const mtimeText = computed(() => {
   const item = current.value
   if (!item) return ''
-  if (item.taken_at) return formatDateTime(item.taken_at)
-  return formatDateTime(new Date(item.mtime * 1000).toISOString())
+  return formatDateTime(new Date((item.mtime || 0) * 1000).toISOString())
+})
+
+const createdText = computed(() => {
+  const item = current.value
+  if (!item) return ''
+  // 旧索引或跨盘拷贝可能没有创建时间，回退修改时间。
+  const secs = item.created_at || item.mtime || 0
+  return formatDateTime(new Date(secs * 1000).toISOString())
 })
 
 const strip = computed(() => {
@@ -1029,9 +1037,13 @@ onBeforeUnmount(() => {
               <dt>文件位置</dt>
               <dd class="lightbox-info-path" :title="current.folder">{{ current.folder || '根目录' }}</dd>
             </div>
-            <div v-if="showTakenAt">
-              <dt>拍摄时间</dt>
-              <dd>{{ takenText }}</dd>
+            <div v-if="showMtime">
+              <dt>修改时间</dt>
+              <dd>{{ mtimeText }}</dd>
+            </div>
+            <div v-if="showCreatedAt">
+              <dt>创建时间</dt>
+              <dd>{{ createdText }}</dd>
             </div>
             <div>
               <dt>收藏</dt>

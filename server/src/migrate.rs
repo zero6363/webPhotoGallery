@@ -747,7 +747,7 @@ fn insert_media(
     live_offset: Option<i64>,
     size: i64,
     mtime: i64,
-    taken_at: Option<String>,
+    created_at: i64,
     width: u32,
     height: u32,
     duration: Option<f64>,
@@ -756,7 +756,7 @@ fn insert_media(
 ) -> Result<usize> {
     let changed = conn.execute(
         "INSERT INTO media(path, source, name, folder, kind, is_live, live_kind, live_path, live_offset,
-                           size, mtime, taken_at, width, height, duration, thumb_key, missing, indexed_at)
+                           size, mtime, created_at, width, height, duration, thumb_key, missing, indexed_at)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
          ON CONFLICT(path) DO NOTHING",
         params![
@@ -771,7 +771,7 @@ fn insert_media(
             live_offset,
             size,
             mtime,
-            taken_at,
+            created_at,
             width,
             height,
             duration,
@@ -843,7 +843,8 @@ fn migrate_album(
         let mut size: i64 = row.get(3).unwrap_or(0);
         let width: u32 = row.get::<_, i64>(4).unwrap_or(0).max(0) as u32;
         let height: u32 = row.get::<_, i64>(5).unwrap_or(0).max(0) as u32;
-        let taken_at: Option<String> = row.get(6).ok();
+        // 拍摄时间已下线：旧库这一列只占用位，不导入。
+        let _legacy_taken_at: Option<String> = row.get(6).ok();
         let old_thumb_path: Option<String> = row.get(7).ok();
         let old_hash: Option<String> = row.get(8).ok();
 
@@ -918,7 +919,7 @@ fn migrate_album(
             None,
             size,
             mtime,
-            taken_at,
+            mtime,
             width,
             height,
             None,
@@ -993,7 +994,8 @@ fn migrate_gallery(
         let live_offset: Option<i64> = row.get(7).ok();
         let mut size: i64 = row.get(8).unwrap_or(0);
         let mut mtime: i64 = row.get::<_, f64>(9).unwrap_or(0.0) as i64;
-        let taken_at: Option<String> = row.get(10).ok();
+        // 拍摄时间已下线：旧库的这一列只占用位，不导入。
+        let _legacy_taken_at: Option<String> = row.get(10).ok();
         let width: u32 = row.get::<_, i64>(11).unwrap_or(0).max(0) as u32;
         let height: u32 = row.get::<_, i64>(12).unwrap_or(0).max(0) as u32;
         let duration: Option<f64> = row.get(13).ok();
@@ -1062,7 +1064,7 @@ fn migrate_gallery(
             live_offset,
             size,
             mtime,
-            taken_at,
+            mtime,
             width,
             height,
             duration,

@@ -26,7 +26,6 @@ export interface ArchiveEntry {
   is_image: boolean
   width: number
   height: number
-  taken_at: string | null
   mtime: number
   is_favorite?: boolean
 }
@@ -78,20 +77,12 @@ export function useArchiveGallery() {
   const search = useState<string>('archive.search', () => '')
   const sort = useState<string>('archive.sort', () => 'mtime')
   const dir = useState<string>('archive.dir', () => 'desc')
-  const items = useState<ArchiveItem[]>('archive.items', () => [])
   const featured = useState<ArchiveItem | null>('archive.featured', () => null)
-  const total = useState<number>('archive.total', () => 0)
   const regularTotal = useState<number>('archive.regularTotal', () => 0)
-  const loading = useState<boolean>('archive.loading', () => false)
-  const hasMore = useState<boolean>('archive.hasMore', () => false)
-  const page = useState<number>('archive.page', () => 1)
   const recentArchiveId = useState<number | null>('archive.recentId', () => null)
   const pageSize = computed(() => shared.clientConfig.value.page_size || 60)
-  const pageCount = computed(() =>
-    Math.max(1, Math.ceil(regularTotal.value / pageSize.value))
-  )
+  const pageCountTotal = computed(() => regularTotal.value)
   let configLoaded = false
-  let seq = 0
 
   async function ensureConfig() {
     if (configLoaded) return
@@ -100,8 +91,8 @@ export function useArchiveGallery() {
       if (!shared.clientConfig.value.version) {
         shared.clientConfig.value = { ...shared.clientConfig.value, ...data }
       }
-      // 压缩包库没有条目级拍摄时间。设置为拍摄时间时回退文件名。
-      if (data.sort_key === 'taken_at') {
+      // 压缩包库没有拍摄/创建时间口径。设置为创建时间时回退文件名。
+      if (data.sort_key === 'created_at') {
         sort.value = 'name'
       } else if (data.sort_key && ['mtime', 'name', 'size'].includes(data.sort_key)) {
         sort.value = data.sort_key
@@ -115,57 +106,37 @@ export function useArchiveGallery() {
     }
   }
 
-  async function load(reset = true) {
-    const my = ++seq
-    if (!reset && (!hasMore.value || loading.value)) return
-    loading.value = true
-    try {
-      await ensureConfig()
-      const offset = reset ? (page.value - 1) * pageSize.value : page.value * pageSize.value
-      const data = await api<{
-        featured?: ArchiveItem | null
-        items: ArchiveItem[]
-        total: number
-        regular_total?: number
-        has_more: boolean
-        recent_archive_id?: number | null
-      }>('/api/archives', {
-        query: {
-          folder: folder.value || undefined,
-          tree: treeMode.value ? 1 : 0,
-          search: search.value.trim() || undefined,
-          sort: sort.value,
-          dir: dir.value,
-          offset,
-          limit: pageSize.value
-        }
-      })
-      if (my !== seq) return
-      if (reset) {
-        items.value = data.items
-        featured.value = data.featured ?? null
-      } else {
-        items.value.push(...data.items)
-        page.value += 1
+  const { items, total, loading, hasMore, page, pageCount, load, reload, loadPage, loadMore } =
+    usePagedList<ArchiveItem>({
+      key: 'archive',
+      pageSize,
+      countTotal: pageCountTotal,
+      beforeLoad: () => ensureConfig(),
+      request: ({ offset, limit }) =>
+        api<{
+          featured?: ArchiveItem | null
+          items: ArchiveItem[]
+          total: number
+          regular_total?: number
+          has_more: boolean
+          recent_archive_id?: number | null
+        }>('/api/archives', {
+          query: {
+            folder: folder.value || undefined,
+            tree: treeMode.value ? 1 : 0,
+            search: search.value.trim() || undefined,
+            sort: sort.value,
+            dir: dir.value,
+            offset,
+            limit
+          }
+        }),
+      onData: (data, ctx) => {
+        if (ctx.reset) featured.value = data.featured ?? null
+        regularTotal.value = data.regular_total ?? data.total
+        recentArchiveId.value = data.recent_archive_id ?? null
       }
-      total.value = data.total
-      regularTotal.value = data.regular_total ?? data.total
-      hasMore.value = data.has_more
-      recentArchiveId.value = data.recent_archive_id ?? null
-    } finally {
-      if (my === seq) loading.value = false
-    }
-  }
-
-  async function reload() {
-    page.value = 1
-    await load(true)
-  }
-
-  async function loadPage(target: number) {
-    page.value = Math.min(Math.max(Math.trunc(target), 1), pageCount.value)
-    await load(true)
-  }
+    })
 
   function setFolder(next: string) {
     folder.value = next
@@ -180,7 +151,7 @@ export function useArchiveGallery() {
   }
 
   function setSort(next: string) {
-    sort.value = next === 'taken_at' ? 'name' : next
+    sort.value = next === 'created_at' ? 'name' : next
     page.value = 1
     return load(true)
   }
@@ -189,11 +160,6 @@ export function useArchiveGallery() {
     dir.value = dir.value === 'asc' ? 'desc' : 'asc'
     page.value = 1
     return load(true)
-  }
-
-  async function loadMore() {
-    if (!hasMore.value || loading.value) return
-    await load(false)
   }
 
   return {

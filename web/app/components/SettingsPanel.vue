@@ -86,6 +86,7 @@ interface Settings {
   lightbox_show_file_size: boolean
   lightbox_show_dimensions: boolean
   lightbox_show_taken_at: boolean
+  lightbox_show_created_at: boolean
   lightbox_show_folder: boolean
   version: string
 }
@@ -653,7 +654,8 @@ const form = reactive({
   lightbox_show_file_name: true,
   lightbox_show_file_size: true,
   lightbox_show_dimensions: true,
-  lightbox_show_taken_at: false,
+  lightbox_show_taken_at: true,
+  lightbox_show_created_at: true,
   lightbox_show_folder: false
 })
 
@@ -719,6 +721,7 @@ async function load() {
       lightbox_show_file_size: data.lightbox_show_file_size !== false,
       lightbox_show_dimensions: data.lightbox_show_dimensions !== false,
       lightbox_show_taken_at: data.lightbox_show_taken_at === true,
+      lightbox_show_created_at: data.lightbox_show_created_at !== false,
       lightbox_show_folder: data.lightbox_show_folder === true
     })
     passwordEnabled.value = data.password_required
@@ -1063,6 +1066,7 @@ async function save(): Promise<boolean> {
     lightbox_show_file_size: form.lightbox_show_file_size,
     lightbox_show_dimensions: form.lightbox_show_dimensions,
     lightbox_show_taken_at: form.lightbox_show_taken_at,
+    lightbox_show_created_at: form.lightbox_show_created_at,
     lightbox_show_folder: form.lightbox_show_folder
   }
 
@@ -1128,6 +1132,7 @@ async function save(): Promise<boolean> {
       lightbox_show_file_size: result.settings.lightbox_show_file_size !== false,
       lightbox_show_dimensions: result.settings.lightbox_show_dimensions !== false,
       lightbox_show_taken_at: result.settings.lightbox_show_taken_at === true,
+      lightbox_show_created_at: result.settings.lightbox_show_created_at !== false,
       lightbox_show_folder: result.settings.lightbox_show_folder === true
     })
     passwordEnabled.value = result.settings.password_required
@@ -1692,7 +1697,7 @@ onBeforeUnmount(() => {
       <section id="settings-sort" class="settings-section" :class="sectionClass('settings-sort')">
         <div class="settings-section-head">
           <h2>列表默认排序 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。压缩包条目没有拍摄时间，会自动回退到修改时间或文件名。</p>
+          <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。压缩包条目只有修改时间，选择创建时间时回退到修改时间或文件名。</p>
         </div>
         <div class="settings-card">
           <div class="settings-grid">
@@ -1700,11 +1705,11 @@ onBeforeUnmount(() => {
               <span>排序依据</span>
               <select v-model="form.sort_key" class="field-input" aria-label="默认排序依据">
                 <option value="mtime">修改时间</option>
-                <option value="taken_at">拍摄时间</option>
+                <option value="created_at">创建时间</option>
                 <option value="name">文件名</option>
                 <option value="size">文件大小</option>
               </select>
-              <small>文件名按不区分大小写的字母顺序；大小按字节数；没有拍摄时间的媒体会回退到修改时间。</small>
+              <small>文件名按不区分大小写的字母顺序；大小按字节数。拍摄时间已取消，时间类排序只有修改时间与创建时间。</small>
             </label>
             <label class="field">
               <span>排序方向</span>
@@ -1743,8 +1748,8 @@ onBeforeUnmount(() => {
                 <ToggleSwitch v-model="form.show_dimensions" label="显示图片尺寸" />
               </label>
               <label class="switch-row">
-                <span>拍摄时间</span>
-                <ToggleSwitch v-model="form.show_taken_at" label="卡片显示拍摄时间" />
+                <span>修改时间</span>
+                <ToggleSwitch v-model="form.show_taken_at" label="卡片显示修改时间" />
               </label>
               <label class="switch-row">
                 <span>所在文件夹</span>
@@ -1755,7 +1760,7 @@ onBeforeUnmount(() => {
           <div class="settings-row">
             <div class="settings-label">
               <strong>灯箱信息</strong>
-              <span>默认显示文件名、大小和尺寸；拍摄时间与所在文件夹可按需开启。</span>
+              <span>默认显示文件名、大小和尺寸；修改时间、创建时间与所在文件夹可按需开启。</span>
             </div>
             <div class="settings-switches is-inline">
               <label class="switch-row">
@@ -1771,8 +1776,12 @@ onBeforeUnmount(() => {
                 <ToggleSwitch v-model="form.lightbox_show_dimensions" label="灯箱显示图片尺寸" />
               </label>
               <label class="switch-row">
-                <span>拍摄时间</span>
-                <ToggleSwitch v-model="form.lightbox_show_taken_at" label="灯箱显示拍摄时间" />
+                <span>修改时间</span>
+                <ToggleSwitch v-model="form.lightbox_show_taken_at" label="灯箱显示修改时间" />
+              </label>
+              <label class="switch-row">
+                <span>创建时间</span>
+                <ToggleSwitch v-model="form.lightbox_show_created_at" label="灯箱显示创建时间" />
               </label>
               <label class="switch-row">
                 <span>所在文件夹</span>

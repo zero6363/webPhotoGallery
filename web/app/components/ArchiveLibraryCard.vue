@@ -7,8 +7,6 @@ const props = withDefaults(
     coverStyle?: Record<string, string | number>
     coverFailed?: boolean
     coverLoaded?: boolean
-    deleting?: boolean
-    metaText: string
     countText: string
     dateText: string
     showName?: boolean
@@ -19,7 +17,6 @@ const props = withDefaults(
     coverStyle: undefined,
     coverFailed: false,
     coverLoaded: false,
-    deleting: false,
     showName: undefined,
     showSize: undefined,
     showDimensions: undefined
@@ -28,7 +25,6 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   open: []
-  delete: []
   coverLoad: [event: Event]
   coverError: []
 }>()
@@ -37,6 +33,7 @@ const cardDisplay = useCardDisplay()
 const showName = computed(() => props.showName ?? cardDisplay.value.name)
 const showSize = computed(() => props.showSize ?? cardDisplay.value.size)
 const showDimensions = computed(() => props.showDimensions ?? cardDisplay.value.dimensions)
+const showTime = computed(() => cardDisplay.value.time)
 
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
@@ -93,36 +90,26 @@ const meta = computed(() => {
           <span>{{ archive.cache_ready ? '预览不可用' : '打开后生成预览' }}</span>
         </div>
         <span class="archive-ext">{{ (archive.name.split('.').pop() || 'zip').toUpperCase() }}</span>
-        <span class="archive-cache" :class="{ 'is-ready': archive.cache_ready }">
-          <UIcon :name="archive.cache_ready ? 'i-lucide-hard-drive-download' : 'i-lucide-hard-drive'" />
-          {{ archive.cache_ready ? '已缓存' : '未缓存' }}
+        <span class="archive-status" :class="{ 'is-ready': archive.indexed }" :title="archive.indexed ? '已建立索引' : '未建立索引'">
+          <UIcon :name="archive.indexed ? 'i-lucide-images' : archive.entry_count > 0 ? 'i-lucide-list' : 'i-lucide-clock'" />
+          {{ countText }}
         </span>
+        <div class="archive-cover-badges">
+          <span class="archive-cache" :class="{ 'is-ready': archive.cache_ready }">
+            <UIcon :name="archive.cache_ready ? 'i-lucide-hard-drive-download' : 'i-lucide-hard-drive'" />
+            {{ archive.cache_ready ? '已缓存' : '未缓存' }}
+          </span>
+          <span class="archive-count" :title="`${archive.entry_count} 个条目`">
+            <UIcon name="i-lucide-files" />{{ archive.entry_count }}
+          </span>
+          <span v-if="showTime" class="archive-date">{{ dateText }}</span>
+        </div>
         <span class="archive-shine" />
       </div>
-      <div class="archive-body">
+      <div v-if="showName || meta" class="archive-body">
         <strong v-if="showName" class="archive-title" :title="archive.name">{{ archive.name }}</strong>
-        <p v-if="meta || metaText" class="archive-meta">
-          <template v-if="meta">{{ meta }}</template>
-          <template v-if="meta && metaText"> · </template>
-          <template v-if="metaText">{{ metaText }}</template>
-        </p>
-        <div class="archive-foot">
-          <span v-if="archive.indexed"><UIcon name="i-lucide-images" /> {{ countText }}</span>
-          <span v-else-if="archive.entry_count > 0"><UIcon name="i-lucide-list" /> {{ countText }}</span>
-          <span v-else><UIcon name="i-lucide-clock" /> {{ countText }}</span>
-          <span>{{ dateText }}</span>
-        </div>
+        <p v-if="meta" class="archive-meta">{{ meta }}</p>
       </div>
     </NuxtLink>
-    <button
-      type="button"
-      class="archive-card-delete"
-      :disabled="deleting"
-      :aria-label="`删除压缩包 ${archive.name}`"
-      title="删除压缩包"
-      @click.prevent.stop="emit('delete')"
-    >
-      <UIcon name="i-lucide-trash-2" />
-    </button>
   </div>
 </template>

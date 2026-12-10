@@ -151,7 +151,7 @@ const viewCount = (value: (typeof views)[number]['value']) => {
 
 const sortItems = [
   { value: 'mtime', label: '按修改时间' },
-  { value: 'taken_at', label: '按拍摄时间' },
+  { value: 'created_at', label: '按创建时间' },
   { value: 'name', label: '按文件名' },
   { value: 'size', label: '按文件大小' }
 ]
@@ -191,7 +191,7 @@ const emptyHint = computed(() => {
   if (view.value === 'favorite') return '打开图片后点右上角爱心，就能收藏到这里。'
   if (view.value === 'video') return '扫描包含视频的目录后，视频会出现在这里。'
   if (view.value === 'live') return '扫描包含实况照片的目录后，会在这里单独归类。'
-  if (displayMode.value === 'timeline') return '扫描本地目录后，带拍摄时间或修改时间的媒体会按日期归档。'
+  if (displayMode.value === 'timeline') return '扫描本地目录后，媒体会按文件修改时间归档。'
   if (view.value === 'image') return '扫描包含图片的目录后，照片会出现在这里。'
   if (folder.value) return treeMode.value
     ? '这个文件夹及其子文件夹里还没有可显示的媒体。'
@@ -210,9 +210,10 @@ const showToolbarFilters = computed(
 )
 const showEmptyAction = computed(() => showEmptyScan.value || Boolean(search.value.trim()))
 
+// 时间线按文件修改时间归档：拍摄时间已下线，创建时间在跨盘拷贝后会失真。
 function timelineItemDate(item: PhotoItem) {
-  const parsed = item.taken_at ? new Date(item.taken_at) : new Date(item.mtime * 1000)
-  return Number.isNaN(parsed.getTime()) ? new Date(item.mtime * 1000) : parsed
+  const parsed = new Date((item.mtime || 0) * 1000)
+  return Number.isNaN(parsed.getTime()) ? new Date(0) : parsed
 }
 
 const timelineLoadedGroups = computed(() => {
@@ -1477,7 +1478,7 @@ onBeforeUnmount(() => {
         正在加载更多
       </span>
       <span v-else-if="hasMore">
-        继续下滑，自动加载更多 · 已加载 {{ displayItems.length }} / {{ total }} 项
+        已加载 {{ displayItems.length }} / {{ total }} 项 · 下滑或点击继续加载
         <button type="button" class="infinite-more" @click="gallery.loadMore()">立即加载</button>
       </span>
       <span v-else>已加载全部 {{ displayItems.length }} 项</span>

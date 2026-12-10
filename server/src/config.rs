@@ -84,6 +84,8 @@ pub struct Config {
     pub lightbox_show_dimensions: bool,
     #[serde(default)]
     pub lightbox_show_taken_at: bool,
+    /// 灯箱详情是否显示文件创建时间。拍摄时间已下线，时间类字段只剩创建与修改。
+    pub lightbox_show_created_at: bool,
     #[serde(default)]
     pub lightbox_show_folder: bool,
 }
@@ -165,7 +167,8 @@ impl Default for Config {
             lightbox_show_file_name: true,
             lightbox_show_file_size: true,
             lightbox_show_dimensions: true,
-            lightbox_show_taken_at: false,
+            lightbox_show_taken_at: true,
+            lightbox_show_created_at: true,
             lightbox_show_folder: false,
         }
     }

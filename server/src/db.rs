@@ -20,7 +20,7 @@ pub struct MediaItem {
     pub height: u32,
     pub size: i64,
     pub mtime: i64,
-    pub taken_at: Option<String>,
+    pub created_at: i64,
     pub duration: Option<f64>,
     pub thumb_key: String,
     pub is_favorite: bool,
@@ -49,7 +49,7 @@ pub struct MediaUpsert {
     pub size: i64,
     pub mtime: i64,
     pub mtime_ns: i64,
-    pub taken_at: Option<String>,
+    pub created_at: i64,
     pub width: u32,
     pub height: u32,
     pub duration: Option<f64>,
@@ -83,7 +83,6 @@ pub struct ArchiveEntryRow {
     pub is_image: bool,
     pub width: u32,
     pub height: u32,
-    pub taken_at: Option<String>,
     pub mtime: i64,
 }
 
@@ -95,7 +94,6 @@ pub struct ArchiveEntryView {
     pub is_image: bool,
     pub width: u32,
     pub height: u32,
-    pub taken_at: Option<String>,
     pub mtime: i64,
 }
 
@@ -142,7 +140,7 @@ impl Db {
                 size INTEGER NOT NULL DEFAULT 0,
                 mtime INTEGER NOT NULL DEFAULT 0,
                 mtime_ns INTEGER NOT NULL DEFAULT 0,
-                taken_at TEXT,
+                created_at INTEGER NOT NULL DEFAULT 0,
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
                 duration REAL,
@@ -151,7 +149,6 @@ impl Db {
                 indexed_at TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_media_folder ON media(folder);
-            CREATE INDEX IF NOT EXISTS idx_media_taken ON media(taken_at);
             CREATE INDEX IF NOT EXISTS idx_media_kind ON media(kind, is_live);
 
             CREATE TABLE IF NOT EXISTS media_name_aliases (
@@ -184,7 +181,6 @@ impl Db {
                 is_image INTEGER NOT NULL DEFAULT 1,
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
-                taken_at TEXT,
                 mtime INTEGER NOT NULL DEFAULT 0,
                 thumb_key TEXT,
                 PRIMARY KEY (archive_id, idx)
@@ -246,6 +242,32 @@ impl Db {
                 "ALTER TABLE media ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+        }
+        // 旧库没有 created_at：补 0，下一次扫描回填文件创建时间。
+        let has_created_at = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "created_at")
+        };
+        if !has_created_at {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            // 已有记录用修改时间兜底，避免排序里出现 0。
+            conn.execute("UPDATE media SET created_at = mtime WHERE created_at = 0", [])?;
+        }
+        // 拍摄时间已下线：删除旧索引与旧列（SQLite 3.35+ 支持 DROP COLUMN）。
+        let _ = conn.execute("DROP INDEX IF EXISTS idx_media_taken", []);
+        for (table, column) in [("media", "taken_at"), ("archive_entries", "taken_at")] {
+            let exists = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                rows.flatten().any(|name| name == column)
+            };
+            if exists {
+                let _ = conn.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), []);
+            }
         }
         // 旧库没有压缩包条目时间：补 0，下一次全量扫描重建索引时回填。
         let has_archive_mtime = {
@@ -358,11 +380,22 @@ impl Db {
         .flatten()
     }
 
+    /// 只回写创建时间：文件内容没变但创建时间可能被系统改写（复制、还原）。
+    /// 单独一条 UPDATE，避免整行 upsert 触发不必要的缩略图判断。
+    pub fn ensure_media_created_at(&self, path: &str, created_at: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET created_at = ?2 WHERE path = ?1 AND created_at <> ?2",
+            params![path, created_at],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_media(&self, item: &MediaUpsert) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             r#"INSERT INTO media
-               (path, source, name, folder, kind, size, mtime, mtime_ns, taken_at, width, height, duration, thumb_key, missing, indexed_at)
+               (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, missing, indexed_at)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now','localtime'))
                ON CONFLICT(path) DO UPDATE SET
                  source = excluded.source,
@@ -372,7 +405,7 @@ impl Db {
                  size = excluded.size,
                  mtime = excluded.mtime,
                  mtime_ns = excluded.mtime_ns,
-                 taken_at = excluded.taken_at,
+                 created_at = excluded.created_at,
                  width = excluded.width,
                  height = excluded.height,
                  duration = excluded.duration,
@@ -388,7 +421,7 @@ impl Db {
                 item.size,
                 item.mtime,
                 item.mtime_ns,
-                item.taken_at,
+                item.created_at,
                 item.width,
                 item.height,
                 item.duration,
@@ -403,16 +436,16 @@ impl Db {
         id: i64,
         size: i64,
         mtime: i64,
-        taken_at: Option<&str>,
+        created_at: i64,
         width: u32,
         height: u32,
         thumb_key: &str,
     ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE media SET size=?2, mtime=?3, taken_at=?4, width=?5, height=?6, thumb_key=?7,
+            "UPDATE media SET size=?2, mtime=?3, created_at=?4, width=?5, height=?6, thumb_key=?7,
              missing=0, indexed_at=datetime('now','localtime') WHERE id=?1",
-            params![id, size, mtime, taken_at, width, height, thumb_key],
+            params![id, size, mtime, created_at, width, height, thumb_key],
         )?;
         Ok(())
     }
@@ -797,8 +830,8 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO archive_entries
-                 (archive_id, idx, name, raw_name, size, crc, is_image, width, height, taken_at, mtime, thumb_key)
-                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
+                 (archive_id, idx, name, raw_name, size, crc, is_image, width, height, mtime, thumb_key)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
             )?;
             for entry in entries {
                 stmt.execute(params![
@@ -810,7 +843,6 @@ impl Db {
                     if entry.is_image { 1 } else { 0 },
                     entry.width,
                     entry.height,
-                    entry.taken_at,
                     entry.mtime
                 ])?;
             }
@@ -832,10 +864,10 @@ impl Db {
             return Vec::new();
         };
         let sql = if images_only {
-            "SELECT idx, name, size, is_image, width, height, taken_at, mtime
+            "SELECT idx, name, size, is_image, width, height, mtime
              FROM archive_entries WHERE archive_id = ?1 AND is_image = 1 ORDER BY idx ASC"
         } else {
-            "SELECT idx, name, size, is_image, width, height, taken_at, mtime
+            "SELECT idx, name, size, is_image, width, height, mtime
              FROM archive_entries WHERE archive_id = ?1 ORDER BY idx ASC"
         };
         let mut stmt = match conn.prepare(sql) {
@@ -850,8 +882,7 @@ impl Db {
                 is_image: r.get::<_, i64>(3)? != 0,
                 width: r.get(4)?,
                 height: r.get(5)?,
-                taken_at: r.get(6)?,
-                mtime: r.get(7)?,
+                mtime: r.get(6)?,
             })
         });
         match rows {
@@ -895,14 +926,14 @@ impl Db {
         let order = match sort.unwrap_or("mtime") {
             "name" => format!("name COLLATE NOCASE {direction}, idx ASC"),
             "size" => format!("size {direction}, idx ASC"),
-            // taken_at 兼容旧本地状态，但压缩包条目没有 EXIF，实际按 mtime。
-            "taken_at" | "mtime" => format!(
+            // 压缩包条目只有 ZIP 修改时间，这里只按 mtime 排序。
+            "mtime" | "taken_at" => format!(
                 "CASE WHEN mtime > 0 THEN mtime END {direction}, name COLLATE NOCASE ASC, idx ASC"
             ),
             _ => "name COLLATE NOCASE ASC, idx ASC".into(),
         };
         let sql = format!(
-            "SELECT idx, name, size, is_image, width, height, taken_at, mtime
+            "SELECT idx, name, size, is_image, width, height, mtime
              FROM archive_entries WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
         );
         let mut all = params;
@@ -920,8 +951,7 @@ impl Db {
                 is_image: r.get::<_, i64>(3)? != 0,
                 width: r.get(4)?,
                 height: r.get(5)?,
-                taken_at: r.get(6)?,
-                mtime: r.get(7)?,
+                mtime: r.get(6)?,
             })
         });
         match rows {
@@ -933,7 +963,7 @@ impl Db {
     pub fn archive_entry(&self, archive_id: i64, idx: i64) -> Option<ArchiveEntryRow> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT idx, name, size, crc, is_image, width, height, taken_at, mtime
+            "SELECT idx, name, size, crc, is_image, width, height, mtime
              FROM archive_entries WHERE archive_id = ?1 AND idx = ?2",
             params![archive_id, idx],
             |r| {
@@ -945,8 +975,7 @@ impl Db {
                     is_image: r.get::<_, i64>(4)? != 0,
                     width: r.get(5)?,
                     height: r.get(6)?,
-                    taken_at: r.get(7)?,
-                    mtime: r.get(8)?,
+                    mtime: r.get(7)?,
                 })
             },
         )

@@ -20,6 +20,7 @@ interface LoadMoreOnScrollOptions {
 export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
   const threshold = options.threshold ?? 520
   let busy = false
+  let filling = false
   let frame = 0
   let bound: HTMLElement | null = null
   let scrollTick = 0
@@ -49,6 +50,34 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
     }
   }
 
+  /**
+   * 内容不足一屏时（没有滚动条，用户无法“下滑”）连续补页，
+   * 直到出现滚动条、没有更多或达到补页上限，避免只能点按钮加载。
+   */
+  async function fillViewport(maxPages = 4) {
+    if (!import.meta.client || filling) return
+    if (options.paused?.value) return
+    filling = true
+    try {
+      for (let i = 0; i < maxPages; i += 1) {
+        if (!options.hasMore.value || options.loading.value) break
+        const el = options.container.value
+        if (!el) break
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+        if (distance > threshold) break
+        const before = options.count.value
+        await options.loadMore()
+        await nextTick()
+        // 没有新增内容就停，避免后端返回空页时死循环。
+        if (options.count.value <= before) break
+      }
+    } catch {
+      // 失败时保留已有内容，用户仍可点“立即加载”。
+    } finally {
+      filling = false
+    }
+  }
+
   function schedule() {
     if (!import.meta.client || frame) return
     frame = requestAnimationFrame(() => {
@@ -75,6 +104,8 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
     await nextTick()
     bind(options.container.value)
     window.addEventListener('resize', schedule)
+    // 首屏如果填不满一屏（列数多、每页少），主动补页到出现滚动条。
+    void fillViewport()
   })
 
   watch(options.container, (el) => bind(el))
@@ -84,7 +115,12 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
   })
   watch(
     [options.hasMore, options.loading, options.count, () => options.trigger?.value, () => options.paused?.value],
-    () => nextTick(schedule)
+    () =>
+      nextTick(() => {
+        schedule()
+        // 列数变化会让内容重新变矮，同样需要补齐一屏。
+        void fillViewport()
+      })
   )
 
   onBeforeUnmount(() => {

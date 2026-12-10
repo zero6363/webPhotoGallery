@@ -9,34 +9,10 @@ const { imageLayout } = useImageLayout()
 const { items, total, loading, hasMore, search, sort, dir, page, startPage, pageSize, pageCount } = gallery
 const { columns: sharedColumns } = shared
 const maxColumns = 16
-const FAVORITES_COLUMNS_KEY = 'favorites.columns'
-const columns = useState<number>('favorites.columns', () => {
-  if (import.meta.client) {
-    const saved = Number(localStorage.getItem(FAVORITES_COLUMNS_KEY) || 0)
-    if (Number.isFinite(saved) && saved >= 1) {
-      return Math.min(maxColumns, Math.max(1, Math.trunc(saved)))
-    }
-  }
-  return Math.min(maxColumns, Math.max(1, sharedColumns.value || 5))
-})
-if (import.meta.client) {
-  watch(columns, (value) => {
-    const next = Math.min(maxColumns, Math.max(1, Math.trunc(Number(value) || 1)))
-    if (next !== value) {
-      columns.value = next
-      return
-    }
-    localStorage.setItem(FAVORITES_COLUMNS_KEY, String(next))
-  })
-}
-const displayColumns = computed(() => {
-  const n = items.value.length
-  if (!n) return Math.min(columns.value, 2)
-  let cols = Math.min(columns.value, Math.max(1, n))
-  // 5 张落在 4 列会只剩一张孤行；收一列后变成 3 + 2，仍保持左对齐。
-  if (cols > 2 && n > cols && n % cols === 1) cols -= 1
-  return cols
-})
+// 列数状态统一走 useListColumns：1-16、按 key 持久化，与图库行为一致。
+const columns = useListColumns('favorites.columns', () => sharedColumns.value || 5)
+// 严格按用户设置的列数展示：不再按条目数自动收窄，避免四个显示模式列数不一致。
+const displayColumns = computed(() => Math.min(maxColumns, Math.max(1, columns.value)))
 const { generation } = useScan()
 
 const lightboxOpen = ref(false)
@@ -57,7 +33,7 @@ useLoadMoreOnScroll({
 
 const sortItems = [
   { value: 'mtime', label: '按修改时间' },
-  { value: 'taken_at', label: '按拍摄时间' },
+  { value: 'created_at', label: '按创建时间' },
   { value: 'name', label: '按文件名' },
   { value: 'size', label: '按文件大小' }
 ]
@@ -263,7 +239,7 @@ onBeforeUnmount(() => {
         正在加载更多
       </span>
       <span v-else-if="hasMore">
-        继续下滑加载更多
+        下滑或点击继续加载
         <button type="button" class="infinite-more" @click="gallery.loadMore()">立即加载</button>
       </span>
       <span v-else>已加载全部 {{ items.length }} 项</span>

@@ -2,7 +2,8 @@ export interface CardDisplay {
   name: boolean
   size: boolean
   dimensions: boolean
-  takenAt: boolean
+  /// 是否显示时间（统一为文件修改时间）
+  time: boolean
   folder: boolean
 }
 
@@ -16,7 +17,7 @@ export function useCardDisplay() {
     name: clientConfig.value.show_file_name !== false,
     size: clientConfig.value.show_file_size !== false,
     dimensions: clientConfig.value.show_dimensions !== false,
-    takenAt: clientConfig.value.show_taken_at !== false,
+    time: clientConfig.value.show_taken_at !== false,
     folder: clientConfig.value.show_folder !== false
   }))
 }

@@ -45,10 +45,11 @@ export function justifiedTargetHeight(
 }
 
 /**
- * 按图片原始顺序做行式等高布局：
- * - 行内图片高度一致，宽度按比例分配，铺满当前行；
- * - 最后一行不拉伸，保持目标高度并从左侧开始；
- * - 1 列时退回单张满宽，避免单图被目标行高缩小。
+ * 按指定列数做行式等高布局（定列 Justified）：
+ * - 每满 N 张换一行，列数严格等于指定值；
+ * - 行内图片高度一致，宽度按各自原始宽高比分配，不裁剪、不拉伸；
+ * - 顺序为原始顺序、从左到右逐行阅读（DOM 顺序 = 视觉顺序）；
+ * - 最后一行不足 N 张时限制高度，避免少量图片被放大铺满整行。
  */
 export function buildJustifiedRows(
   ratios: number[],
@@ -63,41 +64,26 @@ export function buildJustifiedRows(
     Number.isFinite(ratio) && ratio > 0 ? clamp(ratio, MIN_ASPECT, MAX_ASPECT) : FALLBACK_ASPECT
   )
 
-  if (safeColumns === 1) {
-    return safeRatios.map((ratio, index) => ({
-      mediaHeight: width / ratio,
-      cells: [{ index, width }]
-    }))
-  }
+  // 末行（不足 N 张）的高度上限：按 N 列、4:3 估算的目标高度，
+  // 防止只剩 1-2 张时被放大到占满整行。满行不受此上限约束。
+  const lastRowMaxHeight = justifiedTargetHeight(width, safeColumns, gap)
 
-  const targetHeight = justifiedTargetHeight(width, safeColumns, gap)
   const rows: JustifiedRow[] = []
-  let pending: { index: number; ratio: number }[] = []
-  let ratioSum = 0
-
-  const flush = (height: number) => {
-    if (!pending.length) return
+  for (let start = 0; start < safeRatios.length; start += safeColumns) {
+    const slice = safeRatios.slice(start, start + safeColumns)
+    const ratioSum = slice.reduce((sum, ratio) => sum + ratio, 0)
+    const available = Math.max(1, width - gap * (slice.length - 1))
+    const fillHeight = available / ratioSum
+    // 满行按可用宽度铺满；末行限高后左对齐，右侧留白不拉伸。
+    const height =
+      slice.length === safeColumns ? fillHeight : Math.min(fillHeight, lastRowMaxHeight)
     rows.push({
-      mediaHeight: height,
-      cells: pending.map(({ index, ratio }) => ({
-        index,
+      mediaHeight: Math.round(height * 100) / 100,
+      cells: slice.map((ratio, offset) => ({
+        index: start + offset,
         width: Math.round(height * ratio * 100) / 100
       }))
     })
-    pending = []
-    ratioSum = 0
   }
-
-  for (let index = 0; index < safeRatios.length; index += 1) {
-    const ratio = safeRatios[index]
-    pending.push({ index, ratio })
-    ratioSum += ratio
-
-    const available = Math.max(1, width - gap * (pending.length - 1))
-    const rowHeight = available / ratioSum
-    if (rowHeight <= targetHeight) flush(rowHeight)
-  }
-
-  if (pending.length) flush(targetHeight)
   return rows
 }
