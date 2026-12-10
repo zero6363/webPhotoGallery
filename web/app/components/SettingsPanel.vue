@@ -148,8 +148,70 @@ const scanBusy = computed(
   () =>
     scan.status.value.running ||
     scan.status.value.queued > 0 ||
-    scan.status.value.phase === 'queued'
+    scan.status.value.phase === 'queued' ||
+    scan.status.value.phase === 'cancelling'
 )
+const scanActive = computed(
+  () =>
+    scan.status.value.running ||
+    scan.status.value.queued > 0 ||
+    scan.status.value.phase === 'queued' ||
+    scan.status.value.phase === 'cancelling'
+)
+const scanCancelling = computed(() => scan.status.value.phase === 'cancelling')
+const scanPercent = computed(() => {
+  const current = scan.status.value
+  if (!current.total) {
+    if (current.phase === 'done') return 100
+    return current.running || current.phase === 'cancelling' ? 4 : 0
+  }
+  return Math.min(100, Math.round((current.done / current.total) * 100))
+})
+const scanPhaseLabel = computed(() => {
+  const current = scan.status.value
+  if (current.phase === 'cancelling') return '正在终止扫描'
+  if (current.phase === 'cancelled') return '扫描已终止'
+  if (current.running) {
+    if (current.phase === 'collect') return '正在收集文件'
+    if (current.phase === 'process') return '正在建立索引与缩略图'
+    if (current.phase === 'cleanup') return '正在清理失效索引'
+    return '正在扫描'
+  }
+  if (current.phase === 'queued' || current.queued > 0) return '扫描排队中'
+  if (current.phase === 'done') return '上次扫描完成'
+  if (current.phase === 'error') return '扫描失败'
+  return '当前没有扫描任务'
+})
+const scanScopeLabel = computed(() => scan.status.value.scope || '整个图库')
+const scanStartedLabel = computed(() => formatDateTime(scan.status.value.started_at))
+const scanFinishedLabel = computed(() => formatDateTime(scan.status.value.finished_at))
+const scanStatus = scan.status
+const scanCancelConfirmOpen = ref(false)
+const scanCancelBusy = ref(false)
+function requestScanCancel() {
+  if (!scanActive.value || scanCancelling.value) return
+  scanCancelConfirmOpen.value = true
+}
+async function confirmScanCancel() {
+  if (!scanActive.value) {
+    scanCancelConfirmOpen.value = false
+    return
+  }
+  scanCancelBusy.value = true
+  error.value = ''
+  try {
+    await scan.cancel()
+    scanCancelConfirmOpen.value = false
+    message.value = '已请求终止扫描，已完成进度会保留'
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '终止扫描失败'
+  } finally {
+    scanCancelBusy.value = false
+  }
+}
+watch(scanActive, (active) => {
+  if (!active) scanCancelConfirmOpen.value = false
+})
 const settings = ref<Settings | null>(null)
 const loading = ref(true)
 const saving = ref(false)
@@ -225,6 +287,8 @@ const pickerTarget = ref<PickerTarget>('newRoot')
 const replaceIndex = ref(-1)
 
 const tocEl = ref<HTMLElement | null>(null)
+const pageEl = ref<HTMLElement | null>(null)
+const railEl = ref<HTMLElement | null>(null)
 const tocActive = ref('settings-scan')
 
 type SettingsScope = 'common' | 'client'
@@ -353,6 +417,42 @@ function unbindTocScroll() {
   }
 }
 
+let railObserver: ResizeObserver | null = null
+let railHeightFrame = 0
+
+function applyRailHeight() {
+  if (!import.meta.client || !pageEl.value || !railEl.value) return
+  pageEl.value.style.setProperty('--settings-rail-height', `${Math.ceil(railEl.value.getBoundingClientRect().height)}px`)
+}
+
+function syncRailHeight() {
+  if (!import.meta.client || !pageEl.value || !railEl.value) return
+  if (railHeightFrame) window.cancelAnimationFrame(railHeightFrame)
+  railHeightFrame = window.requestAnimationFrame(() => {
+    railHeightFrame = 0
+    applyRailHeight()
+  })
+}
+
+function bindRailResize() {
+  if (!import.meta.client) return
+  railObserver?.disconnect()
+  if (!railEl.value) return
+  railObserver = new ResizeObserver(syncRailHeight)
+  railObserver.observe(railEl.value)
+  syncRailHeight()
+}
+
+function unbindRailResize() {
+  if (!import.meta.client) return
+  railObserver?.disconnect()
+  railObserver = null
+  if (railHeightFrame) {
+    window.cancelAnimationFrame(railHeightFrame)
+    railHeightFrame = 0
+  }
+}
+
 const collapsedSections = ref<Set<string>>(new Set())
 
 function settingsMobile() {
@@ -385,6 +485,9 @@ function sectionClass(id: string) {
 function setScopeFilter(value: SettingsScopeFilter) {
   scopeFilter.value = value
   nextTick(() => {
+    // 筛掉章节后导航可能从两行缩成一行，先同步固定导轨高度，
+    // 再滚到第一节，避免使用缩小前的 scroll-margin 留下多余空白。
+    applyRailHeight()
     const first = tocItems.value[0]
     if (first) selectToc(first.id)
     else scheduleTocUpdate()
@@ -1181,6 +1284,7 @@ onMounted(async () => {
   autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
   await nextTick()
   bindTocScroll()
+  bindRailResize()
 })
 
 onUnmounted(() => {
@@ -1191,12 +1295,19 @@ onUnmounted(() => {
   }
   stopUpdateProgressPolling()
   unbindTocScroll()
+  unbindRailResize()
 })
 
 watch(loading, async (value) => {
   if (value) return
   await nextTick()
   bindTocScroll()
+  bindRailResize()
+})
+
+watch(scopeFilter, async () => {
+  await nextTick()
+  syncRailHeight()
 })
 
 onBeforeUnmount(() => {
@@ -1210,7 +1321,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page settings-page" :class="{ 'is-dirty': isDirty, 'is-desktop-mode': isDesktopMode, 'is-common-mode': !isDesktopMode }">
+  <div ref="pageEl" class="page settings-page" :class="{ 'is-dirty': isDirty, 'is-desktop-mode': isDesktopMode, 'is-common-mode': !isDesktopMode }">
     <header class="page-head">
       <div class="page-heading">
         <p class="page-eyebrow"><UIcon name="i-lucide-settings-2" /> {{ isDesktopMode ? '客户端' : '通用' }}</p>
@@ -1263,7 +1374,7 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <div class="settings-body">
-        <aside class="settings-rail">
+        <aside ref="railEl" class="settings-rail">
           <div v-if="isDesktopMode" class="settings-scope-bar">
             <div class="settings-scope-copy">
               <strong>设置范围</strong>
@@ -1348,6 +1459,67 @@ onBeforeUnmount(() => {
           <h2>图库与扫描 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>扫描根目录可以添加多个，每个目录分别决定扫描照片/视频还是压缩包，互不影响。</p>
         </div>
+
+        <div class="settings-card scan-progress-card" aria-live="polite">
+          <div class="scan-progress-head">
+            <div class="scan-progress-identity">
+              <span
+                class="scan-progress-dot"
+                :class="{
+                  'is-running': scanActive,
+                  'is-cancelled': scanStatus.phase === 'cancelled',
+                  'is-error': scanStatus.phase === 'error'
+                }"
+              />
+              <div>
+                <strong>扫描进度</strong>
+                <small>{{ scanPhaseLabel }}</small>
+              </div>
+            </div>
+            <span class="scan-progress-percent">{{ scanPercent }}%</span>
+          </div>
+          <div class="scan-progress-track">
+            <div class="scan-progress-fill" :style="{ width: `${scanPercent}%` }" />
+          </div>
+          <p class="scan-progress-message">
+            {{ scanStatus.message || '开始扫描后，这里会显示当前阶段、处理数量和终止入口。' }}
+          </p>
+          <div class="scan-progress-meta">
+            <span>范围：<b>{{ scanScopeLabel }}</b></span>
+            <span v-if="scanStatus.total">处理：<b>{{ scanStatus.done }} / {{ scanStatus.total }}</b></span>
+            <span v-if="scanStatus.queued">排队：<b>{{ scanStatus.queued }}</b></span>
+            <span v-if="scanStartedLabel">开始：{{ scanStartedLabel }}</span>
+            <span v-if="!scanActive && scanFinishedLabel">结束：{{ scanFinishedLabel }}</span>
+          </div>
+          <p v-if="scanActive && scanStatus.current" class="scan-progress-current" :title="scanStatus.current">
+            当前：{{ scanStatus.current }}
+          </p>
+          <div class="scan-progress-stats">
+            <span><b>{{ scanStatus.added }}</b> 新增</span>
+            <span><b>{{ scanStatus.updated }}</b> 更新</span>
+            <span><b>{{ scanStatus.skipped }}</b> 未变</span>
+            <span :class="{ 'is-error': scanStatus.errors > 0 }"><b>{{ scanStatus.errors }}</b> 错误</span>
+            <span v-if="scanStatus.removed > 0"><b>{{ scanStatus.removed }}</b> 移除</span>
+          </div>
+          <div class="scan-progress-actions">
+            <button
+              v-if="scanActive"
+              type="button"
+              class="ghost-btn is-danger"
+              :disabled="scanCancelling || scanCancelBusy"
+              @click="requestScanCancel"
+            >
+              <UIcon :name="scanCancelling ? 'i-lucide-loader-circle' : 'i-lucide-square'" :class="{ 'animate-spin': scanCancelling }" />
+              {{ scanCancelling ? '正在终止…' : '终止扫描' }}
+            </button>
+            <button v-else type="button" class="ghost-btn" @click="scan.start()">
+              <UIcon name="i-lucide-scan-line" /> 开始扫描
+            </button>
+            <span v-if="scanActive" class="scan-progress-hint">终止后保留已完成进度，不再继续扫描</span>
+            <span v-else-if="scanStatus.phase === 'cancelled'" class="scan-progress-hint">本次已终止，未完成的文件和后续清理已停止</span>
+          </div>
+        </div>
+
         <div class="settings-card">
           <div class="settings-row is-stack">
             <div class="settings-label">
@@ -1548,13 +1720,13 @@ onBeforeUnmount(() => {
       <section id="settings-info" class="settings-section" :class="sectionClass('settings-info')">
         <div class="settings-section-head">
           <h2>信息显示 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>分别控制相册卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
+          <p>分别控制相册卡片、压缩包卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
         </div>
         <div class="settings-card is-info">
           <div class="settings-row">
             <div class="settings-label">
               <strong>卡片信息</strong>
-              <span>文件名、大小和尺寸关闭后，卡片底部信息区会自动收起。</span>
+              <span>文件名、大小和尺寸关闭后，相册与压缩包卡片会同步隐藏对应信息；条目数和日期仍保留。</span>
             </div>
             <div class="settings-switches is-inline">
               <label class="switch-row">
@@ -1969,6 +2141,17 @@ onBeforeUnmount(() => {
       </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        :open="scanCancelConfirmOpen"
+        title="终止扫描？"
+        message="当前扫描会停止在下一个安全位置；已经写入索引和已生成的进度会保留，未处理的文件、扫描队列和失效索引清理不会继续。之后可以重新开始扫描。"
+        confirm-label="终止扫描"
+        danger
+        :busy="scanCancelBusy"
+        @cancel="scanCancelConfirmOpen = false"
+        @confirm="confirmScanCancel"
+      />
 
       <ConfirmDialog
         :open="confirmImageCacheOpen"

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const { open, status, start } = useScan()
+const { open, status, start, cancel } = useScan()
 const gallery = useGallery()
 
 onMounted(() => {
@@ -12,6 +12,8 @@ const percent = computed(() => {
 })
 
 const finished = computed(() => !status.value.running && status.value.phase === 'done')
+const cancelled = computed(() => status.value.phase === 'cancelled')
+const cancelling = computed(() => status.value.phase === 'cancelling')
 const failed = computed(() => status.value.phase === 'error')
 const hasFfmpeg = computed(() => gallery.clientConfig.value.has_ffmpeg)
 const videoThumbWarning = computed(
@@ -38,6 +40,7 @@ function formatMs(ms: number) {
 }
 
 const phaseText = computed(() => {
+  if (cancelling.value) return '正在终止扫描'
   if (status.value.running) {
     if (status.value.phase === 'collect') return '正在收集文件'
     if (status.value.phase === 'process') {
@@ -50,6 +53,7 @@ const phaseText = computed(() => {
   }
   if (failed.value) return '扫描失败'
   if (finished.value) return '扫描完成'
+  if (cancelled.value) return '扫描已终止'
   if (pendingCount.value > 0 || status.value.phase === 'queued') return '已加入扫描队列'
   return '准备就绪'
 })
@@ -88,6 +92,9 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <span v-else-if="status.running" class="scan-progress-count">准备中…</span>
           <span v-else-if="finished" class="scan-scope">
             媒体 {{ status.media_count + status.favorite_count }}（主图库 {{ status.media_count }} · 收藏 {{ status.favorite_count }}） · 压缩包 {{ status.archive_count }}
+          </span>
+          <span v-else-if="cancelled" class="scan-scope">
+            已保留本次已完成进度 · 新增 {{ status.added }} · 更新 {{ status.updated }}
           </span>
           <span v-else-if="pendingCount > 0" class="scan-progress-count">前面还有 {{ pendingCount }} 个任务</span>
         </div>
@@ -143,7 +150,7 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <div :class="{ 'text-red-400': status.errors > 0 }"><b>{{ status.errors }}</b><span>错误</span></div>
         </div>
 
-        <details v-if="finished || thumbSkippedNote || status.archives > 0" class="scan-details">
+        <details v-if="finished || cancelled || thumbSkippedNote || status.archives > 0" class="scan-details">
           <summary>本轮说明与耗时</summary>
           <div class="scan-details-body">
             <p v-if="thumbSkippedNote" class="scan-note">
@@ -158,7 +165,7 @@ const scopeText = computed(() => status.value.scope || '整个图库')
               <UIcon name="i-lucide-info" />
               <span>压缩包扫描只尝试靠前第一张图做封面，打开预览时才读取完整目录并建立索引。</span>
             </p>
-            <ul v-if="finished && status.total_ms" class="scan-timings">
+            <ul v-if="(finished || cancelled) && status.total_ms" class="scan-timings">
               <li><span>总耗时</span><b>{{ formatMs(status.total_ms) }}</b></li>
               <li><span>收集</span><b>{{ formatMs(status.collect_ms) }}</b></li>
               <li><span>媒体信息</span><b>{{ formatMs(status.media_info_ms) }}</b></li>
@@ -174,18 +181,29 @@ const scopeText = computed(() => status.value.scope || '整个图库')
 
     <template #footer>
       <div class="scan-footer">
-        <span v-if="status.running" class="scan-hint">后台继续；其他目录可加入扫描队列</span>
+        <span v-if="cancelling" class="scan-hint">正在终止；当前文件完成后停止，已完成进度会保留</span>
+        <span v-else-if="status.running" class="scan-hint">后台继续；其他目录可加入扫描队列</span>
         <span v-else-if="pendingCount > 0" class="scan-hint">当前没有运行中的扫描，队列会自动继续</span>
+        <span v-else-if="cancelled" class="scan-hint">扫描已终止，未完成的文件和后续清理已停止</span>
         <span v-else-if="status.thumb_skipped" class="scan-hint">
           原图模式 · 图片缩略图跳过<template v-if="status.videos"> · 视频封面扫描期生成</template>
         </span>
         <span v-else class="scan-hint">扫描会校验并补生成缩略图；参数未变时复用已有缓存 · 压缩包打开时索引</span>
         <div class="flex items-center gap-2">
-          <UButton v-if="!scanBusy" color="primary" variant="solid" class="scan-action" @click="start()">
-            {{ finished ? '重新扫描全库' : '开始扫描' }}
+          <UButton
+            v-if="scanBusy && !cancelling"
+            color="error"
+            variant="soft"
+            class="scan-action"
+            @click="cancel"
+          >
+            终止扫描
           </UButton>
-          <UButton v-else color="neutral" variant="soft" class="scan-action" disabled>
-            {{ status.running ? '扫描进行中' : '已加入队列' }}
+          <UButton v-else-if="cancelling" color="neutral" variant="soft" class="scan-action" disabled>
+            正在终止…
+          </UButton>
+          <UButton v-if="!scanBusy" color="primary" variant="solid" class="scan-action" @click="start()">
+            {{ finished || cancelled ? '重新扫描全库' : '开始扫描' }}
           </UButton>
           <UButton color="neutral" variant="ghost" class="scan-action" @click="open = false">关闭</UButton>
         </div>

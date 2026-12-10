@@ -8,6 +8,9 @@ const api = useApi()
 const gallery = useGallery()
 const { imageLayout } = useImageLayout()
 const { columns, pageSize } = gallery
+const showArchiveName = computed(() => gallery.clientConfig.value.show_file_name !== false)
+const showArchiveSize = computed(() => gallery.clientConfig.value.show_file_size !== false)
+const showArchiveDimensions = computed(() => gallery.clientConfig.value.show_dimensions !== false)
 const { folder, treeMode, search, sort, dir, items, total, loading, recentArchiveId } = archives
 const maxColumns = 16
 const page = ref(1)
@@ -20,10 +23,11 @@ const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.imag
 const indexedItems = computed(() => items.value.filter(isPreviewable))
 const unindexedItems = computed(() => items.value.filter((archive) => !isPreviewable(archive)))
 const pageCount = computed(() => Math.max(1, Math.ceil(indexedItems.value.length / pageSize.value)))
-const pagedArchives = computed(() => {
-  const start = (page.value - 1) * pageSize.value
-  return indexedItems.value.slice(start, start + pageSize.value)
-})
+// page 表示当前已经展开到第几页；滚到底部时按页追加，而不是替换当前页。
+const pagedArchives = computed(() =>
+  indexedItems.value.slice(0, page.value * pageSize.value)
+)
+const hasMore = computed(() => page.value < pageCount.value)
 const { generation, openModal } = useScan()
 const bootError = ref('')
 const deleteTarget = ref<ArchiveItem | null>(null)
@@ -33,6 +37,23 @@ const deleteError = ref('')
 const coverFailed = ref<Record<number, boolean>>({})
 const coverRatios = ref<Record<number, number>>({})
 const coverLoaded = ref<Record<number, boolean>>({})
+
+async function loadMoreArchivePage() {
+  if (!hasMore.value) return
+  page.value = Math.min(pageCount.value, page.value + 1)
+  pageInput.value = String(page.value)
+  await nextTick()
+}
+
+useLoadMoreOnScroll({
+  container: mainEl,
+  hasMore,
+  loading,
+  count: computed(() => pagedArchives.value.length),
+  trigger: columns,
+  loadMore: loadMoreArchivePage,
+  threshold: 520
+})
 
 function markCoverFailed(id: number) {
   coverFailed.value[id] = true
@@ -52,9 +73,9 @@ function coverStyle(id: number) {
 }
 
 const featuredArchive = computed<ArchiveItem | null>(() => {
-  if (page.value !== 1 || folder.value || search.value.trim() || !recentArchiveId.value) return null
+  if (folder.value || search.value.trim() || !recentArchiveId.value) return null
   return (
-    pagedArchives.value.find(
+    indexedItems.value.find(
       (archive) => archive.id === recentArchiveId.value && archive.cache_ready
     ) || null
   )
@@ -202,18 +223,22 @@ function jumpToArchiveStart() {
   )
 }
 
-function prevArchivePage() {
-  if (page.value <= 1) return
-  page.value -= 1
-  pageInput.value = String(page.value)
-  nextTick(jumpToArchiveStart)
-}
-
-function nextArchivePage() {
-  if (page.value >= pageCount.value) return
-  page.value += 1
-  pageInput.value = String(page.value)
-  nextTick(jumpToArchiveStart)
+function jumpToArchive(archive: ArchiveItem) {
+  const container = mainEl.value
+  if (!container) return
+  const target = container.querySelector<HTMLElement>(
+    `[data-archive-id="${archive.id}"]`
+  )
+  if (!target) {
+    jumpToArchiveStart()
+    return
+  }
+  const containerRect = container.getBoundingClientRect()
+  const targetRect = target.getBoundingClientRect()
+  container.scrollTop = Math.max(
+    0,
+    container.scrollTop + targetRect.top - containerRect.top - 12
+  )
 }
 
 const ARCHIVE_RETURN_KEY = 'archives.return-focus'
@@ -276,7 +301,15 @@ async function restoreArchiveFocus() {
   const saved = takeArchiveReturn()
   if (!saved) return
 
-  page.value = Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value)
+  const targetIndex = indexedItems.value.findIndex((archive) => archive.id === saved.id)
+  if (targetIndex >= 0) {
+    page.value = Math.min(
+      pageCount.value,
+      Math.floor(targetIndex / pageSize.value) + 1
+    )
+  } else {
+    page.value = Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value)
+  }
   pageInput.value = String(page.value)
   await nextTick()
 
@@ -288,6 +321,11 @@ async function restoreArchiveFocus() {
     if (!target) {
       await new Promise<void>((resolve) => setTimeout(resolve, 40))
     }
+  }
+  if (!target && page.value < pageCount.value) {
+    page.value = pageCount.value
+    await nextTick()
+    target = container.querySelector<HTMLElement>(`[data-archive-id="${saved.id}"]`)
   }
   if (!target) {
     container.scrollTop = saved.scrollTop
@@ -309,10 +347,12 @@ async function jumpPage() {
     return
   }
   const target = Math.min(Math.max(parsed, 1), pageCount.value)
+  const targetArchive = indexedItems.value[(target - 1) * pageSize.value]
   page.value = target
   pageInput.value = String(target)
   await nextTick()
-  jumpToArchiveStart()
+  if (targetArchive) jumpToArchive(targetArchive)
+  else jumpToArchiveStart()
 }
 
 function changeSort() {
@@ -439,8 +479,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div v-if="pageCount > 1" class="archive-page-summary">
-          <b>第 {{ page }}</b> / {{ pageCount }} 页
-          <span class="archive-loaded-count">本页 {{ pagedArchives.length }} 个 · 共 {{ total }} 个</span>
+          <b>已加载 {{ page }}</b> / {{ pageCount }} 页
+          <span class="archive-loaded-count">已显示 {{ pagedArchives.length }} 个 · 共 {{ total }} 个</span>
         </div>
 
         <label v-if="pageCount > 1" class="archive-page-jump">
@@ -596,6 +636,9 @@ onBeforeUnmount(() => {
             :meta-text="archiveMetaText(archiveAt(index))"
             :count-text="archiveCountText(archiveAt(index))"
             :date-text="formatDateTime(new Date(archiveAt(index).mtime * 1000).toISOString())"
+            :show-name="showArchiveName"
+            :show-size="showArchiveSize"
+            :show-dimensions="showArchiveDimensions"
             @open="rememberArchiveOpen(archiveAt(index))"
             @delete="requestDelete(archiveAt(index))"
             @cover-load="onCoverLoad(archiveAt(index).id, $event)"
@@ -621,6 +664,9 @@ onBeforeUnmount(() => {
           :meta-text="archiveMetaText(archive)"
           :count-text="archiveCountText(archive)"
           :date-text="formatDateTime(new Date(archive.mtime * 1000).toISOString())"
+          :show-name="showArchiveName"
+          :show-size="showArchiveSize"
+          :show-dimensions="showArchiveDimensions"
           @open="rememberArchiveOpen(archive)"
           @delete="requestDelete(archive)"
           @cover-load="onCoverLoad(archive.id, $event)"
@@ -666,7 +712,23 @@ onBeforeUnmount(() => {
       </section>
     </template>
 
-    <div v-else-if="loading" class="archive-grid">
+    <div
+      v-if="items.length && indexedItems.length"
+      class="infinite-foot archive-infinite-foot"
+      aria-live="polite"
+    >
+      <span v-if="loading && hasMore">
+        <UIcon name="i-lucide-loader-circle" class="animate-spin" />
+        正在加载更多压缩包
+      </span>
+      <span v-else-if="hasMore">
+        继续下滑加载更多 · 已显示 {{ pagedArchives.length }} / {{ indexedItems.length }} 个
+        <button type="button" class="infinite-more" @click="loadMoreArchivePage">立即加载</button>
+      </span>
+      <span v-else>已加载全部 {{ indexedItems.length }} 个压缩包</span>
+    </div>
+
+    <div v-if="!items.length && loading" class="archive-grid">
       <div v-for="n in 8" :key="n" class="archive-card is-skeleton">
         <div class="archive-cover" />
         <div class="archive-body">
@@ -676,7 +738,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else class="empty-state">
+    <div v-else-if="!items.length" class="empty-state">
       <div class="empty-icon"><UIcon name="i-lucide-archive" /></div>
       <strong>{{ emptyTitle }}</strong>
       <p>{{ emptyHint }}</p>

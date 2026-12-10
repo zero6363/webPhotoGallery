@@ -22,18 +22,26 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
   let busy = false
   let frame = 0
   let bound: HTMLElement | null = null
+  let scrollTick = 0
+  let loadedAtTick = 0
+  let lastCount = options.count.value
 
   async function check() {
     if (!import.meta.client || busy || options.paused?.value || !options.hasMore.value || options.loading.value) return
+    // 每次用户滚动只补一页；内容追加后必须再次滚动才会继续加载，
+    // 避免首屏测量时把整库一次性拉完。
+    if (loadedAtTick === scrollTick) return
     const el = options.container.value
     if (!el) return
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight
     if (distance > threshold) return
 
     busy = true
+    const tick = scrollTick
     try {
       await options.loadMore()
       await nextTick()
+      loadedAtTick = tick
     } catch {
       // 失败时保留已有内容，下一次滚动会再次尝试。
     } finally {
@@ -49,12 +57,18 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
     })
   }
 
+  function onScroll() {
+    scrollTick += 1
+    schedule()
+  }
+
   function bind(el: HTMLElement | null) {
     if (bound === el) return
-    bound?.removeEventListener('scroll', schedule)
+    bound?.removeEventListener('scroll', onScroll)
     bound = el
-    bound?.addEventListener('scroll', schedule, { passive: true })
-    if (bound) void check()
+    bound?.addEventListener('scroll', onScroll, { passive: true })
+    // 初始页由页面自己加载；这里不主动补页，必须等用户滚动。
+    loadedAtTick = scrollTick
   }
 
   onMounted(async () => {
@@ -64,6 +78,10 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
   })
 
   watch(options.container, (el) => bind(el))
+  watch(options.count, (value) => {
+    if (value < lastCount) loadedAtTick = scrollTick
+    lastCount = value
+  })
   watch(
     [options.hasMore, options.loading, options.count, () => options.trigger?.value, () => options.paused?.value],
     () => nextTick(schedule)
@@ -71,7 +89,7 @@ export function useLoadMoreOnScroll(options: LoadMoreOnScrollOptions) {
 
   onBeforeUnmount(() => {
     if (frame) cancelAnimationFrame(frame)
-    bound?.removeEventListener('scroll', schedule)
+    bound?.removeEventListener('scroll', onScroll)
     window.removeEventListener('resize', schedule)
   })
 }

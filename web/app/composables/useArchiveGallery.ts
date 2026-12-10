@@ -12,6 +12,8 @@ export interface ArchiveItem {
   indexed: boolean
   fingerprint: string
   cover?: string | null
+  cover_width?: number
+  cover_height?: number
   preview_entries?: number[]
   cache_ready: boolean
   progress?: { last_index: number; updated_at: string } | null

@@ -21,6 +21,8 @@ const emit = defineEmits<{ open: []; ratio: [ratio: number] }>()
 const loaded = ref(false)
 const failed = ref(false)
 const naturalRatio = ref<number | null>(null)
+const naturalWidth = ref(0)
+const naturalHeight = ref(0)
 const gallery = useGallery()
 const { frameStyleFor } = useImageLayout()
 
@@ -36,6 +38,8 @@ const frameStyle = computed(() => frameStyleFor(ratio.value))
 function onImageLoad(event: Event) {
   const image = event.target as HTMLImageElement
   if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+    naturalWidth.value = image.naturalWidth
+    naturalHeight.value = image.naturalHeight
     naturalRatio.value = image.naturalWidth / image.naturalHeight
     // 压缩包索引默认不读取每张图的宽高，等原图解码后把真实比例交给网格重排。
     emit('ratio', naturalRatio.value)
@@ -45,11 +49,13 @@ function onImageLoad(event: Event) {
 const src = computed(
   () => `/api/archives/${props.archiveId}/entries/${props.entry.index}/file`
 )
+const displayWidth = computed(() => props.entry.width || naturalWidth.value)
+const displayHeight = computed(() => props.entry.height || naturalHeight.value)
 const meta = computed(() => {
   const bits: string[] = []
   if (props.showSize) bits.push(formatBytes(props.entry.size))
-  if (props.showDimensions && props.entry.width && props.entry.height) {
-    bits.push(`${props.entry.width}×${props.entry.height}`)
+  if (props.showDimensions && displayWidth.value && displayHeight.value) {
+    bits.push(`${displayWidth.value}×${displayHeight.value}`)
   }
   return bits.join(' · ')
 })

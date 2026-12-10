@@ -14,7 +14,7 @@ const route = useRoute()
 const api = useApi()
 const gallery = useGallery()
 const { imageLayout, layoutClass } = useImageLayout()
-const { columns, pageSize, listDisplay } = gallery
+const { columns, pageSize } = gallery
 
 const archive = ref<ArchiveDetail | null>(null)
 const loading = ref(true)
@@ -47,9 +47,9 @@ const dir = useState<'asc' | 'desc'>('archive.reader.dir', () => 'asc')
 
 const maxColumns = 16
 const displayColumns = computed(() => Math.min(columns.value, maxColumns))
-const showArchiveName = computed(() => listDisplay.value.name !== false)
-const showArchiveSize = computed(() => listDisplay.value.size !== false)
-const showArchiveDimensions = computed(() => listDisplay.value.dimensions !== false)
+const showArchiveName = computed(() => gallery.clientConfig.value.show_file_name !== false)
+const showArchiveSize = computed(() => gallery.clientConfig.value.show_file_size !== false)
+const showArchiveDimensions = computed(() => gallery.clientConfig.value.show_dimensions !== false)
 
 function closeDetailMenu() {
   detailMenu.value?.removeAttribute('open')

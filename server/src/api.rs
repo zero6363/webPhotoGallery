@@ -329,6 +329,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{id}/delete", post(delete_media_item))
         .route("/api/scan", post(scan_start))
         .route("/api/scan/status", get(scan_status))
+        .route("/api/scan/cancel", post(scan_cancel))
         .route("/api/migrate/preview", post(migrate_preview))
         .route("/api/migrate/start", post(migrate_start))
         .route("/api/migrate/status", get(migrate_status))
@@ -1207,13 +1208,16 @@ async fn archives(
         .map(|archive| {
             let cache_ready = archive_cache::is_cached(&state, archive);
             let progress = state.db.progress_for(archive.id);
-            let preview_entries: Vec<i64> = state
-                .db
-                .archive_entries(archive.id, true)
-                .into_iter()
+            let image_entries = state.db.archive_entries(archive.id, true);
+            let preview_entries: Vec<i64> = image_entries
+                .iter()
                 .take(8)
                 .map(|entry| entry.index)
                 .collect();
+            let cover_meta = archive
+                .cover_entry
+                .and_then(|index| image_entries.iter().find(|entry| entry.index == index))
+                .or_else(|| image_entries.first());
             json!({
                 "id": archive.id,
                 "name": archive.name,
@@ -1226,6 +1230,8 @@ async fn archives(
                 "indexed": archive.indexed,
                 "fingerprint": archive.fingerprint,
                 "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", archive.id, cover_version)) } else { json!(null) },
+                "cover_width": cover_meta.map(|entry| entry.width).unwrap_or(0),
+                "cover_height": cover_meta.map(|entry| entry.height).unwrap_or(0),
                 "preview_entries": preview_entries,
                 "cache_ready": cache_ready,
                 "progress": progress.map(|(last_index, updated_at)| json!({
@@ -2177,6 +2183,20 @@ async fn scan_start(
 
 async fn scan_status(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!(scan::status(&state)))
+}
+
+async fn scan_cancel(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    let status = scan::status(&state);
+    if status.phase == "cancelling" {
+        return Ok(Json(json!({"ok": true, "status": status})));
+    }
+    if !scan::cancel_scan(&state) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "当前没有正在运行或等待中的扫描",
+        ));
+    }
+    Ok(Json(json!({"ok": true, "status": scan::status(&state)})))
 }
 
 async fn update_check(State(state): State<AppState>) -> ApiResult<Json<crate::update::UpdateCheck>> {

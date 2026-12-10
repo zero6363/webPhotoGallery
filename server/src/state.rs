@@ -10,6 +10,9 @@ use std::sync::{Arc, Mutex, RwLock};
 pub struct ScanStatus {
     pub running: bool,
     pub phase: String,
+    /// 本次扫描是否被用户终止。终止时保留已经写入索引的进度，
+    /// 不执行后续文件处理和失效索引清理。
+    pub cancelled: bool,
     pub total: usize,
     pub done: usize,
     pub added: usize,
@@ -65,6 +68,7 @@ impl Default for ScanStatus {
         Self {
             running: false,
             phase: "idle".into(),
+            cancelled: false,
             total: 0,
             done: 0,
             added: 0,
@@ -142,6 +146,8 @@ pub struct AppState {
     pub scan: Arc<Mutex<ScanStatus>>,
     pub scan_queue: Arc<Mutex<VecDeque<Option<String>>>>,
     pub scan_worker_running: Arc<AtomicBool>,
+    /// 用户请求终止当前扫描后置位；扫描线程在安全边界检查并退出。
+    pub scan_cancel_requested: Arc<AtomicBool>,
     pub archive_progress: Arc<Mutex<HashMap<i64, ArchiveProgress>>>,
     pub archive_cache_queue: Arc<Mutex<VecDeque<i64>>>,
     pub archive_cache_worker_running: Arc<AtomicBool>,
@@ -172,6 +178,7 @@ impl AppState {
             scan: Arc::new(Mutex::new(ScanStatus::default())),
             scan_queue: Arc::new(Mutex::new(VecDeque::new())),
             scan_worker_running: Arc::new(AtomicBool::new(false)),
+            scan_cancel_requested: Arc::new(AtomicBool::new(false)),
             archive_progress: Arc::new(Mutex::new(HashMap::new())),
             archive_cache_queue: Arc::new(Mutex::new(VecDeque::new())),
             archive_cache_worker_running: Arc::new(AtomicBool::new(false)),

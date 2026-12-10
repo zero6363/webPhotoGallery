@@ -14,6 +14,7 @@ const scanBusy = computed(
     scanStatus.value.phase === 'queued'
 )
 const scanLabel = computed(() => {
+  if (scanStatus.value.phase === 'cancelling') return '终止中'
   if (scanStatus.value.running) {
     if (scanStatus.value.total > 0) {
       const percent = Math.min(
@@ -26,6 +27,7 @@ const scanLabel = computed(() => {
   }
   if (scanStatus.value.queued > 0) return `排队 ${scanStatus.value.queued}`
   if (scanStatus.value.phase === 'queued') return '准备扫描'
+  if (scanStatus.value.phase === 'cancelled') return '已终止'
   return '扫描'
 })
 

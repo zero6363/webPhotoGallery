@@ -14,7 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use walkdir::WalkDir;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanOutcome {
+    Completed,
+    Cancelled,
+}
+
 pub fn start_scan(state: &AppState, path: Option<String>) -> bool {
+    // 上一次扫描还在终止收尾时不允许再入队，避免新旧任务共用取消标志。
+    if state.scan_cancel_requested.load(Ordering::Acquire) {
+        return false;
+    }
     let requested = path
         .map(|value| value.trim().trim_end_matches(['\\', '/']).to_string())
         .filter(|value| !value.is_empty());
@@ -70,6 +80,93 @@ pub fn start_scan(state: &AppState, path: Option<String>) -> bool {
         std::thread::spawn(move || scan_queue_worker(state));
     }
     true
+}
+
+/// 终止当前扫描或清空尚未开始的扫描队列。
+/// 正在扫描时只设置取消标志并清空队列；扫描线程会在安全边界保留已完成的
+/// 索引写入后退出，不执行剩余的清理和收尾。
+pub fn cancel_scan(state: &AppState) -> bool {
+    let (running, queued, phase) = state
+        .scan
+        .lock()
+        .map(|s| (s.running, s.queued, s.phase.clone()))
+        .unwrap_or((false, 0, String::new()));
+    if !running && queued == 0 && phase != "queued" && phase != "cancelling" {
+        return false;
+    }
+
+    if running {
+        state.scan_cancel_requested.store(true, Ordering::Release);
+        if let Ok(mut queue) = state.scan_queue.lock() {
+            queue.clear();
+        }
+        state.set_scan_status(|s| {
+            s.phase = "cancelling".into();
+            s.message = "正在终止扫描：当前文件完成后停止，已完成的进度会保留".into();
+            s.queued = 0;
+            s.queue.clear();
+        });
+    } else {
+        state.scan_cancel_requested.store(false, Ordering::Release);
+        if let Ok(mut queue) = state.scan_queue.lock() {
+            queue.clear();
+        }
+        state.set_scan_status(|s| {
+            s.running = false;
+            s.phase = "cancelled".into();
+            s.cancelled = true;
+            s.queued = 0;
+            s.queue.clear();
+            s.current.clear();
+            s.finished_at = Some(util::now_local_string());
+            s.message = "已终止扫描队列：尚未开始的任务已取消".into();
+        });
+    }
+    true
+}
+
+fn is_cancelled(state: &AppState) -> bool {
+    state.scan_cancel_requested.load(Ordering::Acquire)
+}
+
+fn finish_cancelled_scan(state: &AppState, started: Instant) -> ScanOutcome {
+    state.refresh_scan_counts();
+    let (done, total, added, updated, skipped, errors) = state
+        .scan
+        .lock()
+        .map(|s| {
+            (
+                s.done,
+                s.total,
+                s.added,
+                s.updated,
+                s.skipped,
+                s.errors,
+            )
+        })
+        .unwrap_or((0, 0, 0, 0, 0, 0));
+    state.set_scan_status(|s| {
+        s.phase = "cancelled".into();
+        s.cancelled = true;
+        s.running = false;
+        s.queued = 0;
+        s.queue.clear();
+        s.current.clear();
+        s.finished_at = Some(util::now_local_string());
+        s.total_ms = started.elapsed().as_millis() as u64;
+        s.message = if total > 0 {
+            format!(
+                "已终止扫描：处理到 {} / {}，新增 {}，更新 {}，未变 {}，错误 {}；未完成的文件和后续清理已停止",
+                done, total, added, updated, skipped, errors
+            )
+        } else {
+            format!(
+                "已终止扫描：新增 {}，更新 {}，未变 {}，错误 {}；未完成的文件和后续清理已停止",
+                added, updated, skipped, errors
+            )
+        };
+    });
+    ScanOutcome::Cancelled
 }
 
 fn scan_scope_label(path: Option<&str>) -> String {
@@ -297,7 +394,7 @@ fn scan_queue_worker(state: AppState) {
                 s.running = false;
                 s.queued = 0;
                 s.queue.clear();
-                if s.phase != "error" {
+                if s.phase != "error" && s.phase != "cancelled" {
                     s.phase = "done".into();
                 }
                 s.finished_at = Some(util::now_local_string());
@@ -319,6 +416,26 @@ fn scan_queue_worker(state: AppState) {
             break;
         };
 
+        // 终止请求可能发生在上一次扫描刚结束、任务已经从队列弹出的瞬间。
+        // 此时不要启动新扫描，直接收尾为已终止。
+        if state.scan_cancel_requested.swap(false, Ordering::AcqRel) {
+            if let Ok(mut queue) = state.scan_queue.lock() {
+                queue.clear();
+            }
+            state.set_scan_status(|s| {
+                s.running = false;
+                s.phase = "cancelled".into();
+                s.cancelled = true;
+                s.queued = 0;
+                s.queue.clear();
+                s.current.clear();
+                s.finished_at = Some(util::now_local_string());
+                s.message = "已终止扫描：任务在开始前被取消".into();
+            });
+            state.scan_worker_running.store(false, Ordering::Release);
+            break;
+        }
+
         let labels = {
             let Ok(queue) = state.scan_queue.lock() else {
                 continue;
@@ -332,6 +449,7 @@ fn scan_queue_worker(state: AppState) {
         state.set_scan_status(|s| {
             s.running = true;
             s.phase = "collect".into();
+            s.cancelled = false;
             s.scope = scope.clone();
             s.queued = labels.len();
             s.queue = labels;
@@ -370,15 +488,38 @@ fn scan_queue_worker(state: AppState) {
             s.finished_at = None;
         });
 
-        let result = scan_worker(&state, job.as_deref().map(Path::new));
+        let outcome = match scan_worker(&state, job.as_deref().map(Path::new)) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                state.set_scan_status(|s| {
+                    s.phase = "error".into();
+                    s.message = format!("扫描失败: {}", err);
+                    s.finished_at = Some(util::now_local_string());
+                });
+                state.refresh_scan_counts();
+                ScanOutcome::Completed
+            }
+        };
         state.refresh_scan_counts();
-        if let Err(err) = result {
+
+        if outcome == ScanOutcome::Cancelled {
+            // 清理取消标志并保证队列不会在下一次循环被重新拾起。
+            state.scan_cancel_requested.store(false, Ordering::Release);
+            if let Ok(mut queue) = state.scan_queue.lock() {
+                queue.clear();
+            }
             state.set_scan_status(|s| {
-                s.phase = "error".into();
-                s.message = format!("扫描失败: {}", err);
+                s.running = false;
+                s.phase = "cancelled".into();
+                s.cancelled = true;
+                s.queued = 0;
+                s.queue.clear();
                 s.finished_at = Some(util::now_local_string());
             });
+            state.scan_worker_running.store(false, Ordering::Release);
+            break;
         }
+        state.scan_cancel_requested.store(false, Ordering::Release);
 
         let remaining = state
             .scan_queue
@@ -531,9 +672,9 @@ fn process_media_job(state: &AppState, job: MediaJob) {
     }
 }
 
-fn run_media_jobs(state: &AppState, jobs: Vec<MediaJob>, threads: usize) {
+fn run_media_jobs(state: &AppState, jobs: Vec<MediaJob>, threads: usize) -> bool {
     if jobs.is_empty() {
-        return;
+        return is_cancelled(state);
     }
     let threads = threads.max(1).min(jobs.len());
     let queue = Arc::new(Mutex::new(jobs.into_iter().collect::<VecDeque<_>>()));
@@ -541,6 +682,9 @@ fn run_media_jobs(state: &AppState, jobs: Vec<MediaJob>, threads: usize) {
         for _ in 0..threads {
             let queue = Arc::clone(&queue);
             scope.spawn(move || loop {
+                if is_cancelled(state) {
+                    break;
+                }
                 let job = queue
                     .lock()
                     .ok()
@@ -548,14 +692,21 @@ fn run_media_jobs(state: &AppState, jobs: Vec<MediaJob>, threads: usize) {
                 let Some(job) = job else {
                     break;
                 };
+                if is_cancelled(state) {
+                    break;
+                }
                 process_media_job(state, job);
             });
         }
     });
+    is_cancelled(state)
 }
 
-fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
+fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOutcome> {
     let scan_started = Instant::now();
+    if is_cancelled(state) {
+        return Ok(finish_cancelled_scan(state, scan_started));
+    }
     let cfg = state.config();
     let scan_threads = cfg.scan_threads.clamp(1, 16) as usize;
     let base = state.base.as_ref();
@@ -683,6 +834,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
     let mut archive_files: Vec<(PathBuf, Option<IndexedMeta>)> = Vec::new();
     let mut external_roots: Vec<PathBuf> = Vec::new();
     for root in &kept {
+        if is_cancelled(state) {
+            return Ok(finish_cancelled_scan(state, scan_started));
+        }
         let scan_options = cfg.scan_options_for_scope(root);
 
         let index_result: anyhow::Result<Option<Vec<filehash::IndexRecord>>> = if use_filehash {
@@ -704,6 +858,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
                 external_roots.push(root.clone());
                 let mut imported = 0usize;
                 for record in records {
+                    if is_cancelled(state) {
+                        return Ok(finish_cancelled_scan(state, scan_started));
+                    }
                     let Some(path) = external_file_path(
                         &cfg,
                         base,
@@ -763,6 +920,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
             }
             true
         }) {
+            if is_cancelled(state) {
+                return Ok(finish_cancelled_scan(state, scan_started));
+            }
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_file() {
                 continue;
@@ -796,6 +956,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
             }
             true
         }) {
+            if is_cancelled(state) {
+                return Ok(finish_cancelled_scan(state, scan_started));
+            }
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_file() {
                 continue;
@@ -809,6 +972,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
         }
     }
 
+    if is_cancelled(state) {
+        return Ok(finish_cancelled_scan(state, scan_started));
+    }
     let collect_ms = scan_started.elapsed().as_millis() as u64;
     let total = files.len() + favorite_files.len() + archive_files.len();
     let images = files.iter().filter(|(_, kind, _)| *kind == "image").count();
@@ -864,8 +1030,12 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
                 s.finished_at = Some(util::now_local_string());
                 s.current.clear();
             });
-            return Ok(());
+            return Ok(ScanOutcome::Completed);
         }
+    }
+
+    if is_cancelled(state) {
+        return Ok(finish_cancelled_scan(state, scan_started));
     }
 
     let mut seen_media: HashSet<String> = HashSet::new();
@@ -903,14 +1073,20 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
     }
 
     let media_started = Instant::now();
-    run_media_jobs(state, jobs, scan_threads);
+    let media_cancelled = run_media_jobs(state, jobs, scan_threads);
     let media_ms = media_started.elapsed().as_millis() as u64;
     state.set_scan_status(|s| {
         s.media_ms = media_ms;
     });
+    if media_cancelled {
+        return Ok(finish_cancelled_scan(state, scan_started));
+    }
 
     let archive_started = Instant::now();
     for (path, indexed) in &archive_files {
+        if is_cancelled(state) {
+            return Ok(finish_cancelled_scan(state, scan_started));
+        }
         let path_str = util::path_string(path);
         seen_archives.insert(path_str.clone());
         let (size, mtime) = if let Some(meta) = indexed {
@@ -999,8 +1175,18 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
     });
 
     // 清理本次没有扫到的记录
+    if is_cancelled(state) {
+        return Ok(finish_cancelled_scan(state, scan_started));
+    }
     let cleanup_started = Instant::now();
+    state.set_scan_status(|s| {
+        s.phase = "cleanup".into();
+        s.message = "正在清理本次未扫描到的失效索引…".into();
+    });
     for (id, path, _, _, thumb_key, source, missing) in state.db.all_media_paths() {
+        if is_cancelled(state) {
+            return Ok(finish_cancelled_scan(state, scan_started));
+        }
         if seen_media.contains(&path) {
             continue;
         }
@@ -1025,6 +1211,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
         }
     }
     for (id, path, _) in state.db.all_archive_paths() {
+        if is_cancelled(state) {
+            return Ok(finish_cancelled_scan(state, scan_started));
+        }
         if seen_archives.contains(&path) {
             continue;
         }
@@ -1047,6 +1236,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
         }
     }
 
+    if is_cancelled(state) {
+        return Ok(finish_cancelled_scan(state, scan_started));
+    }
     state.db.set_meta("last_scan_at", &util::now_local_string())?;
     state.db.set_meta("scan_done", "1")?;
     state.refresh_scan_counts();
@@ -1080,6 +1272,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
     };
     state.set_scan_status(|s| {
         s.phase = "done".into();
+        s.cancelled = false;
         s.cleanup_ms = cleanup_ms;
         s.total_ms = scan_started.elapsed().as_millis() as u64;
         s.finished_at = Some(util::now_local_string());
@@ -1089,7 +1282,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<()> {
             s.added, s.updated, s.skipped, s.removed, s.errors, thumb_note, external_note
         );
     });
-    Ok(())
+    Ok(ScanOutcome::Completed)
 }
 
 fn platform_path(path: PathBuf) -> PathBuf {

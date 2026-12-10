@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { ArchiveItem } from '~/composables/useArchiveGallery'
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     archive: ArchiveItem
     coverStyle?: Record<string, string | number>
@@ -11,12 +11,18 @@ withDefaults(
     metaText: string
     countText: string
     dateText: string
+    showName?: boolean
+    showSize?: boolean
+    showDimensions?: boolean
   }>(),
   {
     coverStyle: undefined,
     coverFailed: false,
     coverLoaded: false,
-    deleting: false
+    deleting: false,
+    showName: true,
+    showSize: true,
+    showDimensions: true
   }
 )
 
@@ -26,6 +32,34 @@ const emit = defineEmits<{
   coverLoad: [event: Event]
   coverError: []
 }>()
+
+const naturalWidth = ref(0)
+const naturalHeight = ref(0)
+
+function onCoverLoad(event: Event) {
+  const image = event.target as HTMLImageElement
+  if (image.naturalWidth > 0 && image.naturalHeight > 0) {
+    naturalWidth.value = image.naturalWidth
+    naturalHeight.value = image.naturalHeight
+  }
+  emit('coverLoad', event)
+}
+
+const coverWidth = computed(
+  () => props.archive.cover_width || naturalWidth.value
+)
+const coverHeight = computed(
+  () => props.archive.cover_height || naturalHeight.value
+)
+
+const meta = computed(() => {
+  const bits: string[] = []
+  if (props.showSize) bits.push(formatBytes(props.archive.size))
+  if (props.showDimensions && coverWidth.value && coverHeight.value) {
+    bits.push(`${coverWidth.value}×${coverHeight.value}`)
+  }
+  return bits.join(' · ')
+})
 </script>
 
 <template>
@@ -33,6 +67,7 @@ const emit = defineEmits<{
     <NuxtLink
       :to="`/archives/${archive.id}`"
       class="archive-card"
+      :title="showName ? archive.name : undefined"
       @click="emit('open')"
     >
       <div
@@ -45,7 +80,7 @@ const emit = defineEmits<{
           :alt="archive.name"
           loading="lazy"
           :class="{ 'is-loaded': coverLoaded }"
-          @load="emit('coverLoad', $event)"
+          @load="onCoverLoad"
           @error="emit('coverError')"
         />
         <div v-else class="archive-cover-empty">
@@ -60,10 +95,11 @@ const emit = defineEmits<{
         <span class="archive-shine" />
       </div>
       <div class="archive-body">
-        <strong class="archive-title" :title="archive.name">{{ archive.name }}</strong>
-        <p class="archive-meta">
-          {{ formatBytes(archive.size) }} ·
-          {{ metaText }}
+        <strong v-if="showName" class="archive-title" :title="archive.name">{{ archive.name }}</strong>
+        <p v-if="meta || metaText" class="archive-meta">
+          <template v-if="meta">{{ meta }}</template>
+          <template v-if="meta && metaText"> · </template>
+          <template v-if="metaText">{{ metaText }}</template>
         </p>
         <div class="archive-foot">
           <span v-if="archive.indexed"><UIcon name="i-lucide-images" /> {{ countText }}</span>

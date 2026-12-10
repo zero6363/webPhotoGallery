@@ -7,8 +7,34 @@ const gallery = useFavoriteGallery()
 const shared = useGallery()
 const { imageLayout } = useImageLayout()
 const { items, total, loading, hasMore, search, sort, dir } = gallery
-const { columns } = shared
+const { columns: sharedColumns } = shared
 const maxColumns = 16
+const FAVORITES_COLUMNS_KEY = 'favorites.columns'
+const columns = useState<number>('favorites.columns', () => {
+  if (import.meta.client) {
+    const saved = Number(localStorage.getItem(FAVORITES_COLUMNS_KEY) || 0)
+    if (Number.isFinite(saved) && saved >= 1) {
+      return Math.min(maxColumns, Math.max(1, Math.trunc(saved)))
+    }
+  }
+  return Math.min(maxColumns, Math.max(1, sharedColumns.value || 5))
+})
+if (import.meta.client) {
+  watch(columns, (value) => {
+    const next = Math.min(maxColumns, Math.max(1, Math.trunc(Number(value) || 1)))
+    if (next !== value) {
+      columns.value = next
+      return
+    }
+    localStorage.setItem(FAVORITES_COLUMNS_KEY, String(next))
+  })
+}
+function normalizeColumns() {
+  columns.value = Math.min(
+    maxColumns,
+    Math.max(1, Math.trunc(Number(columns.value) || 1))
+  )
+}
 const displayColumns = computed(() => {
   const n = items.value.length
   if (!n) return Math.min(columns.value, 2)
@@ -210,7 +236,18 @@ onBeforeUnmount(() => {
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
           </button>
-          <span>{{ displayColumns }}</span>
+          <input
+            v-model.number="columns"
+            class="column-number"
+            type="number"
+            min="1"
+            :max="maxColumns"
+            step="1"
+            aria-label="收藏目录列数（1–16）"
+            title="收藏目录列数，可设置 1–16"
+            @change="normalizeColumns"
+            @blur="normalizeColumns"
+          />
           <small v-if="displayColumns !== columns" class="column-auto" title="短列表自动收窄">自动</small>
           <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
             <UIcon name="i-lucide-plus" />
@@ -247,7 +284,7 @@ onBeforeUnmount(() => {
       </PhotoGrid>
     </div>
 
-    <div v-if="items.length && (hasMore || loading)" class="infinite-foot" aria-live="polite">
+    <div v-if="items.length" class="infinite-foot" aria-live="polite">
       <span v-if="loading && hasMore">
         <UIcon name="i-lucide-loader-circle" class="animate-spin" />
         正在加载更多
@@ -256,6 +293,7 @@ onBeforeUnmount(() => {
         继续下滑加载更多
         <button type="button" class="infinite-more" @click="gallery.loadMore()">立即加载</button>
       </span>
+      <span v-else>已加载全部 {{ items.length }} 项</span>
     </div>
 
     <Lightbox

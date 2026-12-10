@@ -1,6 +1,7 @@
 export interface ScanStatus {
   running: boolean
   phase: string
+  cancelled: boolean
   total: number
   done: number
   added: number
@@ -45,6 +46,7 @@ export interface ScanStatus {
 const EMPTY: ScanStatus = {
   running: false,
   phase: 'idle',
+  cancelled: false,
   total: 0,
   done: 0,
   added: 0,
@@ -95,6 +97,15 @@ export function useScan() {
   const checked = useState<boolean>('scan.checked', () => false)
   const generation = useState<number>('scan.generation', () => 0)
 
+  function isActive(value: ScanStatus = status.value) {
+    return (
+      value.running ||
+      value.queued > 0 ||
+      value.phase === 'queued' ||
+      value.phase === 'cancelling'
+    )
+  }
+
   async function refresh() {
     try {
       status.value = await api<ScanStatus>('/api/scan/status')
@@ -107,11 +118,7 @@ export function useScan() {
     if (timer) clearTimeout(timer)
     timer = setTimeout(async () => {
       await refresh()
-      if (
-        status.value.running ||
-        status.value.queued > 0 ||
-        status.value.phase === 'queued'
-      ) schedule()
+      if (isActive()) schedule()
       else {
         generation.value += 1
         timer = null
@@ -123,11 +130,7 @@ export function useScan() {
     if (checked.value) return
     checked.value = true
     await refresh()
-    if (
-      status.value.running ||
-      status.value.queued > 0 ||
-      status.value.phase === 'queued'
-    ) schedule()
+    if (isActive()) schedule()
   }
 
   async function start(path?: string) {
@@ -140,15 +143,18 @@ export function useScan() {
     schedule()
   }
 
+  async function cancel() {
+    await api('/api/scan/cancel', { method: 'POST' })
+    await refresh()
+    if (isActive()) schedule()
+    else generation.value += 1
+  }
+
   function openModal() {
     open.value = true
     refresh()
-    if (
-      status.value.running ||
-      status.value.queued > 0 ||
-      status.value.phase === 'queued'
-    ) schedule()
+    if (isActive()) schedule()
   }
 
-  return { open, status, checked, generation, refresh, ensure, start, openModal }
+  return { open, status, checked, generation, refresh, ensure, start, cancel, openModal }
 }

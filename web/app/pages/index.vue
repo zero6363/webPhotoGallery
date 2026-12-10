@@ -83,12 +83,20 @@ const LIST_POSITION_PREFIX = 'gallery.list.position.'
 const LIST_LAST_VIEW_PREFIX = 'gallery.list.last-view.'
 let listSaveTimer: ReturnType<typeof setTimeout> | null = null
 let listEnableTimer: ReturnType<typeof setTimeout> | null = null
-const pagedStart = computed(() =>
-  (Math.max(1, pagedPage.value) - 1) * pageSize.value
+const displayItems = computed(() => items.value)
+const loadedCount = computed(() => items.value.length)
+const genericLoadPaused = computed(
+  () => suspendAutoLoad.value || view.value === 'timeline' || lightboxOpen.value
 )
-const displayItems = computed(() => {
-  if (view.value === 'timeline') return items.value
-  return items.value.slice(pagedStart.value, pagedStart.value + pageSize.value)
+
+useLoadMoreOnScroll({
+  container: mainEl,
+  hasMore,
+  loading,
+  count: loadedCount,
+  trigger: columns,
+  loadMore: gallery.loadMore,
+  paused: genericLoadPaused
 })
 const maxColumns = 16
 const TIMELINE_MAX_COLUMNS = 16
@@ -133,11 +141,6 @@ async function switchView(next: (typeof views)[number]['value']) {
   if (next === view.value) return
   resetTimelineCollapse()
   await gallery.setView(next)
-}
-
-function onMobileViewChange(event: Event) {
-  const value = (event.target as HTMLSelectElement).value as (typeof views)[number]['value']
-  void switchView(value)
 }
 
 const api = useApi()
@@ -875,7 +878,7 @@ function openAt(index: number) {
 }
 
 function openGridAt(index: number) {
-  openAt(pagedStart.value + index)
+  openAt(index)
 }
 
 function readSavedPosition() {
@@ -906,15 +909,13 @@ function syncResumePoint() {
   resumeAt.value = readLastViewed() ?? readSavedPosition()
 }
 
-function captureListPosition() {
-  if (!import.meta.client || !listSavingEnabled.value) return
-  if (view.value === 'timeline' || search.value.trim()) return
+function topVisiblePhotoIndex() {
   const container = mainEl.value
-  if (!container) return
+  if (!container) return null
   const cards = Array.from(
     container.querySelectorAll<HTMLElement>('.photo-grid .photo-card[data-photo-index]')
   )
-  if (!cards.length) return
+  if (!cards.length) return null
   const top = container.getBoundingClientRect().top
   let best: { index: number; distance: number } | null = null
   for (const card of cards) {
@@ -931,16 +932,36 @@ function captureListPosition() {
       best = { index, distance }
     }
   }
-  if (best) {
-    const absoluteIndex = pagedStart.value + best.index
-    localStorage.setItem(LIST_POSITION_PREFIX + listPositionKey.value, String(absoluteIndex))
-    currentPage.value = Math.floor(absoluteIndex / pageSize.value) + 1
-  }
+  return best?.index ?? null
+}
+
+function updatePageFromScroll() {
+  if (view.value === 'timeline') return
+  const index = topVisiblePhotoIndex()
+  if (index === null) return
+  const next = Math.min(
+    pageCount.value,
+    Math.max(1, Math.floor(index / pageSize.value) + 1)
+  )
+  if (pagedPage.value !== next) pagedPage.value = next
+  if (currentPage.value !== next) currentPage.value = next
+}
+
+function captureListPosition() {
+  if (!import.meta.client || !listSavingEnabled.value) return
+  if (view.value === 'timeline' || search.value.trim()) return
+  const index = topVisiblePhotoIndex()
+  if (index === null) return
+  localStorage.setItem(LIST_POSITION_PREFIX + listPositionKey.value, String(index))
+  updatePageFromScroll()
 }
 
 function scheduleListPositionSave() {
   if (listSaveTimer) clearTimeout(listSaveTimer)
-  listSaveTimer = setTimeout(captureListPosition, 350)
+  listSaveTimer = setTimeout(() => {
+    updatePageFromScroll()
+    captureListPosition()
+  }, 350)
 }
 
 function primeListTracking(delay = 650) {
@@ -990,9 +1011,13 @@ async function jumpPage() {
   }
   currentPage.value = target
   pagedPage.value = target
-  visiblePageCount.value = 1
   await nextTick()
-  mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+  const cardIndex = Math.min(targetIndex, Math.max(0, items.value.length - 1))
+  const card = mainEl.value?.querySelector<HTMLElement>(
+    `.photo-grid .photo-card[data-photo-index="${cardIndex}"]`
+  )
+  if (card) jumpToCard(card, 'start')
+  else mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
   window.setTimeout(() => {
     suspendAutoLoad.value = false
   }, 600)
@@ -1029,14 +1054,12 @@ async function resumeList() {
   const targetIndex = Math.min(target, items.value.length - 1)
   const targetPage = Math.floor(targetIndex / pageSize.value) + 1
   pagedPage.value = targetPage
-  visiblePageCount.value = 1
   currentPage.value = targetPage
   pageInput.value = String(targetPage)
   resumeAt.value = null
   await nextTick()
-  const localIndex = targetIndex - (targetPage - 1) * pageSize.value
   const card = mainEl.value?.querySelector<HTMLElement>(
-    `.photo-grid .photo-card[data-photo-index="${localIndex}"]`
+    `.photo-grid .photo-card[data-photo-index="${targetIndex}"]`
   )
   if (card) {
     jumpToCard(card, 'center')
@@ -1056,11 +1079,18 @@ async function revealPhotoCard(id: number) {
     mainEl.value?.querySelector<HTMLElement>(`.photo-grid .photo-card[data-photo-id="${id}"]`) ?? null
 
   let card = findCard()
-  if (!card && pagedPage.value !== null) {
-    const targetPage = Math.floor(index / pageSize.value) + 1
+  if (!card) {
     suspendAutoLoad.value = true
+    let guard = 0
+    while (items.value.length <= index && hasMore.value && guard < 80) {
+      const before = items.value.length
+      await gallery.loadMore()
+      await nextTick()
+      guard += 1
+      if (items.value.length === before) break
+    }
+    const targetPage = Math.floor(index / pageSize.value) + 1
     pagedPage.value = targetPage
-    visiblePageCount.value = 1
     currentPage.value = targetPage
     pageInput.value = String(targetPage)
     await nextTick()
@@ -1210,15 +1240,6 @@ onBeforeUnmount(() => {
           <em>{{ viewCount(entry.value) }}</em>
         </button>
       </div>
-
-      <label class="mobile-view-select">
-        <UIcon name="i-lucide-layout-grid" />
-        <select :value="view" aria-label="切换图库视图" @change="onMobileViewChange">
-          <option v-for="entry in views" :key="entry.value" :value="entry.value">
-            {{ entry.label }} · {{ viewCount(entry.value) }}
-          </option>
-        </select>
-      </label>
 
       <div v-if="showToolbarFilters" class="toolbar-right">
         <label class="search-box">
@@ -1443,7 +1464,7 @@ onBeforeUnmount(() => {
     />
 
     <nav
-      v-if="view === 'timeline' && timelineGroups.length > 1 && !lightboxOpen"
+      v-if="view === 'timeline' && timelineNavSlots.length > 1 && !lightboxOpen"
       ref="timelineNavRef"
       class="timeline-nav"
       :class="{ 'is-dragging': timelineNavDragging }"
@@ -1509,10 +1530,20 @@ onBeforeUnmount(() => {
       </template>
     </PhotoGrid>
 
-    <div v-if="view !== 'timeline' && displayItems.length && pageCount > 1" class="gallery-page-foot" aria-live="polite">
-      <button type="button" :disabled="pagedPage <= 1" @click="goToPage(pagedPage - 1)">上一页</button>
-      <span>第 {{ pagedPage }} / {{ pageCount }} 页 · 本页 {{ displayItems.length }} 项 · 共 {{ total }} 项</span>
-      <button type="button" :disabled="pagedPage >= pageCount" @click="goToPage(pagedPage + 1)">下一页</button>
+    <div
+      v-if="view !== 'timeline' && displayItems.length"
+      class="infinite-foot gallery-infinite-foot"
+      aria-live="polite"
+    >
+      <span v-if="loading && hasMore">
+        <UIcon name="i-lucide-loader-circle" class="animate-spin" />
+        正在加载更多
+      </span>
+      <span v-else-if="hasMore">
+        继续下滑，自动加载更多 · 已加载 {{ displayItems.length }} / {{ total }} 项
+        <button type="button" class="infinite-more" @click="gallery.loadMore()">立即加载</button>
+      </span>
+      <span v-else>已加载全部 {{ displayItems.length }} 项</span>
     </div>
 
     <Lightbox
