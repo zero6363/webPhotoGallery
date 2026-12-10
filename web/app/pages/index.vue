@@ -1182,6 +1182,31 @@ onBeforeUnmount(() => {
         <h1 class="page-title">{{ title }}</h1>
         <p class="page-sub" :title="subtitle">{{ subtitle }}</p>
       </div>
+      <div class="page-figures">
+        <div class="figure">
+          <b>{{ timelineDisplayTotal }}</b>
+          <span>项</span>
+        </div>
+      </div>
+    </header>
+
+    <div class="gallery-filter-row">
+      <div class="view-tabs" role="tablist" aria-label="媒体筛选">
+        <button
+          v-for="entry in views"
+          :key="entry.value"
+          type="button"
+          role="tab"
+          :aria-selected="view === entry.value"
+          :class="{ 'is-active': view === entry.value }"
+          @click="switchView(entry.value)"
+        >
+          <UIcon :name="entry.icon" />
+          <span>{{ entry.label }}</span>
+          <em>{{ viewCount(entry.value) }}</em>
+        </button>
+      </div>
+
       <div class="gallery-mode-switch" role="tablist" aria-label="图库显示模式">
         <button
           type="button"
@@ -1204,31 +1229,9 @@ onBeforeUnmount(() => {
           <span>时间线</span>
         </button>
       </div>
-      <div class="page-figures">
-        <div class="figure">
-          <b>{{ timelineDisplayTotal }}</b>
-          <span>项</span>
-        </div>
-      </div>
-    </header>
+    </div>
 
     <div class="toolbar gallery-toolbar">
-      <div class="view-tabs" role="tablist" aria-label="媒体筛选">
-        <button
-          v-for="entry in views"
-          :key="entry.value"
-          type="button"
-          role="tab"
-          :aria-selected="view === entry.value"
-          :class="{ 'is-active': view === entry.value }"
-          @click="switchView(entry.value)"
-        >
-          <UIcon :name="entry.icon" />
-          <span>{{ entry.label }}</span>
-          <em>{{ viewCount(entry.value) }}</em>
-        </button>
-      </div>
-
       <GalleryListToolbar
         v-if="showToolbarFilters"
         :search="search"

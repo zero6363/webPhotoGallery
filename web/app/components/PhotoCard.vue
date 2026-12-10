@@ -99,7 +99,7 @@ const hasInfo = computed(() => showName.value || Boolean(meta.value))
         </span>
       </div>
 
-      <span v-if="item.is_favorite" class="photo-favorite" title="已收藏" aria-label="已收藏">
+      <span v-if="item.is_favorite" class="photo-favorite" role="img" title="已收藏" aria-label="已收藏">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
         </svg>

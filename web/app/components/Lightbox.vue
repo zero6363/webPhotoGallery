@@ -42,7 +42,6 @@ const lightboxRef = ref<HTMLElement | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const collapseButton = ref<HTMLButtonElement | null>(null)
-const showBarButton = ref<HTMLButtonElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
 const videoSpeed = ref(1)
 const videoSpeedOptions = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
@@ -100,8 +99,7 @@ const slideshowNoAnimation = computed(
 const atStart = computed(() => globalIndex.value <= 1)
 const atEnd = computed(() => globalIndex.value >= totalCount.value)
 const deleteIsUnfavorite = computed(() => props.deleteMode === 'unfavorite')
-const deleteActionLabel = computed(() => (deleteIsUnfavorite.value ? '移出收藏' : '删除到删除目录'))
-const deleteConfirmTitle = computed(() => (deleteIsUnfavorite.value ? '移出收藏？' : '删除这张图片？'))
+const deleteConfirmTitle = computed(() => (deleteIsUnfavorite.value ? '取消收藏？' : '删除这张图片？'))
 const deleteConfirmMessage = computed(() => {
   if (!current.value) return ''
   return deleteIsUnfavorite.value
@@ -221,8 +219,7 @@ function resetView() {
 async function toggleBar() {
   barCollapsed.value = !barCollapsed.value
   await nextTick()
-  if (barCollapsed.value) showBarButton.value?.focus()
-  else collapseButton.value?.focus()
+  collapseButton.value?.focus()
 }
 
 function clampZoom(next: number) {
@@ -773,23 +770,16 @@ onBeforeUnmount(() => {
       @click.self="onBackdropClick"
     >
         <div class="lightbox-ambient" :style="ambientStyle" aria-hidden="true" />
-        <header v-if="!barCollapsed" class="lightbox-bar" @click.self="close">
-          <div class="lightbox-bar-head">
-            <div class="lightbox-title">
-              <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
-            </div>
-            <button
-              ref="collapseButton"
-              type="button"
-              class="lightbox-bar-toggle"
-              title="隐藏菜单栏"
-              aria-label="隐藏菜单栏"
-              @click="toggleBar"
-            >
-              <LightboxIcon name="chevron-up" />
-            </button>
+        <header class="lightbox-bar is-docked" :class="{ 'is-collapsed': barCollapsed }" @click.self="close">
+          <div class="lightbox-title">
+            <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
           </div>
-          <div class="lightbox-actions">
+          <div
+            id="lightbox-actions"
+            class="lightbox-actions"
+            :inert="barCollapsed"
+            :aria-hidden="barCollapsed ? 'true' : 'false'"
+          >
             <div v-if="isPhoto" class="lightbox-zoom lightbox-zoom--bar" aria-label="缩放控制">
               <button type="button" class="lightbox-zoom-btn" title="缩小 (-)" aria-label="缩小" @click="zoomBy(-0.25)">
                 <LightboxIcon name="zoom-out" />
@@ -799,9 +789,6 @@ onBeforeUnmount(() => {
               </button>
               <button type="button" class="lightbox-zoom-btn" title="放大 (+)" aria-label="放大" @click="zoomBy(0.25)">
                 <LightboxIcon name="zoom-in" />
-              </button>
-              <button type="button" class="lightbox-zoom-btn" title="适应屏幕 (0)" aria-label="适应屏幕" @click="fitToScreen">
-                <LightboxIcon name="maximize" />
               </button>
             </div>
             <button
@@ -887,35 +874,43 @@ onBeforeUnmount(() => {
             >
               <LightboxIcon name="download" />
             </a>
-            <span class="lightbox-bar-sep" aria-hidden="true" />
-            <button
-              type="button"
-              class="lightbox-btn is-danger"
-              :disabled="busy"
-              :title="deleteActionLabel"
-              :aria-label="deleteActionLabel"
-              @click="deleteConfirmOpen = true"
-            >
-              <LightboxIcon :name="deleteIsUnfavorite ? 'heart-off' : 'trash'" />
-            </button>
-            <button ref="closeButton" type="button" class="lightbox-btn" title="关闭 (Esc)" aria-label="关闭预览" @click="close">
-              <LightboxIcon name="x" />
-            </button>
+            <template v-if="!deleteIsUnfavorite">
+              <span class="lightbox-bar-sep" aria-hidden="true" />
+              <button
+                type="button"
+                class="lightbox-btn is-danger"
+                :disabled="busy"
+                title="删除到删除目录"
+                aria-label="删除到删除目录"
+                @click="deleteConfirmOpen = true"
+              >
+                <LightboxIcon name="trash" />
+              </button>
+            </template>
           </div>
+          <button
+            ref="collapseButton"
+            type="button"
+            class="lightbox-bar-toggle"
+            :title="barCollapsed ? '展开菜单' : '收起菜单'"
+            :aria-label="barCollapsed ? '展开菜单' : '收起菜单'"
+            :aria-expanded="barCollapsed ? 'false' : 'true'"
+            aria-controls="lightbox-actions"
+            @click="toggleBar"
+          >
+            <LightboxIcon :name="barCollapsed ? 'menu' : 'chevron-right'" />
+          </button>
+          <button
+            ref="closeButton"
+            type="button"
+            class="lightbox-btn lightbox-bar-close"
+            title="关闭 (Esc)"
+            aria-label="关闭预览"
+            @click="close"
+          >
+            <LightboxIcon name="x" />
+          </button>
         </header>
-
-        <button
-          v-if="barCollapsed"
-          ref="showBarButton"
-          type="button"
-          class="lightbox-show-bar"
-          title="显示菜单栏"
-          aria-label="显示菜单栏"
-          @click="toggleBar"
-        >
-          <LightboxIcon name="chevron-down" />
-          菜单
-        </button>
 
         <Transition name="keyhint">
           <p v-if="keyHintVisible" class="lightbox-keyhint" aria-live="polite">
@@ -1099,7 +1094,7 @@ onBeforeUnmount(() => {
       :open="deleteConfirmOpen"
       :title="deleteConfirmTitle"
       :message="deleteConfirmMessage"
-      :confirm-label="deleteIsUnfavorite ? '移出收藏' : '移动到删除目录'"
+      :confirm-label="deleteIsUnfavorite ? '取消收藏' : '移动到删除目录'"
       danger
       :busy="busy"
       @cancel="deleteConfirmOpen = false"

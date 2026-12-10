@@ -39,7 +39,6 @@ const actionError = ref('')
 const rootRef = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const collapseButton = ref<HTMLButtonElement | null>(null)
-const showBarButton = ref<HTMLButtonElement | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
 const zoom = ref(1)
 const panX = ref(0)
@@ -140,8 +139,7 @@ function close() {
 async function toggleBar() {
   barCollapsed.value = !barCollapsed.value
   await nextTick()
-  if (barCollapsed.value) showBarButton.value?.focus()
-  else collapseButton.value?.focus()
+  collapseButton.value?.focus()
 }
 
 function measureStage() {
@@ -551,23 +549,16 @@ onBeforeUnmount(() => {
       tabindex="-1"
       @click.self="onBlankClick"
     >
-      <header v-if="!barCollapsed" class="lightbox-bar" @click.self="onBlankClick">
-        <div class="lightbox-bar-head">
-          <div class="lightbox-title">
-            <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
-          </div>
-          <button
-            ref="collapseButton"
-            type="button"
-            class="lightbox-bar-toggle"
-            title="隐藏菜单栏"
-            aria-label="隐藏菜单栏"
-            @click="toggleBar"
-          >
-            <LightboxIcon name="chevron-up" />
-          </button>
+      <header class="lightbox-bar is-docked" :class="{ 'is-collapsed': barCollapsed }" @click.self="onBlankClick">
+        <div class="lightbox-title">
+          <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
         </div>
-        <div class="lightbox-actions">
+        <div
+          id="archive-lightbox-actions"
+          class="lightbox-actions"
+          :inert="barCollapsed"
+          :aria-hidden="barCollapsed ? 'true' : 'false'"
+        >
           <div class="lightbox-zoom lightbox-zoom--bar" aria-label="缩放控制">
             <button type="button" class="lightbox-zoom-btn" title="缩小 (-)" aria-label="缩小" @click="zoomBy(-0.25)">
               <LightboxIcon name="zoom-out" />
@@ -577,9 +568,6 @@ onBeforeUnmount(() => {
             </button>
             <button type="button" class="lightbox-zoom-btn" title="放大 (+)" aria-label="放大" @click="zoomBy(0.25)">
               <LightboxIcon name="zoom-in" />
-            </button>
-            <button type="button" class="lightbox-zoom-btn" title="适应屏幕 (0)" aria-label="适应屏幕" @click="fitToScreen">
-              <LightboxIcon name="maximize" />
             </button>
           </div>
           <button
@@ -630,31 +618,30 @@ onBeforeUnmount(() => {
           <a :href="downloadUrl" class="lightbox-btn" title="下载原文件" aria-label="下载原文件">
             <UIcon name="i-lucide-download" />
           </a>
-          <button
-            ref="closeButton"
-            type="button"
-            class="lightbox-btn"
-            title="关闭 (Esc)"
-            aria-label="关闭预览"
-            @click="close"
-          >
-            <UIcon name="i-lucide-x" />
-          </button>
         </div>
+        <button
+          ref="collapseButton"
+          type="button"
+          class="lightbox-bar-toggle"
+          :title="barCollapsed ? '展开菜单' : '收起菜单'"
+          :aria-label="barCollapsed ? '展开菜单' : '收起菜单'"
+          :aria-expanded="barCollapsed ? 'false' : 'true'"
+          aria-controls="archive-lightbox-actions"
+          @click="toggleBar"
+        >
+          <LightboxIcon :name="barCollapsed ? 'menu' : 'chevron-right'" />
+        </button>
+        <button
+          ref="closeButton"
+          type="button"
+          class="lightbox-btn lightbox-bar-close"
+          title="关闭 (Esc)"
+          aria-label="关闭预览"
+          @click="close"
+        >
+          <UIcon name="i-lucide-x" />
+        </button>
       </header>
-
-      <button
-        v-if="barCollapsed"
-        ref="showBarButton"
-        type="button"
-        class="lightbox-show-bar"
-        title="显示菜单栏"
-        aria-label="显示菜单栏"
-        @click="toggleBar"
-      >
-        <LightboxIcon name="chevron-down" />
-        菜单
-      </button>
 
       <div class="archive-viewer-body" @wheel="onWheel" @click.self="onBlankClick">
         <div ref="stageRef" class="lightbox-stage archive-viewer-stage" @click.self="onBlankClick">
