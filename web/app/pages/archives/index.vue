@@ -6,12 +6,15 @@ useHead({ title: '压缩包图库 · 相屿' })
 const archives = useArchiveGallery()
 const api = useApi()
 const gallery = useGallery()
+const { imageLayout } = useImageLayout()
 const { columns, pageSize } = gallery
 const { folder, treeMode, search, sort, dir, items, total, loading, recentArchiveId } = archives
 const maxColumns = 16
 const page = ref(1)
 const pageInput = ref('1')
 const mainEl = ref<HTMLElement | null>(null)
+const archiveContentWidth = ref(import.meta.client ? window.innerWidth : 1440)
+let archiveResizeObserver: ResizeObserver | null = null
 const showUnindexed = ref(false)
 const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
 const indexedItems = computed(() => items.value.filter(isPreviewable))
@@ -61,6 +64,16 @@ const gridItems = computed(() => {
   return featured
     ? pagedArchives.value.filter((archive) => archive.id !== featured.id)
     : pagedArchives.value
+})
+const archiveCoverRatios = computed(() =>
+  gridItems.value.map((archive) => coverRatios.value[archive.id] || 16 / 10)
+)
+function archiveAt(index: number) {
+  return gridItems.value[index] || gridItems.value[0]
+}
+const archiveJustifiedColumns = computed(() => {
+  const capacity = Math.max(1, Math.floor((archiveContentWidth.value || 1440) / 170))
+  return Math.max(1, Math.min(columns.value, capacity))
 })
 const featuredReadIndex = computed(() => {
   const archive = featuredArchive.value
@@ -335,6 +348,15 @@ watch([folder, treeMode, sort, dir], resetPage)
 
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
+  if (mainEl.value) {
+    archiveContentWidth.value = mainEl.value.clientWidth
+    if (typeof ResizeObserver !== 'undefined') {
+      archiveResizeObserver = new ResizeObserver(() => {
+        archiveContentWidth.value = mainEl.value?.clientWidth || 0
+      })
+      archiveResizeObserver.observe(mainEl.value)
+    }
+  }
   try {
     await archives.load()
     await restoreArchiveFocus()
@@ -343,6 +365,8 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  archiveResizeObserver?.disconnect()
+  archiveResizeObserver = null
   if (timer) clearTimeout(timer)
   if (import.meta.client && window.innerWidth <= 760) document.body.style.overflow = ''
 })
@@ -404,7 +428,7 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="column-control" title="调整列数">
+        <div class="column-control" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
           <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
             <UIcon name="i-lucide-minus" />
           </button>
@@ -555,67 +579,53 @@ onBeforeUnmount(() => {
         <em>{{ gridItems.length }}</em>
       </div>
 
+      <JustifiedGrid
+        v-if="gridItems.length && imageLayout === 'justified'"
+        class="archive-justified-grid"
+        :ratios="archiveCoverRatios"
+        :columns="archiveJustifiedColumns"
+      >
+        <template #default="{ index }">
+          <ArchiveLibraryCard
+            v-if="archiveAt(index)"
+            :key="archiveAt(index).id"
+            :archive="archiveAt(index)"
+            :cover-failed="Boolean(coverFailed[archiveAt(index).id])"
+            :cover-loaded="Boolean(coverLoaded[archiveAt(index).id])"
+            :deleting="deleting"
+            :meta-text="archiveMetaText(archiveAt(index))"
+            :count-text="archiveCountText(archiveAt(index))"
+            :date-text="formatDateTime(new Date(archiveAt(index).mtime * 1000).toISOString())"
+            @open="rememberArchiveOpen(archiveAt(index))"
+            @delete="requestDelete(archiveAt(index))"
+            @cover-load="onCoverLoad(archiveAt(index).id, $event)"
+            @cover-error="markCoverFailed(archiveAt(index).id)"
+          />
+        </template>
+      </JustifiedGrid>
+
       <div
-        v-if="gridItems.length"
+        v-else-if="gridItems.length"
         class="archive-grid is-cover-flow"
         :class="{ 'is-single': gridItems.length === 1 }"
         :style="{ '--archive-columns': columns }"
       >
-        <div v-for="archive in gridItems" :key="archive.id" class="archive-card-wrap" :data-archive-id="archive.id">
-          <NuxtLink
-            :to="`/archives/${archive.id}`"
-            class="archive-card"
-            @click="rememberArchiveOpen(archive)"
-          >
-            <div
-              class="archive-cover"
-              :style="archive.cover && !coverFailed[archive.id] ? coverStyle(archive.id) : undefined"
-            >
-              <img
-                v-if="archive.cover && !coverFailed[archive.id]"
-                :src="archive.cover"
-                :alt="archive.name"
-                loading="lazy"
-                :class="{ 'is-loaded': coverLoaded[archive.id] }"
-                @load="onCoverLoad(archive.id, $event)"
-                @error="markCoverFailed(archive.id)"
-              />
-              <div v-else class="archive-cover-empty">
-                <UIcon name="i-lucide-file-archive" class="archive-icon" />
-                <span>{{ archive.cache_ready ? '预览不可用' : '打开后生成预览' }}</span>
-              </div>
-              <span class="archive-ext">{{ (archive.name.split('.').pop() || 'zip').toUpperCase() }}</span>
-              <span class="archive-cache" :class="{ 'is-ready': archive.cache_ready }">
-                <UIcon :name="archive.cache_ready ? 'i-lucide-hard-drive-download' : 'i-lucide-hard-drive'" />
-                {{ archive.cache_ready ? '已缓存' : '未缓存' }}
-              </span>
-              <span class="archive-shine" />
-            </div>
-            <div class="archive-body">
-              <strong class="archive-title" :title="archive.name">{{ archive.name }}</strong>
-              <p class="archive-meta">
-                {{ formatBytes(archive.size) }} ·
-                {{ archiveMetaText(archive) }}
-              </p>
-              <div class="archive-foot">
-                <span v-if="archive.indexed"><UIcon name="i-lucide-images" /> {{ archiveCountText(archive) }}</span>
-                <span v-else-if="archive.entry_count > 0"><UIcon name="i-lucide-list" /> {{ archiveCountText(archive) }}</span>
-                <span v-else><UIcon name="i-lucide-clock" /> {{ archiveCountText(archive) }}</span>
-                <span>{{ formatDateTime(new Date(archive.mtime * 1000).toISOString()) }}</span>
-              </div>
-            </div>
-          </NuxtLink>
-          <button
-            type="button"
-            class="archive-card-delete"
-            :disabled="deleting"
-            :aria-label="`删除压缩包 ${archive.name}`"
-            title="删除压缩包"
-            @click.prevent.stop="requestDelete(archive)"
-          >
-            <UIcon name="i-lucide-trash-2" />
-          </button>
-        </div>
+        <ArchiveLibraryCard
+          v-for="archive in gridItems"
+          :key="archive.id"
+          :archive="archive"
+          :cover-style="archive.cover && !coverFailed[archive.id] ? coverStyle(archive.id) : undefined"
+          :cover-failed="Boolean(coverFailed[archive.id])"
+          :cover-loaded="Boolean(coverLoaded[archive.id])"
+          :deleting="deleting"
+          :meta-text="archiveMetaText(archive)"
+          :count-text="archiveCountText(archive)"
+          :date-text="formatDateTime(new Date(archive.mtime * 1000).toISOString())"
+          @open="rememberArchiveOpen(archive)"
+          @delete="requestDelete(archive)"
+          @cover-load="onCoverLoad(archive.id, $event)"
+          @cover-error="markCoverFailed(archive.id)"
+        />
       </div>
 
       <section v-if="unindexedItems.length" class="archive-unindexed">

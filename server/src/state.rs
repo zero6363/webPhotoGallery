@@ -150,6 +150,9 @@ pub struct AppState {
     pub migrate: Arc<Mutex<crate::migrate::Status>>,
     /// Desktop shell polls this flag and restarts the whole client when set.
     pub restart_requested: Arc<AtomicBool>,
+    /// Only one self-update download may run at a time.
+    pub update_running: Arc<AtomicBool>,
+    pub update_progress: Arc<Mutex<crate::update::UpdateProgress>>,
     pub started_at: String,
     pub version: &'static str,
     pub client_token: String,
@@ -176,6 +179,8 @@ impl AppState {
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
             migrate: Arc::new(Mutex::new(Default::default())),
             restart_requested: Arc::new(AtomicBool::new(false)),
+            update_running: Arc::new(AtomicBool::new(false)),
+            update_progress: Arc::new(Mutex::new(Default::default())),
             started_at: crate::util::now_local_string(),
             version: APP_VERSION,
             client_token: format!(

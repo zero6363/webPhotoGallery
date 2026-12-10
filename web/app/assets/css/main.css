@@ -4539,6 +4539,16 @@ html.light .reader-cache-clear {
   font-size: 11px;
 }
 
+.update-progress {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
 .update-idle {
   margin: 0;
   color: var(--faint);
@@ -11720,6 +11730,19 @@ html.dark .error-primary {
   margin-right: auto;
 }
 
+/* 时间线单张组：让等比网格按 480px 的实际容器测量，避免卡片被限宽后行高仍按全宽计算。 */
+.timeline-photo-grid.is-single-group .justified-grid {
+  max-width: 480px;
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.timeline-photo-grid.is-single-group .justified-cell > .photo-card {
+  max-width: none;
+  margin-left: 0;
+  margin-right: 0;
+}
+
 /* ---------- L5A / L6A：压缩包焦点卡与封面 ---------- */
 
 .archive-feature-status {
@@ -12063,6 +12086,20 @@ html.light .archive-feature-status {
   margin-left: 0;
 }
 
+/* 压缩包库：封面按原始比例参与行式布局，卡片信息仍在封面下方。 */
+.archive-justified-grid .justified-cell > .archive-card-wrap {
+  width: 100%;
+}
+
+.archive-justified-grid .justified-cell .archive-cover {
+  height: var(--media-height);
+  aspect-ratio: auto;
+}
+
+.archive-justified-grid .justified-cell .archive-cover > img {
+  object-fit: contain;
+}
+
 /* ---------- 小屏弹层触控兜底 ---------- */
 
 .tree-chevron {
@@ -12366,5 +12403,113 @@ html.light .archive-feature-status {
   .restart-client-actions .ghost-btn {
     width: 100%;
     justify-content: center;
+  }
+}
+
+/* ---------- 设置页：客户端范围与导航合并为固定导轨 ---------- */
+@media (min-width: 1024px) {
+  .settings-body {
+    grid-template-columns: 190px minmax(0, 1fr);
+    gap: 30px;
+  }
+
+  .settings-rail {
+    position: sticky;
+    top: 18px;
+    z-index: 14;
+    align-self: start;
+    min-width: 0;
+  }
+
+  .settings-page .settings-toc-wrap {
+    position: static;
+    top: auto;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .client-main .settings-rail {
+    top: 60px;
+    max-height: calc(100dvh - 60px);
+  }
+
+  .settings-page.is-desktop-mode .settings-rail {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-bar {
+    flex: 0 0 auto;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin: 0;
+    padding: 13px 13px 12px;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-copy {
+    gap: 4px;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-copy strong {
+    font-size: 11px;
+    letter-spacing: 0.04em;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-copy span {
+    color: var(--muted);
+    font-size: 10.5px;
+    line-height: 1.55;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+    gap: 3px;
+    padding: 3px;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-tabs button {
+    min-height: 28px;
+    padding: 0 4px;
+    font-size: 10.5px;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-toc-wrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 9px 10px 10px;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-toc {
+    border-left: 1px solid var(--line);
+    padding: 0;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-toc a {
+    min-height: 32px;
+    padding: 7px 8px 7px 14px;
+  }
+}
+
+@media (max-width: 1023px) {
+  .settings-rail {
+    display: contents;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-toc-wrap {
+    overflow-y: visible;
   }
 }

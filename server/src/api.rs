@@ -334,6 +334,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/migrate/status", get(migrate_status))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/update/check", get(update_check))
+        .route("/api/update/progress", get(update_progress_status))
         .route("/api/update/apply", post(update_apply))
         .route("/api/fs/list", get(fs_list))
         .route("/api/ffmpeg/test", post(ffmpeg_test))
@@ -2183,6 +2184,12 @@ async fn update_check(State(state): State<AppState>) -> ApiResult<Json<crate::up
         .await
         .map(Json)
         .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, format!("检查更新失败：{err:#}")))
+}
+
+async fn update_progress_status(
+    State(state): State<AppState>,
+) -> Json<crate::update::UpdateProgress> {
+    Json(crate::update::progress(&state))
 }
 
 async fn update_apply(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {

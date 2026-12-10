@@ -132,6 +132,14 @@ interface UpdateInfo {
   busy_reason: string | null
 }
 
+interface UpdateProgress {
+  active: boolean
+  stage: string
+  downloaded: number
+  total: number
+  message: string
+}
+
 type PickerTarget = 'newRoot' | 'favorite' | 'trash' | 'thumb' | 'zip' | 'replace'
 
 const api = useApi()
@@ -176,12 +184,14 @@ const server = ref<ServerInfo | null>(null)
 const serverLoading = ref(true)
 const serverError = ref(false)
 const updateInfo = ref<UpdateInfo | null>(null)
+const updateProgress = ref<UpdateProgress | null>(null)
 const updateChecking = ref(false)
 const updateApplying = ref(false)
 const updateError = ref('')
 const updateMessage = ref('')
 const updateRestarting = ref(false)
 const updateConfirmOpen = ref(false)
+let updateProgressTimer: ReturnType<typeof setInterval> | null = null
 const restartClientBusy = ref(false)
 const restartConfirmOpen = ref(false)
 const restartClientNotice = ref('')
@@ -643,8 +653,44 @@ async function loadServerInfo() {
 }
 
 function formatUpdateSize(bytes: number | null) {
-  if (!bytes) return '大小未知'
+  if (bytes == null || bytes === 0) return '大小未知'
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function formatProgressSize(bytes: number) {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+const updateProgressText = computed(() => {
+  const progress = updateProgress.value
+  if (!progress?.message) return '正在准备下载…'
+  if (progress.stage === 'downloading' && progress.total > 0) {
+    const percent = Math.min(100, Math.floor((progress.downloaded / progress.total) * 100))
+    return `${progress.message} ${percent}%（${formatProgressSize(progress.downloaded)} / ${formatProgressSize(progress.total)}）`
+  }
+  return progress.message
+})
+
+async function pollUpdateProgress() {
+  try {
+    updateProgress.value = await api<UpdateProgress>('/api/update/progress')
+  } catch {
+    // 更新进程退出或重启期间请求会短暂失败，保留最后一次进度即可。
+  }
+}
+
+function startUpdateProgressPolling() {
+  stopUpdateProgressPolling()
+  updateProgress.value = null
+  void pollUpdateProgress()
+  updateProgressTimer = setInterval(() => void pollUpdateProgress(), 700)
+}
+
+function stopUpdateProgressPolling() {
+  if (updateProgressTimer) {
+    clearInterval(updateProgressTimer)
+    updateProgressTimer = null
+  }
 }
 
 async function checkUpdate() {
@@ -708,15 +754,16 @@ async function confirmUpdate() {
   updateApplying.value = true
   updateError.value = ''
   updateMessage.value = ''
+  updateConfirmOpen.value = false
+  startUpdateProgressPolling()
   try {
     await api('/api/update/apply', { method: 'POST' })
-    updateConfirmOpen.value = false
     updateRestarting.value = true
-    updateMessage.value = '新版已下载，程序即将退出；后台会先把旧版备份为 相屿.exe.bak，再覆盖并重启，请稍候…'
+    updateMessage.value = '新版已下载并校验通过，程序即将退出；后台会先把旧版备份为 相屿.exe.bak，再覆盖并重启，请稍候…'
   } catch (e: any) {
-    updateConfirmOpen.value = false
     updateError.value = e?.data?.message || e?.message || '更新失败'
   } finally {
+    stopUpdateProgressPolling()
     updateApplying.value = false
   }
 }
@@ -1142,6 +1189,7 @@ onUnmounted(() => {
     clearInterval(autoCheckTimer)
     autoCheckTimer = null
   }
+  stopUpdateProgressPolling()
   unbindTocScroll()
 })
 
@@ -1199,65 +1247,6 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div v-if="isDesktopMode" class="settings-scope-bar">
-      <div class="settings-scope-copy">
-        <strong>设置范围</strong>
-        <span>通用设置同时影响浏览器和客户端；客户端设置只影响这台电脑。</span>
-      </div>
-      <div class="settings-scope-tabs" role="group" aria-label="筛选设置范围">
-        <button
-          v-for="option in scopeOptions"
-          :key="option.value"
-          type="button"
-          :class="{ 'is-active': scopeFilter === option.value }"
-          :aria-pressed="scopeFilter === option.value"
-          @click="setScopeFilter(option.value)"
-        >
-          {{ option.label }}
-        </button>
-      </div>
-    </div>
-
-    <section v-if="isDesktopMode" class="client-service-card" aria-live="polite">
-      <div class="client-service-state">
-        <span class="client-service-dot" :class="{ 'is-offline': serverError }" />
-        <div>
-          <strong>{{ serverError ? '服务未连接' : serverLoading ? '正在检查服务…' : '服务已启动' }}</strong>
-          <small v-if="server">
-            相屿 v{{ server.version }} · 端口 {{ server.port }}
-            <template v-if="server.password_required"> · 浏览器访问需要密码</template>
-          </small>
-          <small v-else>本地图库服务随后台运行，关闭设置窗不会中断浏览</small>
-        </div>
-      </div>
-      <div class="client-service-address">
-        <span>浏览器访问地址</span>
-        <div class="client-service-url">
-          <code :title="browserAddress">{{ browserAddress || '读取中…' }}</code>
-          <button
-            type="button"
-            class="client-service-copy"
-            :disabled="!browserAddress"
-            @click="copyBrowserAddress"
-          >
-            <UIcon :name="copyState === '已复制' ? 'i-lucide-check' : 'i-lucide-copy'" />
-            {{ copyState || '复制' }}
-          </button>
-        </div>
-        <small v-if="server?.lan_url">手机与电脑连同一网络后，用浏览器打开上方地址</small>
-        <small v-else-if="server && !server.fallback_used">当前仅本机可访问；将监听地址改为 0.0.0.0 后可供手机访问</small>
-        <small v-if="server?.fallback_used" class="client-service-warning">
-          配置的监听地址无法绑定，已自动保留 127.0.0.1 回环；请检查地址后保存并重启。
-        </small>
-        <small v-if="server" class="client-service-local">本机：{{ server.local_url }}</small>
-      </div>
-    </section>
-
-    <div v-if="isDesktopMode" class="client-note">
-      <UIcon name="i-lucide-panel-top" />
-      <span>这里是桌面客户端；图库页面不会在客户端内渲染，点「打开图库」会调用系统浏览器。</span>
-    </div>
-
     <div v-if="message" class="notice-success">
       <UIcon name="i-lucide-circle-check" />
       <span>{{ message }}</span>
@@ -1274,18 +1263,39 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <div class="settings-body">
-        <div class="settings-toc-wrap">
-          <nav ref="tocEl" class="settings-toc" aria-label="设置章节">
-            <a
-              v-for="item in tocItems"
-              :key="item.id"
-              :href="`#${item.id}`"
-              :class="{ 'is-active': tocActive === item.id }"
-              :aria-current="tocActive === item.id ? 'true' : undefined"
-              @click.prevent="selectToc(item.id)"
-            >{{ item.label }}</a>
-          </nav>
-        </div>
+        <aside class="settings-rail">
+          <div v-if="isDesktopMode" class="settings-scope-bar">
+            <div class="settings-scope-copy">
+              <strong>设置范围</strong>
+              <span>通用项同时影响浏览器和客户端；客户端项只影响这台电脑。</span>
+            </div>
+            <div class="settings-scope-tabs" role="group" aria-label="筛选设置范围">
+              <button
+                v-for="option in scopeOptions"
+                :key="option.value"
+                type="button"
+                :class="{ 'is-active': scopeFilter === option.value }"
+                :aria-pressed="scopeFilter === option.value"
+                @click="setScopeFilter(option.value)"
+              >
+                {{ option.label }}
+              </button>
+            </div>
+          </div>
+
+          <div class="settings-toc-wrap">
+            <nav ref="tocEl" class="settings-toc" aria-label="设置章节">
+              <a
+                v-for="item in tocItems"
+                :key="item.id"
+                :href="`#${item.id}`"
+                :class="{ 'is-active': tocActive === item.id }"
+                :aria-current="tocActive === item.id ? 'true' : undefined"
+                @click.prevent="selectToc(item.id)"
+              >{{ item.label }}</a>
+            </nav>
+          </div>
+        </aside>
 
         <div
           class="settings-content"
@@ -1293,6 +1303,46 @@ onBeforeUnmount(() => {
           @keydown.enter.prevent="onSettingsContentKeydown"
           @keydown.space.prevent="onSettingsContentKeydown"
         >
+          <section v-if="isDesktopMode" class="client-service-card" aria-live="polite">
+            <div class="client-service-state">
+              <span class="client-service-dot" :class="{ 'is-offline': serverError }" />
+              <div>
+                <strong>{{ serverError ? '服务未连接' : serverLoading ? '正在检查服务…' : '服务已启动' }}</strong>
+                <small v-if="server">
+                  相屿 v{{ server.version }} · 端口 {{ server.port }}
+                  <template v-if="server.password_required"> · 浏览器访问需要密码</template>
+                </small>
+                <small v-else>本地图库服务随后台运行，关闭设置窗不会中断浏览</small>
+              </div>
+            </div>
+            <div class="client-service-address">
+              <span>浏览器访问地址</span>
+              <div class="client-service-url">
+                <code :title="browserAddress">{{ browserAddress || '读取中…' }}</code>
+                <button
+                  type="button"
+                  class="client-service-copy"
+                  :disabled="!browserAddress"
+                  @click="copyBrowserAddress"
+                >
+                  <UIcon :name="copyState === '已复制' ? 'i-lucide-check' : 'i-lucide-copy'" />
+                  {{ copyState || '复制' }}
+                </button>
+              </div>
+              <small v-if="server?.lan_url">手机与电脑连同一网络后，用浏览器打开上方地址</small>
+              <small v-else-if="server && !server.fallback_used">当前仅本机可访问；将监听地址改为 0.0.0.0 后可供手机访问</small>
+              <small v-if="server?.fallback_used" class="client-service-warning">
+                配置的监听地址无法绑定，已自动保留 127.0.0.1 回环；请检查地址后保存并重启。
+              </small>
+              <small v-if="server" class="client-service-local">本机：{{ server.local_url }}</small>
+            </div>
+          </section>
+
+          <div v-if="isDesktopMode" class="client-note">
+            <UIcon name="i-lucide-panel-top" />
+            <span>这里是桌面客户端；图库页面不会在客户端内渲染，点「打开图库」会调用系统浏览器。</span>
+          </div>
+
       <section id="settings-scan" class="settings-section" :class="sectionClass('settings-scan')">
         <div class="settings-section-head">
           <h2>图库与扫描 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
@@ -1858,6 +1908,9 @@ onBeforeUnmount(() => {
             </div>
             <p class="update-asset">
               安装包 {{ updateInfo.asset_name || '未找到' }} · {{ formatUpdateSize(updateInfo.asset_size) }}
+            </p>
+            <p v-if="updateApplying" class="update-progress" aria-live="polite">
+              <UIcon name="i-lucide-loader-circle" class="animate-spin" /> {{ updateProgressText }}
             </p>
             <p v-if="!updateInfo.can_self_update && updateInfo.reason" class="settings-warning">
               <UIcon name="i-lucide-triangle-alert" /> {{ updateInfo.reason }}

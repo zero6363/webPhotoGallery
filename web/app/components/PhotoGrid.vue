@@ -12,12 +12,22 @@ const props = defineProps<{
 defineEmits<{ open: [index: number] }>()
 
 const { imageLayout, layoutClass } = useImageLayout()
-const justifiedRatios = computed(() =>
-  props.items.map((item) => {
+const photoRatioOverrides = ref<Record<number, number>>({})
+const justifiedRatios = computed(() => {
+  const overrides = photoRatioOverrides.value
+  return props.items.map((item) => {
+    const decoded = overrides[item.id]
+    if (Number.isFinite(decoded) && decoded > 0) return decoded
     if (item.width > 0 && item.height > 0) return item.width / item.height
     return item.kind === 'video' ? 16 / 9 : 4 / 3
   })
-)
+})
+
+function setPhotoRatio(item: PhotoItem | undefined, ratio: number) {
+  if (!item || !Number.isFinite(ratio) || ratio <= 0) return
+  if (photoRatioOverrides.value[item.id] === ratio) return
+  photoRatioOverrides.value = { ...photoRatioOverrides.value, [item.id]: ratio }
+}
 
 function itemAt(index: number) {
   return props.items[index] || props.items[0]
@@ -50,6 +60,7 @@ function itemAt(index: number) {
             :data-photo-id="itemAt(index)?.id"
             :data-photo-index="index"
             @open="$emit('open', index)"
+            @ratio="setPhotoRatio(itemAt(index), $event)"
           />
         </template>
       </JustifiedGrid>

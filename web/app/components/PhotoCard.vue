@@ -1,6 +1,6 @@
 <script setup lang="ts">
 const props = defineProps<{ item: PhotoItem }>()
-defineEmits<{ open: [] }>()
+const emit = defineEmits<{ open: []; ratio: [ratio: number] }>()
 
 const gallery = useGallery()
 const { frameStyleFor } = useImageLayout()
@@ -23,6 +23,8 @@ function onImageLoad(event: Event) {
   const image = event.target as HTMLImageElement
   if (image.naturalWidth > 0 && image.naturalHeight > 0) {
     naturalRatio.value = image.naturalWidth / image.naturalHeight
+    // 索引里的宽高可能缺失或来自 EXIF 旋转前；等比网格要按实际解码比例重排。
+    emit('ratio', naturalRatio.value)
   }
   loaded.value = true
 }
