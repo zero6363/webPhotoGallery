@@ -329,9 +329,9 @@ function sectionVisible(scope: SettingsScope) {
 const allTocItems = computed(() => {
   const items: Array<{ id: string, label: string }> = [
     { id: 'settings-scan', label: '图库与扫描' },
-    { id: 'settings-display', label: '显示与性能' },
-    { id: 'settings-sort', label: '相册排序' },
-    { id: 'settings-info', label: '信息显示' },
+    { id: 'settings-display', label: '列表展示' },
+    { id: 'settings-sort', label: '列表默认排序' },
+    { id: 'settings-info', label: '列表卡片与详情' },
     { id: 'settings-network', label: '访问与网络' },
     { id: 'settings-storage', label: '存储与缓存' }
   ]
@@ -1615,8 +1615,8 @@ onBeforeUnmount(() => {
               <small>默认显示原图。关闭后详情页按下方“大图预览宽度”加载预览图，减少大图流量和解码压力。</small>
             </div>
             <label class="field">
-              <span>图片列表展示方式</span>
-              <select v-model="form.image_layout" class="field-input" aria-label="图片列表展示方式">
+              <span>列表展示方式</span>
+              <select v-model="form.image_layout" class="field-input" aria-label="列表展示方式">
                 <option value="masonry">瀑布流（按原图比例）</option>
                 <option value="crop">固定宽高 · 裁剪填满</option>
                 <option value="contain">固定宽高 · 完整显示</option>
@@ -1651,7 +1651,7 @@ onBeforeUnmount(() => {
               <small>仅影响幻灯片自动切换；手动查看仍保留原有过渡。</small>
             </label>
             <label class="field">
-              <span>每页数量</span>
+              <span>列表每页数量</span>
               <input v-model.number="form.page_size" type="number" min="10" max="500" class="field-input" />
               <small>一次请求返回的媒体数量，10–500。</small>
             </label>
@@ -1691,8 +1691,8 @@ onBeforeUnmount(() => {
 
       <section id="settings-sort" class="settings-section" :class="sectionClass('settings-sort')">
         <div class="settings-section-head">
-          <h2>相册排序 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。</p>
+          <h2>列表默认排序 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
+          <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。压缩包条目没有拍摄时间，会自动回退到修改时间或文件名。</p>
         </div>
         <div class="settings-card">
           <div class="settings-grid">
@@ -1700,10 +1700,11 @@ onBeforeUnmount(() => {
               <span>排序依据</span>
               <select v-model="form.sort_key" class="field-input" aria-label="默认排序依据">
                 <option value="mtime">修改时间</option>
+                <option value="taken_at">拍摄时间</option>
                 <option value="name">文件名</option>
                 <option value="size">文件大小</option>
               </select>
-              <small>文件名按不区分大小写的字母顺序；大小按字节数。</small>
+              <small>文件名按不区分大小写的字母顺序；大小按字节数；没有拍摄时间的媒体会回退到修改时间。</small>
             </label>
             <label class="field">
               <span>排序方向</span>
@@ -1719,13 +1720,13 @@ onBeforeUnmount(() => {
 
       <section id="settings-info" class="settings-section" :class="sectionClass('settings-info')">
         <div class="settings-section-head">
-          <h2>信息显示 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>分别控制相册卡片、压缩包卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
+          <h2>列表卡片与图片详情 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
+          <p>分别控制图库卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
         </div>
         <div class="settings-card is-info">
           <div class="settings-row">
             <div class="settings-label">
-              <strong>卡片信息</strong>
+              <strong>列表卡片信息</strong>
               <span>文件名、大小和尺寸关闭后，相册与压缩包卡片会同步隐藏对应信息；条目数和日期仍保留。</span>
             </div>
             <div class="settings-switches is-inline">
@@ -1740,6 +1741,14 @@ onBeforeUnmount(() => {
               <label class="switch-row">
                 <span>图片尺寸</span>
                 <ToggleSwitch v-model="form.show_dimensions" label="显示图片尺寸" />
+              </label>
+              <label class="switch-row">
+                <span>拍摄时间</span>
+                <ToggleSwitch v-model="form.show_taken_at" label="卡片显示拍摄时间" />
+              </label>
+              <label class="switch-row">
+                <span>所在文件夹</span>
+                <ToggleSwitch v-model="form.show_folder" label="卡片显示所在文件夹" />
               </label>
             </div>
           </div>

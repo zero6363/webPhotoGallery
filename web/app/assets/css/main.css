@@ -10049,6 +10049,46 @@ html.light .reader-cachebar {
   }
 }
 
+@media (max-width: 760px) {
+  .archive-reader-toolbar .gallery-list-toolbar-right {
+    display: flex;
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    flex-wrap: wrap;
+    margin-left: 0;
+    justify-content: flex-start;
+  }
+
+  .archive-reader-toolbar .gallery-list-toolbar-right .search-box {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .archive-reader-toolbar .gallery-list-toolbar-right .sort-box {
+    flex: 1 1 130px;
+    min-width: 0;
+  }
+
+  .archive-reader-toolbar .gallery-list-toolbar-right .sort-box select {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .archive-reader-toolbar .gallery-list-toolbar-right .column-control {
+    flex: 0 0 auto;
+  }
+
+  .archive-reader-toolbar .gallery-list-toolbar-right .gallery-page-summary {
+    flex: 1 1 100%;
+  }
+
+  .archive-reader-toolbar .gallery-list-toolbar-right .gallery-page-jump {
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+}
+
 /* 手机端触控尺寸与操作密度微调 */
 @media (max-width: 720px) {
   .topbar .mobile-only.icon-btn,
@@ -13106,5 +13146,69 @@ html.light .client-service-card {
 
   .settings-page .settings-section-head h2 {
     font-size: 18px;
+  }
+}
+
+/* 文件夹图库：网格 / 时间线显示模式 */
+.gallery-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 72%, transparent);
+}
+
+.gallery-mode-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.gallery-mode-switch button:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--surface-strong) 64%, transparent);
+}
+
+.gallery-mode-switch button.is-active {
+  color: var(--text);
+  background: var(--surface-strong);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+}
+
+.gallery-mode-switch button svg {
+  width: 14px;
+  height: 14px;
+}
+
+@media (max-width: 720px) {
+  .page-head.gallery-head {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 10px;
+  }
+
+  .gallery-head .gallery-mode-switch {
+    order: 3;
+    margin-left: 0;
+  }
+
+  .gallery-mode-switch button {
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 11.5px;
   }
 }

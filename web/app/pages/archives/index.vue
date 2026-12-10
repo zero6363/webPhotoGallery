@@ -8,26 +8,12 @@ const api = useApi()
 const gallery = useGallery()
 const { imageLayout } = useImageLayout()
 const { columns, pageSize } = gallery
-const showArchiveName = computed(() => gallery.clientConfig.value.show_file_name !== false)
-const showArchiveSize = computed(() => gallery.clientConfig.value.show_file_size !== false)
-const showArchiveDimensions = computed(() => gallery.clientConfig.value.show_dimensions !== false)
-const { folder, treeMode, search, sort, dir, items, total, loading, recentArchiveId } = archives
+const { folder, treeMode, search, sort, dir, items, featured, total, regularTotal, loading, hasMore, page, pageCount, loadPage, loadMore } = archives
 const maxColumns = 16
-const page = ref(1)
-const pageInput = ref('1')
 const mainEl = ref<HTMLElement | null>(null)
 const archiveContentWidth = ref(import.meta.client ? window.innerWidth : 1440)
 let archiveResizeObserver: ResizeObserver | null = null
-const showUnindexed = ref(false)
 const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
-const indexedItems = computed(() => items.value.filter(isPreviewable))
-const unindexedItems = computed(() => items.value.filter((archive) => !isPreviewable(archive)))
-const pageCount = computed(() => Math.max(1, Math.ceil(indexedItems.value.length / pageSize.value)))
-// page 表示当前已经展开到第几页；滚到底部时按页追加，而不是替换当前页。
-const pagedArchives = computed(() =>
-  indexedItems.value.slice(0, page.value * pageSize.value)
-)
-const hasMore = computed(() => page.value < pageCount.value)
 const { generation, openModal } = useScan()
 const bootError = ref('')
 const deleteTarget = ref<ArchiveItem | null>(null)
@@ -38,20 +24,13 @@ const coverFailed = ref<Record<number, boolean>>({})
 const coverRatios = ref<Record<number, number>>({})
 const coverLoaded = ref<Record<number, boolean>>({})
 
-async function loadMoreArchivePage() {
-  if (!hasMore.value) return
-  page.value = Math.min(pageCount.value, page.value + 1)
-  pageInput.value = String(page.value)
-  await nextTick()
-}
-
 useLoadMoreOnScroll({
   container: mainEl,
   hasMore,
   loading,
-  count: computed(() => pagedArchives.value.length),
+  count: computed(() => items.value.length),
   trigger: columns,
-  loadMore: loadMoreArchivePage,
+  loadMore,
   threshold: 520
 })
 
@@ -73,19 +52,12 @@ function coverStyle(id: number) {
 }
 
 const featuredArchive = computed<ArchiveItem | null>(() => {
-  if (folder.value || search.value.trim() || !recentArchiveId.value) return null
-  return (
-    indexedItems.value.find(
-      (archive) => archive.id === recentArchiveId.value && archive.cache_ready
-    ) || null
-  )
+  // 服务端已经按“无搜索 + 第 1 页”筛选；这里只兜底检查缓存状态。
+  return featured.value?.cache_ready ? featured.value : null
 })
-const gridItems = computed(() => {
-  const featured = featuredArchive.value
-  return featured
-    ? pagedArchives.value.filter((archive) => archive.id !== featured.id)
-    : pagedArchives.value
-})
+const gridItems = computed(() => items.value)
+const hasAnyArchive = computed(() => gridItems.value.length > 0 || Boolean(featuredArchive.value))
+const displayTotal = computed(() => total.value)
 const archiveCoverRatios = computed(() =>
   gridItems.value.map((archive) => coverRatios.value[archive.id] || 16 / 10)
 )
@@ -148,7 +120,7 @@ async function deleteArchive() {
     await api(`/api/archives/${deleteTarget.value.id}/delete`, { method: 'POST' })
     confirmDelete.value = false
     deleteTarget.value = null
-    await archives.load()
+    await archives.reload()
   } catch (e: any) {
     deleteError.value = e?.data?.message || e?.message || '删除压缩包失败，请稍后重试'
     confirmDelete.value = false
@@ -195,17 +167,6 @@ function archiveCountText(archive: ArchiveItem) {
   if (archive.indexed) return `${archive.image_count} 张图`
   if (archive.entry_count > 0) return '未建立索引'
   return '待预览'
-}
-
-function resetPage() {
-  page.value = 1
-  pageInput.value = '1'
-}
-
-function clampPage() {
-  const target = Math.min(Math.max(page.value, 1), pageCount.value)
-  if (page.value !== target) page.value = target
-  pageInput.value = String(page.value)
 }
 
 function jumpToArchiveStart() {
@@ -301,18 +262,8 @@ async function restoreArchiveFocus() {
   const saved = takeArchiveReturn()
   if (!saved) return
 
-  const targetIndex = indexedItems.value.findIndex((archive) => archive.id === saved.id)
-  if (targetIndex >= 0) {
-    page.value = Math.min(
-      pageCount.value,
-      Math.floor(targetIndex / pageSize.value) + 1
-    )
-  } else {
-    page.value = Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value)
-  }
-  pageInput.value = String(page.value)
+  await loadPage(Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value))
   await nextTick()
-
   let target: HTMLElement | null = null
   for (let attempt = 0; attempt < 20 && !target; attempt += 1) {
     target = container.querySelector<HTMLElement>(
@@ -321,11 +272,6 @@ async function restoreArchiveFocus() {
     if (!target) {
       await new Promise<void>((resolve) => setTimeout(resolve, 40))
     }
-  }
-  if (!target && page.value < pageCount.value) {
-    page.value = pageCount.value
-    await nextTick()
-    target = container.querySelector<HTMLElement>(`[data-archive-id="${saved.id}"]`)
   }
   if (!target) {
     container.scrollTop = saved.scrollTop
@@ -340,51 +286,27 @@ async function restoreArchiveFocus() {
   )
 }
 
-async function jumpPage() {
-  const parsed = Number.parseInt(pageInput.value, 10)
-  if (!Number.isFinite(parsed)) {
-    pageInput.value = String(page.value)
-    return
-  }
-  const target = Math.min(Math.max(parsed, 1), pageCount.value)
-  const targetArchive = indexedItems.value[(target - 1) * pageSize.value]
-  page.value = target
-  pageInput.value = String(target)
-  await nextTick()
-  if (targetArchive) jumpToArchive(targetArchive)
-  else jumpToArchiveStart()
-}
-
 function changeSort() {
-  resetPage()
   archives.setSort(sort.value)
 }
 
 function toggleSortDir() {
-  resetPage()
   archives.toggleDir()
 }
 
 function clearFolder() {
-  resetPage()
   archives.setFolder('')
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null
 watch(search, () => {
-  resetPage()
   if (timer) clearTimeout(timer)
-  timer = setTimeout(() => archives.load(), 260)
+  timer = setTimeout(() => archives.reload(), 260)
 })
 
 watch(generation, () => {
-  resetPage()
-  archives.load()
+  archives.reload()
 })
-
-watch(total, clampPage)
-watch(pageSize, clampPage)
-watch([folder, treeMode, sort, dir], resetPage)
 
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
@@ -426,7 +348,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="page-figures">
         <div class="figure">
-          <b>{{ total }}</b>
+          <b>{{ displayTotal }}</b>
           <span>压缩包</span>
         </div>
         <div class="figure">
@@ -442,61 +364,29 @@ onBeforeUnmount(() => {
         <span>本地书架</span>
       </div>
 
-      <div v-if="showToolbarFilters" class="toolbar-right">
-        <label class="search-box">
-          <UIcon name="i-lucide-search" />
-          <input
-            v-model="search"
-            type="search"
-            placeholder="搜索压缩包"
-            aria-label="搜索压缩包"
-            @keyup.enter="archives.load()"
-          />
-          <button v-if="search" type="button" class="search-clear" aria-label="清空搜索" @click="search = ''">
-            <UIcon name="i-lucide-x" />
-          </button>
-        </label>
-
-        <div class="sort-box">
-          <select v-model="sort" aria-label="排序方式" @change="changeSort">
-            <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
-              {{ entry.label }}
-            </option>
-          </select>
-          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="toggleSortDir()">
-            <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
-          </button>
-        </div>
-
-        <div class="column-control" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
-          <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
-            <UIcon name="i-lucide-minus" />
-          </button>
-          <span>{{ columns }}</span>
-          <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
-            <UIcon name="i-lucide-plus" />
-          </button>
-        </div>
-
-        <div v-if="pageCount > 1" class="archive-page-summary">
-          <b>已加载 {{ page }}</b> / {{ pageCount }} 页
-          <span class="archive-loaded-count">已显示 {{ pagedArchives.length }} 个 · 共 {{ total }} 个</span>
-        </div>
-
-        <label v-if="pageCount > 1" class="archive-page-jump">
-          <span>跳至</span>
-          <input
-            v-model="pageInput"
-            type="text"
-            inputmode="numeric"
-            :max="pageCount"
-            aria-label="跳转到页码"
-            @keyup.enter="jumpPage"
-          />
-          <span>页</span>
-          <button type="button" @click="jumpPage">跳转</button>
-        </label>
-      </div>
+      <GalleryListToolbar
+        v-if="showToolbarFilters"
+        :search="search"
+        :sort="sort"
+        :dir="dir"
+        :columns="columns"
+        :page="page"
+        :page-count="pageCount"
+        :page-size="pageSize"
+        :total="regularTotal"
+        :loaded="items.length"
+        :sort-options="sortItems"
+        search-label="搜索压缩包"
+        placeholder="搜索压缩包"
+        :max-columns="maxColumns"
+        :column-title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'"
+        @update:search="search = $event"
+        @update:columns="columns = $event"
+        @sort="changeSort"
+        @toggle-dir="toggleSortDir"
+        @jump="loadPage"
+        @load-more="loadMore()"
+      />
     </div>
 
     <div v-if="folder" class="folder-chip-row">
@@ -518,7 +408,7 @@ onBeforeUnmount(() => {
       <span>{{ deleteError }}</span>
     </div>
 
-    <template v-if="items.length">
+    <template v-if="hasAnyArchive">
       <section v-if="featuredArchive" class="archive-feature-wrap" :data-archive-id="featuredArchive.id">
         <NuxtLink
           :to="featuredArchive.progress ? `/archives/${featuredArchive.id}?resume=1` : `/archives/${featuredArchive.id}`"
@@ -636,9 +526,6 @@ onBeforeUnmount(() => {
             :meta-text="archiveMetaText(archiveAt(index))"
             :count-text="archiveCountText(archiveAt(index))"
             :date-text="formatDateTime(new Date(archiveAt(index).mtime * 1000).toISOString())"
-            :show-name="showArchiveName"
-            :show-size="showArchiveSize"
-            :show-dimensions="showArchiveDimensions"
             @open="rememberArchiveOpen(archiveAt(index))"
             @delete="requestDelete(archiveAt(index))"
             @cover-load="onCoverLoad(archiveAt(index).id, $event)"
@@ -664,56 +551,16 @@ onBeforeUnmount(() => {
           :meta-text="archiveMetaText(archive)"
           :count-text="archiveCountText(archive)"
           :date-text="formatDateTime(new Date(archive.mtime * 1000).toISOString())"
-          :show-name="showArchiveName"
-          :show-size="showArchiveSize"
-          :show-dimensions="showArchiveDimensions"
           @open="rememberArchiveOpen(archive)"
           @delete="requestDelete(archive)"
           @cover-load="onCoverLoad(archive.id, $event)"
           @cover-error="markCoverFailed(archive.id)"
         />
       </div>
-
-      <section v-if="unindexedItems.length" class="archive-unindexed">
-        <button
-          type="button"
-          class="archive-unindexed-head"
-          :aria-expanded="showUnindexed || Boolean(search.trim())"
-          @click="showUnindexed = !showUnindexed"
-        >
-          <span class="archive-unindexed-title">
-            <UIcon name="i-lucide-file-archive" />
-            未索引
-            <em>{{ unindexedItems.length }}</em>
-          </span>
-          <small>打开后才会建立索引，默认收起</small>
-          <UIcon :name="showUnindexed || search.trim() ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
-        </button>
-        <div v-if="showUnindexed || search.trim()" class="archive-unindexed-list">
-          <div v-for="archive in unindexedItems" :key="archive.id" class="archive-unindexed-row" :data-archive-id="archive.id">
-            <NuxtLink :to="`/archives/${archive.id}`" class="archive-unindexed-main" @click="rememberArchiveOpen(archive)">
-              <UIcon name="i-lucide-file-archive" />
-              <strong :title="archive.name">{{ archive.name }}</strong>
-              <span>{{ formatBytes(archive.size) }}</span>
-              <em>{{ archive.entry_count > 0 ? '已扫描 · 待识别' : '待预览' }}</em>
-            </NuxtLink>
-            <button
-              type="button"
-              class="archive-unindexed-delete"
-              :disabled="deleting"
-              :aria-label="`删除压缩包 ${archive.name}`"
-              title="删除压缩包"
-              @click.prevent.stop="requestDelete(archive)"
-            >
-              <UIcon name="i-lucide-trash-2" />
-            </button>
-          </div>
-        </div>
-      </section>
     </template>
 
     <div
-      v-if="items.length && indexedItems.length"
+      v-if="items.length"
       class="infinite-foot archive-infinite-foot"
       aria-live="polite"
     >
@@ -722,13 +569,13 @@ onBeforeUnmount(() => {
         正在加载更多压缩包
       </span>
       <span v-else-if="hasMore">
-        继续下滑加载更多 · 已显示 {{ pagedArchives.length }} / {{ indexedItems.length }} 个
-        <button type="button" class="infinite-more" @click="loadMoreArchivePage">立即加载</button>
+        继续下滑加载更多 · 已显示 {{ items.length }} / {{ total }} 个
+        <button type="button" class="infinite-more" @click="loadMore()">立即加载</button>
       </span>
-      <span v-else>已加载全部 {{ indexedItems.length }} 个压缩包</span>
+      <span v-else>已加载全部 {{ items.length }} 个压缩包</span>
     </div>
 
-    <div v-if="!items.length && loading" class="archive-grid">
+    <div v-if="!hasAnyArchive && loading" class="archive-grid">
       <div v-for="n in 8" :key="n" class="archive-card is-skeleton">
         <div class="archive-cover" />
         <div class="archive-body">
@@ -738,7 +585,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else-if="!items.length" class="empty-state">
+    <div v-else-if="!hasAnyArchive" class="empty-state">
       <div class="empty-icon"><UIcon name="i-lucide-archive" /></div>
       <strong>{{ emptyTitle }}</strong>
       <p>{{ emptyHint }}</p>

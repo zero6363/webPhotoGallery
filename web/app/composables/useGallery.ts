@@ -47,7 +47,9 @@ export interface ClientConfig {
   version: string
 }
 
-export type GalleryView = 'all' | 'image' | 'video' | 'live' | 'favorite' | 'groups' | 'timeline'
+export type GalleryMediaFilter = 'all' | 'image' | 'video' | 'live'
+export type GalleryDisplayMode = 'grid' | 'timeline'
+export type GalleryView = GalleryMediaFilter | 'favorite' | 'groups'
 
 export interface ListDisplay {
   name: boolean
@@ -55,10 +57,8 @@ export interface ListDisplay {
   dimensions: boolean
 }
 
-const LIST_DISPLAY_KEY = 'gallery.list.display'
 const CONFIG_SYNC_KEY = 'gallery.config.revision'
 const CONFIG_SYNC_CHANNEL = 'gallery.config'
-let displayPersistenceReady = false
 let configSyncReady = false
 
 const DEFAULT_CONFIG: ClientConfig = {
@@ -120,6 +120,12 @@ export function notifyGalleryConfigChanged() {
 export function useGallery() {
   const api = useApi()
   const view = useState<GalleryView>('gallery.view', () => 'all')
+  const displayMode = useState<GalleryDisplayMode>('gallery.displayMode', () => 'grid')
+  // 兼容旧版本把时间线当作媒体 tab 的状态。
+  if ((view.value as string) === 'timeline') {
+    view.value = 'all'
+    displayMode.value = 'timeline'
+  }
   const folder = useState<string>('gallery.folder', () => '')
   const treeMode = useState<boolean>('gallery.treeMode', () => true)
   const search = useState<string>('gallery.search', () => '')
@@ -130,57 +136,18 @@ export function useGallery() {
   const loading = useState<boolean>('gallery.loading', () => true)
   const hasMore = useState<boolean>('gallery.hasMore', () => false)
   const page = useState<number>('gallery.page', () => 1)
+  const startPage = useState<number>('gallery.startPage', () => 1)
   const columns = useState<number>('gallery.columns', () => initialColumns())
   const timelineExclude = useState<string[]>('gallery.timelineExclude', () => [])
   const timelineWindowTo = useState<string>('gallery.timelineWindowTo', () => '')
   const clientConfig = useState<ClientConfig>('app.clientConfig', () => ({ ...DEFAULT_CONFIG }))
   const configLoaded = useState<boolean>('app.clientConfig.loaded', () => false)
-  const listDisplay = useState<ListDisplay>('gallery.listDisplay', () => ({
-    name: true,
-    size: true,
-    dimensions: true
-  }))
-  const listDisplayTouched = useState<boolean>('gallery.listDisplayTouched', () => false)
   const pageSize = computed(() => clientConfig.value.page_size || DEFAULT_CONFIG.page_size)
   const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
   let seq = 0
 
   if (import.meta.client) {
     watch(columns, (v) => localStorage.setItem('gallery.columns', String(v)))
-    if (!displayPersistenceReady) {
-      displayPersistenceReady = true
-      try {
-        const raw = localStorage.getItem(LIST_DISPLAY_KEY)
-        if (raw) {
-          const saved = JSON.parse(raw)
-          listDisplay.value.name = saved.name !== false
-          listDisplay.value.size = saved.size !== false
-          listDisplay.value.dimensions = saved.dimensions !== false
-          listDisplayTouched.value = true
-        }
-      } catch {
-        // 本地显示偏好损坏时继续使用设置页默认值
-      }
-      watch(
-        listDisplay,
-        (value) => localStorage.setItem(LIST_DISPLAY_KEY, JSON.stringify(value)),
-        { deep: true }
-      )
-      watch(
-        () => clientConfig.value,
-        (config) => {
-          if (listDisplayTouched.value) return
-          listDisplay.value.name = config.show_file_name !== false
-          listDisplay.value.size = config.show_file_size !== false
-          listDisplay.value.dimensions = config.show_dimensions !== false
-        },
-        { deep: true, immediate: true }
-      )
-    }
-  }
-
-  function markDisplayTouched() {
-    listDisplayTouched.value = true
   }
 
   if (import.meta.client && !configSyncReady) {
@@ -244,7 +211,8 @@ export function useGallery() {
     try {
       await ensureConfig()
       const limit = limitOverride ?? pageSize.value
-      const offset = reset ? 0 : items.value.length
+      // reset=true 按当前 page 取整页；翻页时直接请求目标页，不补前面页。
+      const offset = reset ? (page.value - 1) * pageSize.value : page.value * pageSize.value
       const data = await api<{
         items: PhotoItem[]
         total: number
@@ -252,15 +220,16 @@ export function useGallery() {
       }>('/api/photos', {
         query: {
           view: view.value,
+          mode: displayMode.value === 'timeline' ? 'timeline' : undefined,
           folder: folder.value || undefined,
           tree: treeMode.value ? 1 : 0,
           search: search.value.trim() || undefined,
           sort: sort.value,
           dir: dir.value,
-          exclude: view.value === 'timeline' && timelineExclude.value.length
+          exclude: displayMode.value === 'timeline' && timelineExclude.value.length
             ? timelineExclude.value.join('|')
             : undefined,
-          to: view.value === 'timeline' && timelineWindowTo.value
+          to: displayMode.value === 'timeline' && timelineWindowTo.value
             ? timelineWindowTo.value
             : undefined,
           offset,
@@ -270,7 +239,7 @@ export function useGallery() {
       if (my !== seq) return
       if (reset) {
         items.value = data.items
-        page.value = 1
+        startPage.value = page.value
       } else {
         items.value.push(...data.items)
         page.value += 1
@@ -283,6 +252,20 @@ export function useGallery() {
   }
 
   async function reload() {
+    page.value = 1
+    await load(true)
+  }
+
+  async function loadPage(target: number) {
+    page.value = Math.min(Math.max(Math.trunc(target), 1), pageCount.value)
+    await load(true)
+  }
+
+  async function setDisplayMode(next: GalleryDisplayMode) {
+    if (displayMode.value === next) return
+    displayMode.value = next
+    timelineExclude.value = []
+    timelineWindowTo.value = ''
     page.value = 1
     await load(true)
   }
@@ -408,6 +391,7 @@ export function useGallery() {
 
   return {
     view,
+    displayMode,
     folder,
     treeMode,
     search,
@@ -418,14 +402,14 @@ export function useGallery() {
     loading,
     hasMore,
     page,
+    startPage,
     pageSize,
     pageCount,
     columns,
     clientConfig,
-    listDisplay,
-    markDisplayTouched,
     ensureConfig,
     load,
+    loadPage,
     reload,
     refreshCurrentPage,
     loadMore,
@@ -435,6 +419,7 @@ export function useGallery() {
     fetchTimelineBuckets,
     timelineWindowTo,
     setView,
+    setDisplayMode,
     setFolder,
     setTreeMode,
     setSort,

@@ -7,6 +7,7 @@
 //! 把整个大文件读一遍，也避免异常目录长度导致的内存/IO 卡死。
 
 use anyhow::{anyhow, bail, Context, Result};
+use chrono::{Local, TimeZone};
 use flate2::read::DeflateDecoder;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -32,6 +33,8 @@ pub(crate) struct ZipEntryMeta {
     pub header_offset: u64,
     pub method: u16,
     pub flags: u16,
+    /// 中央目录里的 DOS 最后修改时间；0 表示该条目没有可用时间。
+    pub mtime: i64,
 }
 
 impl ZipEntryMeta {
@@ -210,6 +213,7 @@ fn read_central_directory(file: &File, file_len: u64) -> Result<Vec<ZipEntryMeta
         }
         let flags = le_u16(&fixed[8..10]);
         let method = le_u16(&fixed[10..12]);
+        let mtime = dos_datetime_to_unix(le_u16(&fixed[12..14]), le_u16(&fixed[14..16]));
         let crc32 = le_u32(&fixed[16..20]);
         let mut compressed_size = le_u32(&fixed[20..24]) as u64;
         let mut size = le_u32(&fixed[24..28]) as u64;
@@ -277,6 +281,7 @@ fn read_central_directory(file: &File, file_len: u64) -> Result<Vec<ZipEntryMeta
             header_offset,
             method,
             flags,
+            mtime,
         });
         if remaining == 0 {
             break;
@@ -422,6 +427,31 @@ fn decode_name(raw: &[u8], flags: u16) -> String {
     }
     let (decoded, _, _) = encoding_rs::GBK.decode(bytes);
     decoded.into_owned()
+}
+
+/// ZIP 中央目录使用 DOS 日期/时间，精度 2 秒且没有时区。这里按本机时区
+/// 转成 Unix 时间戳；非法日期返回 0，排序时再回退到文件名。
+fn dos_datetime_to_unix(dos_time: u16, dos_date: u16) -> i64 {
+    if dos_date == 0 {
+        return 0;
+    }
+    let year = 1980 + ((dos_date >> 9) & 0x7f) as i32;
+    let month = ((dos_date >> 5) & 0x0f) as u32;
+    let day = (dos_date & 0x1f) as u32;
+    let hour = ((dos_time >> 11) & 0x1f) as u32;
+    let minute = ((dos_time >> 5) & 0x3f) as u32;
+    let second = ((dos_time & 0x1f) as u32) * 2;
+    let Some(date) = chrono::NaiveDate::from_ymd_opt(year, month, day) else {
+        return 0;
+    };
+    let Some(time) = chrono::NaiveTime::from_hms_opt(hour, minute, second) else {
+        return 0;
+    };
+    Local
+        .from_local_datetime(&date.and_time(time))
+        .single()
+        .map(|value| value.timestamp())
+        .unwrap_or(0)
 }
 
 fn le_u16(bytes: &[u8]) -> u16 {

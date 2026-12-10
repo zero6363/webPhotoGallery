@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { PhotoItem } from '~/composables/useGallery'
+import type { GalleryMediaFilter, PhotoItem } from '~/composables/useGallery'
 import type { TimelineSpan } from '~/utils/format'
 import { formatTimelineGroupLabel, timelineGroupKey, timelineGroupStart } from '~/utils/format'
 
@@ -7,7 +7,7 @@ useHead({ title: '文件夹图库 · 相屿' })
 
 const gallery = useGallery()
 const { imageLayout } = useImageLayout()
-const { view, folder, treeMode, items, total, loading, hasMore, columns, pageSize, pageCount, search, sort, dir, listDisplay, fetchTimelineBuckets, loadTimelineWindow, timelineWindowTo } = gallery
+const { view, displayMode, folder, treeMode, items, total, loading, hasMore, columns, pageSize, pageCount, page, startPage, search, sort, dir, fetchTimelineBuckets, loadTimelineWindow, timelineWindowTo } = gallery
 const { generation, openModal } = useScan()
 const summary = useState('shell.summary', () => ({
   photos: 0,
@@ -34,37 +34,6 @@ const mainEl = ref<HTMLElement | null>(null)
 const lightboxNavBusy = ref(false)
 const resumeAt = ref<number | null>(null)
 const pageInput = ref('1')
-const displayMenuEl = ref<HTMLDetailsElement | null>(null)
-function closeDisplayMenu(event: Event) {
-  const menu = displayMenuEl.value
-  if (!menu?.open) return
-  if (event.target instanceof Node && menu.contains(event.target)) return
-  menu.open = false
-}
-function closeDisplayMenuOnKey(event: KeyboardEvent) {
-  if (event.key !== 'Escape') return
-  const menu = displayMenuEl.value
-  if (!menu?.open) return
-  event.preventDefault()
-  menu.open = false
-  menu.querySelector<HTMLElement>('summary')?.focus()
-}
-function closeDisplayMenuNow() {
-  if (displayMenuEl.value) displayMenuEl.value.open = false
-}
-function focusFirstDisplayOption(event: Event) {
-  const menu = event.target as HTMLDetailsElement
-  if (!menu.open) return
-  nextTick(() => menu.querySelector<HTMLElement>('.display-panel input')?.focus())
-}
-onMounted(() => {
-  document.addEventListener('pointerdown', closeDisplayMenu)
-  document.addEventListener('keydown', closeDisplayMenuOnKey)
-})
-onBeforeUnmount(() => {
-  document.removeEventListener('pointerdown', closeDisplayMenu)
-  document.removeEventListener('keydown', closeDisplayMenuOnKey)
-})
 const pageNotice = ref('')
 let pageNoticeTimer: ReturnType<typeof setTimeout> | null = null
 function showPageNotice(message: string) {
@@ -86,7 +55,7 @@ let listEnableTimer: ReturnType<typeof setTimeout> | null = null
 const displayItems = computed(() => items.value)
 const loadedCount = computed(() => items.value.length)
 const genericLoadPaused = computed(
-  () => suspendAutoLoad.value || view.value === 'timeline' || lightboxOpen.value
+  () => suspendAutoLoad.value || displayMode.value === 'timeline' || lightboxOpen.value
 )
 
 useLoadMoreOnScroll({
@@ -126,21 +95,28 @@ function stepTimelineColumns(delta: number) {
   )
 }
 const listPositionKey = computed(() =>
-  [view.value, folder.value, search.value.trim(), sort.value, dir.value].join('|')
+  [displayMode.value, view.value, folder.value, search.value.trim(), sort.value, dir.value].join('|')
 )
 
-const views = [
+const views: { value: GalleryMediaFilter; label: string; icon: string }[] = [
   { value: 'all', label: '全部', icon: 'i-lucide-layout-grid' },
   { value: 'image', label: '照片', icon: 'i-lucide-image' },
   { value: 'video', label: '视频', icon: 'i-lucide-clapperboard' },
-  { value: 'live', label: '实况', icon: 'i-lucide-radio' },
-  { value: 'timeline', label: '时间线', icon: 'i-lucide-calendar-days' }
-] as const
+  { value: 'live', label: '实况', icon: 'i-lucide-radio' }
+]
 
-async function switchView(next: (typeof views)[number]['value']) {
+async function switchView(next: GalleryMediaFilter) {
   if (next === view.value) return
   resetTimelineCollapse()
   await gallery.setView(next)
+}
+
+async function switchDisplayMode(next: 'grid' | 'timeline') {
+  if (next === displayMode.value) return
+  resetTimelineCollapse()
+  await gallery.setDisplayMode(next)
+  if (next === 'timeline') await refreshTimelineBuckets()
+  mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 const api = useApi()
@@ -182,7 +158,7 @@ const sortItems = [
 
 const title = computed(() => {
   if (search.value.trim()) return '搜索结果'
-  if (view.value === 'timeline') return '时间线'
+  if (displayMode.value === 'timeline') return '时间线'
   if (view.value === 'favorite') return '收藏'
   if (view.value === 'video') return '视频'
   if (view.value === 'live') return '实况照片'
@@ -194,7 +170,7 @@ const title = computed(() => {
 
 const subtitle = computed(() => {
   if (folder.value) return folder.value
-  if (view.value === 'timeline') return '按拍摄日期串起本地图片与视频'
+  if (displayMode.value === 'timeline') return '按拍摄日期串起本地图片与视频'
   if (view.value === 'favorite') return '收藏的图片、视频与实况照片'
   return '本地文件夹里的图片、视频与实况照片'
 })
@@ -204,7 +180,7 @@ const emptyTitle = computed(() => {
   if (view.value === 'favorite') return '还没有收藏'
   if (view.value === 'video') return '还没有视频'
   if (view.value === 'live') return '还没有实况照片'
-  if (view.value === 'timeline') return '还没有时间线内容'
+  if (displayMode.value === 'timeline') return '还没有时间线内容'
   if (view.value === 'image') return '还没有照片'
   if (folder.value) return '这个文件夹还没有内容'
   return '图库还是空的'
@@ -215,7 +191,7 @@ const emptyHint = computed(() => {
   if (view.value === 'favorite') return '打开图片后点右上角爱心，就能收藏到这里。'
   if (view.value === 'video') return '扫描包含视频的目录后，视频会出现在这里。'
   if (view.value === 'live') return '扫描包含实况照片的目录后，会在这里单独归类。'
-  if (view.value === 'timeline') return '扫描本地目录后，带拍摄时间或修改时间的媒体会按日期归档。'
+  if (displayMode.value === 'timeline') return '扫描本地目录后，带拍摄时间或修改时间的媒体会按日期归档。'
   if (view.value === 'image') return '扫描包含图片的目录后，照片会出现在这里。'
   if (folder.value) return treeMode.value
     ? '这个文件夹及其子文件夹里还没有可显示的媒体。'
@@ -226,7 +202,7 @@ const emptyHint = computed(() => {
 const showEmptyScan = computed(() => !search.value.trim() && !folder.value && total.value === 0 && !timelineWindowTo.value)
 const showToolbarFilters = computed(
   () =>
-    view.value === 'timeline' ||
+    displayMode.value === 'timeline' ||
     loading.value ||
     items.value.length > 0 ||
     total.value > 0 ||
@@ -357,11 +333,11 @@ function timelineGroupCount(group: { key: string; count: number }) {
 }
 
 const timelineDisplayTotal = computed(() =>
-  view.value === 'timeline' && timelineApiTotal.value > 0 ? timelineApiTotal.value : total.value
+  displayMode.value === 'timeline' && timelineApiTotal.value > 0 ? timelineApiTotal.value : total.value
 )
 
 async function refreshTimelineBuckets() {
-  if (view.value !== 'timeline') {
+  if (displayMode.value !== 'timeline') {
     timelineBuckets.value = []
     timelineApiTotal.value = 0
     return
@@ -465,7 +441,7 @@ let timelineBottomObserver: IntersectionObserver | null = null
 async function autoLoadTimelinePage() {
   if (
     !import.meta.client ||
-    view.value !== 'timeline' ||
+    displayMode.value !== 'timeline' ||
     timelineAutoLoading.value ||
     loading.value ||
     timelineToggleBusy.value ||
@@ -490,7 +466,7 @@ function bindTimelineBottomObserver() {
   disconnectTimelineBottomObserver()
   const root = mainEl.value
   const target = timelineBottomSentinel.value
-  if (view.value !== 'timeline' || !root || !target) return
+  if (displayMode.value !== 'timeline' || !root || !target) return
 
   timelineBottomObserver = new IntersectionObserver(
     (entries) => {
@@ -501,7 +477,7 @@ function bindTimelineBottomObserver() {
   timelineBottomObserver.observe(target)
 }
 
-watch([view, timelineBottomSentinel], async () => {
+watch([displayMode, view, timelineBottomSentinel], async () => {
   if (!import.meta.client) return
   await nextTick()
   bindTimelineBottomObserver()
@@ -586,7 +562,7 @@ function clearTimelineNavPress() {
 
 function updateTimelineActive() {
   const container = mainEl.value
-  if (!container || view.value !== 'timeline') {
+  if (!container || displayMode.value !== 'timeline') {
     activeTimelineKey.value = ''
     return
   }
@@ -789,7 +765,7 @@ watch([timelineSpan, timelineHourDetail], async () => {
   } catch {
     // 本地偏好不可用时不影响浏览
   }
-  if (view.value === 'timeline') {
+  if (displayMode.value === 'timeline') {
     await gallery.loadTimelineWindow('')
     await refreshTimelineBuckets()
   }
@@ -808,28 +784,27 @@ watch(search, () => {
   suspendAutoLoad.value = false
   resumeAt.value = null
   searchTimer = setTimeout(async () => {
-    if (view.value === 'timeline') {
+    if (displayMode.value === 'timeline') {
       resetTimelineCollapse()
       timelineWindowTo.value = ''
     }
     await gallery.reload()
-    if (view.value === 'timeline') await refreshTimelineBuckets()
+    if (displayMode.value === 'timeline') await refreshTimelineBuckets()
     mainEl.value?.scrollTo({ top: 0 })
     syncResumePoint()
     primeListTracking(800)
   }, 260)
 })
 
-watch([view, timelineGroups], async () => {
+watch([displayMode, view, timelineGroups], async () => {
   if (!import.meta.client) return
   await nextTick()
   scheduleTimelineActiveUpdate()
 })
 
-watch([view, folder, treeMode], () => {
-  closeDisplayMenuNow()
+watch([displayMode, view, folder, treeMode], () => {
   resetTimelineCollapse()
-  if (view.value === 'timeline') void refreshTimelineBuckets()
+  if (displayMode.value === 'timeline') void refreshTimelineBuckets()
   mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
   pageInput.value = '1'
   currentPage.value = 1
@@ -860,12 +835,12 @@ watch(generation, async () => {
   visiblePageCount.value = 1
   suspendAutoLoad.value = false
   await gallery.ensureConfig(true)
-  if (view.value === 'timeline') {
+  if (displayMode.value === 'timeline') {
     resetTimelineCollapse()
     timelineWindowTo.value = ''
   }
   await gallery.reload()
-  if (view.value === 'timeline') await refreshTimelineBuckets()
+  if (displayMode.value === 'timeline') await refreshTimelineBuckets()
   syncResumePoint()
   primeListTracking()
 })
@@ -897,12 +872,13 @@ function readLastViewed() {
 
 function saveLastViewed(index: number) {
   if (!import.meta.client || !Number.isInteger(index) || index < 0) return
-  if (view.value === 'timeline' || search.value.trim()) return
-  localStorage.setItem(LIST_LAST_VIEW_PREFIX + listPositionKey.value, String(index))
+  if (displayMode.value === 'timeline' || search.value.trim()) return
+  const globalIndex = (startPage.value - 1) * pageSize.value + index
+  localStorage.setItem(LIST_LAST_VIEW_PREFIX + listPositionKey.value, String(globalIndex))
 }
 
 function syncResumePoint() {
-  if (view.value === 'timeline' || search.value.trim()) {
+  if (displayMode.value === 'timeline' || search.value.trim()) {
     resumeAt.value = null
     return
   }
@@ -936,12 +912,12 @@ function topVisiblePhotoIndex() {
 }
 
 function updatePageFromScroll() {
-  if (view.value === 'timeline') return
+  if (displayMode.value === 'timeline') return
   const index = topVisiblePhotoIndex()
   if (index === null) return
   const next = Math.min(
     pageCount.value,
-    Math.max(1, Math.floor(index / pageSize.value) + 1)
+    Math.max(1, startPage.value + Math.floor(index / pageSize.value))
   )
   if (pagedPage.value !== next) pagedPage.value = next
   if (currentPage.value !== next) currentPage.value = next
@@ -949,10 +925,11 @@ function updatePageFromScroll() {
 
 function captureListPosition() {
   if (!import.meta.client || !listSavingEnabled.value) return
-  if (view.value === 'timeline' || search.value.trim()) return
+  if (displayMode.value === 'timeline' || search.value.trim()) return
   const index = topVisiblePhotoIndex()
   if (index === null) return
-  localStorage.setItem(LIST_POSITION_PREFIX + listPositionKey.value, String(index))
+  const globalIndex = (startPage.value - 1) * pageSize.value + index
+  localStorage.setItem(LIST_POSITION_PREFIX + listPositionKey.value, String(globalIndex))
   updatePageFromScroll()
 }
 
@@ -985,7 +962,6 @@ function jumpToCard(card: HTMLElement, block: ScrollLogicalPosition = 'center') 
 }
 
 async function jumpPage() {
-  closeDisplayMenuNow()
   const parsed = Number.parseInt(pageInput.value, 10)
   if (!Number.isFinite(parsed)) {
     pageInput.value = String(pagedPage.value)
@@ -1000,24 +976,11 @@ async function jumpPage() {
     pageInput.value = String(target)
   }
   suspendAutoLoad.value = true
-  const targetIndex = (target - 1) * pageSize.value
-  let guard = 0
-  while (items.value.length < targetIndex + pageSize.value && hasMore.value && guard < 80) {
-    const before = items.value.length
-    await gallery.loadMore()
-    await nextTick()
-    guard += 1
-    if (items.value.length === before) break
-  }
+  await gallery.loadPage(target)
   currentPage.value = target
   pagedPage.value = target
   await nextTick()
-  const cardIndex = Math.min(targetIndex, Math.max(0, items.value.length - 1))
-  const card = mainEl.value?.querySelector<HTMLElement>(
-    `.photo-grid .photo-card[data-photo-index="${cardIndex}"]`
-  )
-  if (card) jumpToCard(card, 'start')
-  else mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
+  mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
   window.setTimeout(() => {
     suspendAutoLoad.value = false
   }, 600)
@@ -1036,30 +999,18 @@ watch(lightboxIndex, (index) => {
 async function resumeList() {
   if (resumeAt.value === null) return
   const target = Math.max(0, Math.min(resumeAt.value, Math.max(total.value - 1, 0)))
+  const targetPage = Math.floor(target / pageSize.value) + 1
   listSavingEnabled.value = false
   suspendAutoLoad.value = true
-  let guard = 0
-  while (items.value.length <= target && hasMore.value && guard < 80) {
-    const before = items.value.length
-    await gallery.loadMore()
-    await nextTick()
-    guard += 1
-    if (items.value.length === before) break
-  }
-  if (!items.value.length) {
-    resumeAt.value = null
-    suspendAutoLoad.value = false
-    return
-  }
-  const targetIndex = Math.min(target, items.value.length - 1)
-  const targetPage = Math.floor(targetIndex / pageSize.value) + 1
-  pagedPage.value = targetPage
+  await gallery.loadPage(targetPage)
   currentPage.value = targetPage
+  pagedPage.value = targetPage
   pageInput.value = String(targetPage)
   resumeAt.value = null
   await nextTick()
+  const localIndex = target % pageSize.value
   const card = mainEl.value?.querySelector<HTMLElement>(
-    `.photo-grid .photo-card[data-photo-index="${targetIndex}"]`
+    `.photo-grid .photo-card[data-photo-index="${localIndex}"]`
   )
   if (card) {
     jumpToCard(card, 'center')
@@ -1089,7 +1040,7 @@ async function revealPhotoCard(id: number) {
       guard += 1
       if (items.value.length === before) break
     }
-    const targetPage = Math.floor(index / pageSize.value) + 1
+    const targetPage = startPage.value + Math.floor(index / pageSize.value)
     pagedPage.value = targetPage
     currentPage.value = targetPage
     pageInput.value = String(targetPage)
@@ -1123,6 +1074,20 @@ async function navigateLightbox(delta: number) {
   const next = lightboxIndex.value + delta
   if (next >= 0 && next < items.value.length) {
     lightboxIndex.value = next
+    return
+  }
+
+  if (delta < 0 && startPage.value > 1) {
+    lightboxNavBusy.value = true
+    try {
+      await gallery.loadPage(startPage.value - 1)
+      await nextTick()
+      lightboxIndex.value = Math.max(0, items.value.length - 1)
+    } catch {
+      // 加载失败时保留当前图片，用户可以再次尝试
+    } finally {
+      lightboxNavBusy.value = false
+    }
     return
   }
 
@@ -1179,7 +1144,7 @@ onMounted(async () => {
   try {
     await gallery.ensureConfig(true)
     await gallery.reload()
-    if (view.value === 'timeline') await refreshTimelineBuckets()
+    if (displayMode.value === 'timeline') await refreshTimelineBuckets()
     await nextTick()
     bindTimelineBottomObserver()
     syncResumePoint()
@@ -1216,6 +1181,28 @@ onBeforeUnmount(() => {
         <h1 class="page-title">{{ title }}</h1>
         <p class="page-sub" :title="subtitle">{{ subtitle }}</p>
       </div>
+      <div class="gallery-mode-switch" role="tablist" aria-label="图库显示模式">
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="displayMode === 'grid'"
+          :class="{ 'is-active': displayMode === 'grid' }"
+          @click="switchDisplayMode('grid')"
+        >
+          <UIcon name="i-lucide-layout-grid" />
+          <span>网格</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          :aria-selected="displayMode === 'timeline'"
+          :class="{ 'is-active': displayMode === 'timeline' }"
+          @click="switchDisplayMode('timeline')"
+        >
+          <UIcon name="i-lucide-calendar-days" />
+          <span>时间线</span>
+        </button>
+      </div>
       <div class="page-figures">
         <div class="figure">
           <b>{{ timelineDisplayTotal }}</b>
@@ -1225,7 +1212,7 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="toolbar gallery-toolbar">
-      <div class="view-tabs" role="tablist">
+      <div class="view-tabs" role="tablist" aria-label="媒体筛选">
         <button
           v-for="entry in views"
           :key="entry.value"
@@ -1241,81 +1228,31 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div v-if="showToolbarFilters" class="toolbar-right">
-        <label class="search-box">
-          <UIcon name="i-lucide-search" />
-          <input
-            v-model="search"
-            type="search"
-            placeholder="搜索文件名"
-            aria-label="搜索文件名"
-          />
-          <button
-            v-if="search"
-            type="button"
-            class="search-clear"
-            aria-label="清空搜索"
-            @click="search = ''"
-          >
-            <UIcon name="i-lucide-x" />
-          </button>
-        </label>
-
-        <div v-if="view !== 'timeline'" class="sort-box">
-          <select v-model="sort" aria-label="排序方式" @change="gallery.setSort(sort)">
-            <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
-              {{ entry.label }}
-            </option>
-          </select>
-          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="gallery.toggleDir()">
-            <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
-          </button>
-        </div>
-
-        <div v-if="view !== 'timeline'" class="column-control" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
-          <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
-            <UIcon name="i-lucide-minus" />
-          </button>
-          <span>{{ columns }}</span>
-          <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
-            <UIcon name="i-lucide-plus" />
-          </button>
-        </div>
-
-        <span v-if="pageNotice" class="gallery-page-notice" role="status">{{ pageNotice }}</span>
-
-        <div v-if="view !== 'timeline' && pageCount > 1" class="archive-page-summary gallery-page-summary">
-          <b>第 {{ pagedPage }}</b> / {{ pageCount }} 页
-          <span class="archive-loaded-count">已显示 {{ displayItems.length }} / {{ total }} 项</span>
-        </div>
-
-        <label v-if="view !== 'timeline' && pageCount > 1" class="archive-page-jump gallery-page-jump">
-          <span>跳至</span>
-          <input
-            v-model="pageInput"
-            type="text"
-            inputmode="numeric"
-            :max="pageCount"
-            aria-label="跳转到页码"
-            @keyup.enter="jumpPage"
-          />
-          <span>页</span>
-          <button type="button" @click="jumpPage">跳转</button>
-        </label>
-
-        <details ref="displayMenuEl" class="display-menu gallery-display-menu" @toggle="focusFirstDisplayOption">
-          <summary class="display-trigger" title="显示属性">
-            <UIcon name="i-lucide-sliders-horizontal" />
-            <span>显示</span>
-          </summary>
-          <div class="display-panel">
-            <label><input v-model="listDisplay.name" type="checkbox" @change="gallery.markDisplayTouched()" /> 文件名</label>
-            <label><input v-model="listDisplay.size" type="checkbox" @change="gallery.markDisplayTouched()" /> 文件大小</label>
-            <label><input v-model="listDisplay.dimensions" type="checkbox" @change="gallery.markDisplayTouched()" /> 图片尺寸</label>
-            <p>默认沿用设置页的图库属性</p>
-          </div>
-        </details>
-      </div>
+      <GalleryListToolbar
+        v-if="showToolbarFilters"
+        :search="search"
+        :sort="sort"
+        :dir="dir"
+        :columns="columns"
+        :page="pagedPage"
+        :page-count="pageCount"
+        :page-size="pageSize"
+        :total="total"
+        :loaded="displayItems.length"
+        :sort-options="sortItems"
+        :show-sort="displayMode === 'grid'"
+        :show-columns="displayMode === 'grid'"
+        :show-page-jump="displayMode === 'grid'"
+        :show-page-summary="displayMode === 'grid'"
+        :max-columns="maxColumns"
+        :column-title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'"
+        @update:search="search = $event"
+        @update:columns="columns = $event"
+        @sort="gallery.setSort($event)"
+        @toggle-dir="gallery.toggleDir()"
+        @jump="goToPage"
+      />
+      <span v-if="pageNotice" class="gallery-page-notice" role="status">{{ pageNotice }}</span>
     </div>
 
     <div v-if="folder" class="folder-chip-row">
@@ -1333,7 +1270,7 @@ onBeforeUnmount(() => {
     </div>
 
     <button
-      v-if="resumeAt !== null && resumeAt > 0 && view !== 'timeline' && !search.trim() && total > 0"
+      v-if="resumeAt !== null && resumeAt > 0 && displayMode !== 'timeline' && !search.trim() && total > 0"
       type="button"
       class="reader-resume gallery-resume"
       @click="resumeList"
@@ -1343,7 +1280,7 @@ onBeforeUnmount(() => {
       <b>继续查看</b>
     </button>
 
-    <template v-if="view === 'timeline'">
+    <template v-if="displayMode === 'timeline'">
       <div class="timeline-settings">
         <span class="timeline-settings-title">时间线设置</span>
         <label class="timeline-setting">
@@ -1438,7 +1375,7 @@ onBeforeUnmount(() => {
       </template>
     </template>
 
-    <div v-if="view === 'timeline' && (timelineGroups.length || timelineWindowTo)" class="infinite-foot timeline-foot" aria-live="polite">
+    <div v-if="displayMode === 'timeline' && (timelineGroups.length || timelineWindowTo)" class="infinite-foot timeline-foot" aria-live="polite">
       <span v-if="loading && hasMore">
         <UIcon name="i-lucide-loader-circle" class="animate-spin" />
         正在加载更早内容
@@ -1457,14 +1394,14 @@ onBeforeUnmount(() => {
     </div>
 
     <div
-      v-if="view === 'timeline'"
+      v-if="displayMode === 'timeline'"
       ref="timelineBottomSentinel"
       class="timeline-scroll-sentinel"
       aria-hidden="true"
     />
 
     <nav
-      v-if="view === 'timeline' && timelineNavSlots.length > 1 && !lightboxOpen"
+      v-if="displayMode === 'timeline' && timelineNavSlots.length > 1 && !lightboxOpen"
       ref="timelineNavRef"
       class="timeline-nav"
       :class="{ 'is-dragging': timelineNavDragging }"
@@ -1511,7 +1448,7 @@ onBeforeUnmount(() => {
     </div>
 
     <PhotoGrid
-      v-if="view !== 'timeline'"
+      v-if="displayMode !== 'timeline'"
       :items="displayItems"
       :loading="loading"
       :columns="columns"
@@ -1531,7 +1468,7 @@ onBeforeUnmount(() => {
     </PhotoGrid>
 
     <div
-      v-if="view !== 'timeline' && displayItems.length"
+      v-if="displayMode !== 'timeline' && displayItems.length"
       class="infinite-foot gallery-infinite-foot"
       aria-live="polite"
     >
@@ -1551,7 +1488,7 @@ onBeforeUnmount(() => {
       v-model:index="lightboxIndex"
       :items="items"
       :total="total"
-      :start="0"
+      :start="(startPage - 1) * pageSize"
       :navigating="lightboxNavBusy"
       :delete-mode="view === 'favorite' ? 'unfavorite' : 'trash'"
       @navigate="navigateLightbox"

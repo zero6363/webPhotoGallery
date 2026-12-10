@@ -1513,6 +1513,7 @@ pub(crate) fn index_zip(state: &AppState, archive_id: i64, path: &Path) -> anyho
             width: 0,
             height: 0,
             taken_at: None,
+            mtime: entry.mtime,
         });
     }
 

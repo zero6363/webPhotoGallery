@@ -6,7 +6,7 @@ useHead({ title: '收藏目录 · 相屿' })
 const gallery = useFavoriteGallery()
 const shared = useGallery()
 const { imageLayout } = useImageLayout()
-const { items, total, loading, hasMore, search, sort, dir } = gallery
+const { items, total, loading, hasMore, search, sort, dir, page, startPage, pageSize, pageCount } = gallery
 const { columns: sharedColumns } = shared
 const maxColumns = 16
 const FAVORITES_COLUMNS_KEY = 'favorites.columns'
@@ -28,12 +28,6 @@ if (import.meta.client) {
     }
     localStorage.setItem(FAVORITES_COLUMNS_KEY, String(next))
   })
-}
-function normalizeColumns() {
-  columns.value = Math.min(
-    maxColumns,
-    Math.max(1, Math.trunc(Number(columns.value) || 1))
-  )
 }
 const displayColumns = computed(() => {
   const n = items.value.length
@@ -119,6 +113,20 @@ async function navigateLightbox(delta: number) {
     return
   }
 
+  if (delta < 0 && startPage.value > 1) {
+    lightboxNavBusy.value = true
+    try {
+      await gallery.loadPage(startPage.value - 1)
+      await nextTick()
+      lightboxIndex.value = Math.max(0, items.value.length - 1)
+    } catch {
+      // 加载失败时保留当前图片，用户可以再次尝试
+    } finally {
+      lightboxNavBusy.value = false
+    }
+    return
+  }
+
   if (delta > 0 && hasMore.value) {
     lightboxNavBusy.value = true
     try {
@@ -196,65 +204,30 @@ onBeforeUnmount(() => {
         <span>独立扫描 · 收藏目录</span>
       </div>
 
-      <div class="toolbar-right">
-        <label class="search-box">
-          <UIcon name="i-lucide-search" />
-          <input
-            v-model="search"
-            type="search"
-            placeholder="搜索收藏文件名"
-            aria-label="搜索收藏文件名"
-          />
-          <button
-            v-if="search"
-            type="button"
-            class="search-clear"
-            aria-label="清空搜索"
-            @click="search = ''"
-          >
-            <UIcon name="i-lucide-x" />
-          </button>
-        </label>
-
-        <div class="sort-box">
-          <select v-model="sort" aria-label="排序方式" @change="gallery.setSort(sort)">
-            <option v-for="entry in sortItems" :key="entry.value" :value="entry.value">
-              {{ entry.label }}
-            </option>
-          </select>
-          <button type="button" class="sort-dir" :aria-label="dir === 'desc' ? '降序排列' : '升序排列'" :title="dir === 'desc' ? '降序' : '升序'" @click="gallery.toggleDir()">
-            <UIcon :name="dir === 'desc' ? 'i-lucide-arrow-down-wide-narrow' : 'i-lucide-arrow-up-narrow-wide'" />
-          </button>
-        </div>
-
-        <div
-          class="column-control"
-          :title="imageLayout === 'justified'
-            ? '调整图片密度（实际列数随横竖比例变化）'
-            : (displayColumns !== columns ? `短列表自动收窄为 ${displayColumns} 列；列数设置为 ${columns}` : '调整列数')"
-        >
-          <button type="button" aria-label="减少列数" :disabled="columns <= 1" @click="columns = Math.max(1, columns - 1)">
-            <UIcon name="i-lucide-minus" />
-          </button>
-          <input
-            v-model.number="columns"
-            class="column-number"
-            type="number"
-            min="1"
-            :max="maxColumns"
-            step="1"
-            aria-label="收藏目录列数（1–16）"
-            title="收藏目录列数，可设置 1–16"
-            @change="normalizeColumns"
-            @blur="normalizeColumns"
-          />
-          <small v-if="displayColumns !== columns" class="column-auto" title="短列表自动收窄">自动</small>
-          <button type="button" aria-label="增加列数" :disabled="columns >= maxColumns" @click="columns = Math.min(maxColumns, columns + 1)">
-            <UIcon name="i-lucide-plus" />
-          </button>
-        </div>
-
-      </div>
+      <GalleryListToolbar
+        :search="search"
+        :sort="sort"
+        :dir="dir"
+        :columns="columns"
+        :page="page"
+        :page-count="pageCount"
+        :page-size="pageSize"
+        :total="total"
+        :loaded="items.length"
+        :sort-options="sortItems"
+        search-label="搜索收藏文件名"
+        placeholder="搜索收藏文件名"
+        :max-columns="maxColumns"
+        :column-title="imageLayout === 'justified'
+          ? '调整图片密度（实际列数随横竖比例变化）'
+          : (displayColumns !== columns ? `短列表自动收窄为 ${displayColumns} 列；列数设置为 ${columns}` : '调整列数')"
+        @update:search="search = $event"
+        @update:columns="columns = $event"
+        @sort="gallery.setSort($event)"
+        @toggle-dir="gallery.toggleDir()"
+        @jump="gallery.loadPage"
+        @load-more="gallery.loadMore()"
+      />
     </div>
 
     <div v-if="bootError" class="notice-error">
@@ -301,7 +274,7 @@ onBeforeUnmount(() => {
       v-model:index="lightboxIndex"
       :items="items"
       :total="total"
-      :start="0"
+      :start="(startPage - 1) * pageSize"
       :navigating="lightboxNavBusy"
       delete-mode="unfavorite"
       @navigate="navigateLightbox"

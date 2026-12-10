@@ -3,6 +3,7 @@ const props = defineProps<{ item: PhotoItem }>()
 const emit = defineEmits<{ open: []; ratio: [ratio: number] }>()
 
 const gallery = useGallery()
+const cardDisplay = useCardDisplay()
 const { frameStyleFor } = useImageLayout()
 const loaded = ref(false)
 const failed = ref(false)
@@ -29,9 +30,11 @@ function onImageLoad(event: Event) {
   loaded.value = true
 }
 
-const showName = computed(() => gallery.listDisplay.value.name)
-const showSize = computed(() => gallery.listDisplay.value.size)
-const showDimensions = computed(() => gallery.listDisplay.value.dimensions)
+const showName = computed(() => cardDisplay.value.name)
+const showSize = computed(() => cardDisplay.value.size)
+const showDimensions = computed(() => cardDisplay.value.dimensions)
+const showTakenAt = computed(() => cardDisplay.value.takenAt)
+const showFolder = computed(() => cardDisplay.value.folder)
 
 // 视频仍使用缩略图；图片在“原图模式”下直接请求原文件，
 // 由原生 loading="lazy" 只加载视口附近的图片。
@@ -45,12 +48,23 @@ const imageSrc = computed(() => {
   return gallery.thumbUrl(props.item)
 })
 
+const takenText = computed(() =>
+  formatDateTime(
+    props.item.taken_at || new Date((props.item.mtime || 0) * 1000).toISOString()
+  )
+)
+const folderText = computed(() => {
+  const parts = (props.item.folder || '').split(/[\\/]+/).filter(Boolean)
+  return parts[parts.length - 1] || props.item.folder || ''
+})
 const meta = computed(() => {
   const bits: string[] = []
   if (showSize.value) bits.push(formatBytes(props.item.size))
   if (showDimensions.value && props.item.width && props.item.height) {
     bits.push(`${props.item.width}×${props.item.height}`)
   }
+  if (showTakenAt.value && (props.item.taken_at || props.item.mtime)) bits.push(takenText.value)
+  if (showFolder.value && folderText.value) bits.push(folderText.value)
   return bits.join(' · ')
 })
 

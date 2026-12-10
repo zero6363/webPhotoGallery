@@ -20,9 +20,9 @@ const props = withDefaults(
     coverFailed: false,
     coverLoaded: false,
     deleting: false,
-    showName: true,
-    showSize: true,
-    showDimensions: true
+    showName: undefined,
+    showSize: undefined,
+    showDimensions: undefined
   }
 )
 
@@ -32,6 +32,11 @@ const emit = defineEmits<{
   coverLoad: [event: Event]
   coverError: []
 }>()
+
+const cardDisplay = useCardDisplay()
+const showName = computed(() => props.showName ?? cardDisplay.value.name)
+const showSize = computed(() => props.showSize ?? cardDisplay.value.size)
+const showDimensions = computed(() => props.showDimensions ?? cardDisplay.value.dimensions)
 
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
@@ -54,8 +59,8 @@ const coverHeight = computed(
 
 const meta = computed(() => {
   const bits: string[] = []
-  if (props.showSize) bits.push(formatBytes(props.archive.size))
-  if (props.showDimensions && coverWidth.value && coverHeight.value) {
+  if (showSize.value) bits.push(formatBytes(props.archive.size))
+  if (showDimensions.value && coverWidth.value && coverHeight.value) {
     bits.push(`${coverWidth.value}×${coverHeight.value}`)
   }
   return bits.join(' · ')

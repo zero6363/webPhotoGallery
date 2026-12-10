@@ -8,15 +8,32 @@ import type {
 
 useHead({ title: '压缩包网格 · 相屿' })
 
-type ArchiveSort = 'index' | 'name' | 'size' | 'area'
-
 const route = useRoute()
 const api = useApi()
 const gallery = useGallery()
 const { imageLayout, layoutClass } = useImageLayout()
-const { columns, pageSize } = gallery
+const { columns } = gallery
 
 const archive = ref<ArchiveDetail | null>(null)
+const reader = useArchiveReader(() => Number(route.params.id) || archive.value?.id || 0)
+const {
+  items: pageEntries,
+  total: totalEntries,
+  loading: entriesLoading,
+  hasMore,
+  page,
+  startPage,
+  pageSize: readerPageSize,
+  pageCount,
+  search: readerSearch,
+  sort: readerSort,
+  dir: readerDir,
+  loadPage: loadReaderPage,
+  loadMore: loadReaderMore,
+  reload: reloadReader,
+  setSort: setReaderSort,
+  toggleDir: toggleReaderDir
+} = reader
 const loading = ref(true)
 const error = ref('')
 const reindexing = ref(false)
@@ -37,51 +54,34 @@ const deleteError = ref('')
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 const resumeAt = ref<number | null>(null)
-const page = ref(1)
-const pageInput = ref('1')
-const visiblePageCount = ref(1)
 const suspendAutoLoad = ref(true)
 
-const sort = useState<ArchiveSort>('archive.reader.sort', () => 'index')
-const dir = useState<'asc' | 'desc'>('archive.reader.dir', () => 'asc')
-
 const maxColumns = 16
+const viewportWidth = ref(import.meta.client ? window.innerWidth : 1440)
+const responsiveMaxColumns = computed(() => {
+  if (viewportWidth.value < 640) return 2
+  if (viewportWidth.value < 900) return 3
+  return maxColumns
+})
 const displayColumns = computed(() => Math.min(columns.value, maxColumns))
-const showArchiveName = computed(() => gallery.clientConfig.value.show_file_name !== false)
-const showArchiveSize = computed(() => gallery.clientConfig.value.show_file_size !== false)
-const showArchiveDimensions = computed(() => gallery.clientConfig.value.show_dimensions !== false)
+const readerSortItems = [
+  { value: 'mtime', label: '按修改时间' },
+  { value: 'name', label: '按文件名' },
+  { value: 'size', label: '按文件大小' }
+]
 
 function closeDetailMenu() {
   detailMenu.value?.removeAttribute('open')
 }
 
-const entries = computed(() => archive.value?.entries || [])
-const sortedEntries = computed(() => {
-  const list = entries.value.filter((entry) => entry.is_image)
-  const direction = dir.value === 'asc' ? 1 : -1
-  return [...list].sort((a, b) => {
-    let result = 0
-    if (sort.value === 'name') {
-      result = a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
-    } else if (sort.value === 'size') {
-      result = a.size - b.size
-    } else if (sort.value === 'area') {
-      result = a.width * a.height - b.width * b.height
-    } else {
-      result = a.index - b.index
-    }
-    if (result === 0) result = a.index - b.index
-    return result * direction
-  })
-})
-const totalEntries = computed(() => sortedEntries.value.length)
-const effectiveColumns = computed(() => Math.min(displayColumns.value, Math.max(1, totalEntries.value)))
+const effectiveColumns = computed(() =>
+  Math.min(
+    displayColumns.value,
+    responsiveMaxColumns.value,
+    Math.max(1, totalEntries.value)
+  )
+)
 const sparseGrid = computed(() => totalEntries.value > 0 && totalEntries.value < displayColumns.value)
-const pageCount = computed(() => Math.max(1, Math.ceil(totalEntries.value / pageSize.value)))
-const pageEntries = computed(() => {
-  const start = (page.value - 1) * pageSize.value
-  return sortedEntries.value.slice(start, start + visiblePageCount.value * pageSize.value)
-})
 const pageRatioOverrides = ref<Record<number, number>>({})
 const pageRatios = computed(() => {
   const overrides = pageRatioOverrides.value
@@ -96,18 +96,17 @@ function setArchiveRatio(entry: ArchiveEntry | undefined, ratio: number) {
   if (pageRatioOverrides.value[entry.index] === ratio) return
   pageRatioOverrides.value = { ...pageRatioOverrides.value, [entry.index]: ratio }
 }
-watch([() => archive.value?.id, page, sort, dir], () => {
+watch([() => archive.value?.id, page, readerSort, readerDir], () => {
   pageRatioOverrides.value = {}
 })
 function entryAt(index: number) {
   return pageEntries.value[index] || pageEntries.value[0]
 }
-const hasMore = computed(() => page.value - 1 + visiblePageCount.value < pageCount.value)
-const count = computed(() => entries.value.length)
+const count = computed(() => totalEntries.value)
 const pathParts = computed(() => (archive.value?.path || '').split(/[\\/]+/).filter(Boolean))
 const pathName = computed(() => pathParts.value[pathParts.value.length - 1] || archive.value?.path || '')
 const pathParent = computed(() => pathParts.value.slice(0, -1).join('\\'))
-const currentEntry = computed(() => sortedEntries.value[lightboxIndex.value] || null)
+const currentEntry = computed(() => pageEntries.value[lightboxIndex.value] || null)
 const cacheReady = computed(() => archive.value?.cache?.ready === true)
 const extracting = computed(
   () => !cacheReady.value && cacheProgress.value?.running === true
@@ -176,6 +175,7 @@ async function pollCacheStatus() {
     if (status.ready) {
       if (archive.value.cache) archive.value.cache.ready = true
       stopCachePoll()
+      await reloadReader()
       return
     }
     if (status.progress?.error) {
@@ -259,33 +259,47 @@ async function deleteArchive() {
   }
 }
 
+function sortEntriesForResume(list: ArchiveEntry[]) {
+  const direction = readerDir.value === 'asc' ? 1 : -1
+  return [...list]
+    .filter((entry) => entry.is_image)
+    .sort((a, b) => {
+      let result = 0
+      if (readerSort.value === 'name') {
+        result = a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
+      } else if (readerSort.value === 'size') {
+        result = a.size - b.size
+      } else {
+        result = a.mtime - b.mtime
+      }
+      if (result === 0) result = a.index - b.index
+      return result * direction
+    })
+}
+
 async function load() {
   loading.value = true
   error.value = ''
   reindexError.value = ''
   resumeAt.value = null
-  page.value = 1
   stopCachePoll()
   try {
     const data = await api<ArchiveDetail>(`/api/archives/${route.params.id}`)
     data.entries.sort((a, b) => a.index - b.index)
     archive.value = data
     primeCacheProgress(data)
+    await reloadReader()
     const last = data.progress?.last_index
-    if (typeof last === 'number' && sortedEntries.value.length) {
-      let position = -1
-      for (let i = Math.min(last, data.entries.length - 1); i >= 0; i -= 1) {
-        const entry = data.entries[i]
-        if (!entry?.is_image) continue
-        position = sortedEntries.value.findIndex((item) => item.index === entry.index)
-        if (position >= 0) break
+    if (typeof last === 'number' && data.entries.length) {
+      const ordered = sortEntriesForResume(data.entries)
+      let position = ordered.findIndex((entry) => entry.index === last)
+      if (position < 0) {
+        position = ordered.findIndex((entry) => entry.index >= last)
       }
       if (position >= 0) {
         resumeAt.value = position
-        page.value = Math.floor(position / pageSize.value) + 1
       }
     }
-    pageInput.value = String(page.value)
   } catch (e: any) {
     error.value =
       e?.data?.message || e?.message || '没有找到这个压缩包，可能已被移动或删除。'
@@ -321,36 +335,22 @@ function scrollPageTop() {
 function goPage(next: number) {
   const target = Math.min(Math.max(Math.trunc(next), 1), pageCount.value)
   suspendAutoLoad.value = true
-  page.value = target
-  visiblePageCount.value = 1
-  pageInput.value = String(target)
-  nextTick(() => {
-    scrollPageTop()
-  })
+  scrollPageTop()
+  void loadReaderPage(target)
   window.setTimeout(() => {
     if (suspendAutoLoad.value) suspendAutoLoad.value = false
   }, 600)
 }
 
-function jumpPage() {
-  const target = Number.parseInt(pageInput.value, 10)
-  if (!Number.isFinite(target)) {
-    pageInput.value = String(page.value)
-    return
-  }
-  goPage(target)
-}
-
 async function loadNextPage() {
   if (!hasMore.value) return
-  visiblePageCount.value += 1
-  await nextTick()
+  await loadReaderMore()
 }
 
 useLoadMoreOnScroll({
   container: mainEl,
   hasMore,
-  loading,
+  loading: entriesLoading,
   count: computed(() => pageEntries.value.length),
   loadMore: loadNextPage,
   trigger: displayColumns,
@@ -359,7 +359,7 @@ useLoadMoreOnScroll({
 })
 
 function openAt(index: number) {
-  lightboxIndex.value = Math.min(Math.max(index, 0), Math.max(totalEntries.value - 1, 0))
+  lightboxIndex.value = Math.min(Math.max(index, 0), Math.max(pageEntries.value.length - 1, 0))
   lightboxOpen.value = true
   saveProgressAt(lightboxIndex.value)
   resumeAt.value = null
@@ -376,10 +376,9 @@ function postProgress(index: number) {
 }
 
 function saveProgressAt(position: number) {
-  const entry = sortedEntries.value[position]
+  const entry = pageEntries.value[position]
   if (!entry) return
-  const originalPosition = entries.value.findIndex((item) => item.index === entry.index)
-  postProgress(originalPosition >= 0 ? originalPosition : position)
+  postProgress(entry.index)
 }
 
 function jumpToCard(card: HTMLElement, block: ScrollLogicalPosition = 'center') {
@@ -397,14 +396,12 @@ function jumpToCard(card: HTMLElement, block: ScrollLogicalPosition = 'center') 
 async function resume() {
   if (resumeAt.value === null) return
   const target = Math.max(0, Math.min(resumeAt.value, Math.max(totalEntries.value - 1, 0)))
+  const targetPage = Math.min(pageCount.value, Math.floor(target / readerPageSize.value) + 1)
   suspendAutoLoad.value = true
-  const targetPage = Math.min(pageCount.value, Math.floor(target / pageSize.value) + 1)
-  page.value = targetPage
-  visiblePageCount.value = 1
-  pageInput.value = String(targetPage)
+  await loadReaderPage(targetPage)
   resumeAt.value = null
   await nextTick()
-  const localIndex = target - (targetPage - 1) * pageSize.value
+  const localIndex = target - (targetPage - 1) * readerPageSize.value
   const card = gridRef.value?.querySelector<HTMLElement>(`[data-photo-index="${localIndex}"]`)
   if (card) {
     jumpToCard(card, 'center')
@@ -420,33 +417,53 @@ function releaseAutoLoad() {
   if (suspendAutoLoad.value) suspendAutoLoad.value = false
 }
 
-watch(pageCount, (value) => {
-  if (page.value > value) goPage(value)
+let searchTimer: ReturnType<typeof setTimeout> | null = null
+watch(readerSearch, () => {
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => {
+    suspendAutoLoad.value = true
+    void reloadReader().finally(() => {
+      scrollPageTop()
+      window.setTimeout(() => {
+        suspendAutoLoad.value = false
+      }, 300)
+    })
+  }, 260)
 })
-watch([sort, dir], () => {
-  page.value = 1
-  pageInput.value = '1'
-  visiblePageCount.value = 1
-  resumeAt.value = null
-  nextTick(scrollPageTop)
-})
-watch(page, (value) => {
-  pageInput.value = String(value)
-})
+
 watch(lightboxIndex, (index) => {
   if (!lightboxOpen.value) return
   saveProgressAt(index)
-  const targetPage = Math.floor(index / pageSize.value) + 1
-  if (targetPage > page.value) {
-    page.value = targetPage
-    visiblePageCount.value = 1
-    pageInput.value = String(targetPage)
-  }
 })
+
+async function navigateArchiveLightbox(delta: number) {
+  if (entriesLoading.value) return
+  const next = lightboxIndex.value + delta
+  if (next >= 0 && next < pageEntries.value.length) {
+    lightboxIndex.value = next
+    return
+  }
+  if (delta < 0 && startPage.value > 1) {
+    await loadReaderPage(startPage.value - 1)
+    await nextTick()
+    lightboxIndex.value = Math.max(0, pageEntries.value.length - 1)
+    return
+  }
+  if (delta > 0 && hasMore.value) {
+    await loadReaderMore()
+    await nextTick()
+    if (next < pageEntries.value.length) lightboxIndex.value = next
+  }
+}
+
+function syncViewportWidth() {
+  viewportWidth.value = window.innerWidth
+}
 
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
   mainEl.value?.scrollTo({ top: 0 })
+  if (import.meta.client) window.addEventListener('resize', syncViewportWidth)
   try {
     await gallery.ensureConfig()
     await load()
@@ -467,6 +484,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   stopCachePoll()
+  if (searchTimer) clearTimeout(searchTimer)
+  if (import.meta.client) window.removeEventListener('resize', syncViewportWidth)
 })
 </script>
 
@@ -641,47 +660,28 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <div class="archive-toolbar-right">
-            <div class="column-control archive-reader-columns" :title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'">
-              <button
-                type="button"
-                aria-label="减少列数"
-                :disabled="columns <= 1"
-                @click="columns = Math.max(1, columns - 1)"
-              >
-                <UIcon name="i-lucide-minus" />
-              </button>
-              <span>{{ displayColumns }}</span>
-              <button
-                type="button"
-                aria-label="增加列数"
-                :disabled="columns >= maxColumns"
-                @click="columns = Math.min(maxColumns, columns + 1)"
-              >
-                <UIcon name="i-lucide-plus" />
-              </button>
-            </div>
-            <div v-if="pageCount > 1" class="archive-page-summary">
-              <b>{{ page }}</b> / {{ pageCount }} 页
-              <span class="archive-loaded-count">
-                {{ visiblePageCount > 1 ? `自第 ${page} 页起 · 已显示 ${pageEntries.length} 张` : `本页 ${pageEntries.length} 张` }} · 共 {{ totalEntries }} 张
-              </span>
-            </div>
-            <label v-if="pageCount > 1" class="archive-page-jump">
-              <span>跳至</span>
-              <input
-                v-model="pageInput"
-                type="text"
-                min="1"
-                :max="pageCount"
-                inputmode="numeric"
-                aria-label="跳转到页码"
-                @keyup.enter="jumpPage"
-              />
-              <span>页</span>
-              <button type="button" @click="jumpPage">跳转</button>
-            </label>
-          </div>
+          <GalleryListToolbar
+            :search="readerSearch"
+            :sort="readerSort"
+            :dir="readerDir"
+            :columns="effectiveColumns"
+            :page="page"
+            :page-count="pageCount"
+            :page-size="readerPageSize"
+            :total="totalEntries"
+            :loaded="pageEntries.length"
+            :sort-options="readerSortItems"
+            search-label="搜索包内文件名"
+            placeholder="搜索包内文件名"
+            :max-columns="responsiveMaxColumns"
+            :column-title="imageLayout === 'justified' ? '调整图片密度（实际列数随横竖比例变化）' : '调整列数'"
+            @update:search="readerSearch = $event"
+            @update:columns="columns = $event"
+            @sort="setReaderSort"
+            @toggle-dir="toggleReaderDir"
+            @jump="goPage"
+            @load-more="loadReaderMore()"
+          />
 
           <div
             v-if="extracting"
@@ -704,7 +704,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          :key="`${archive.id}-${page}-${sort}-${dir}`"
+          :key="`${archive.id}-${page}-${readerSort}-${readerDir}`"
           class="photo-grid archive-photo-grid"
           :class="[layoutClass, { 'is-sparse': sparseGrid }]"
           :style="{ '--cols': effectiveColumns }"
@@ -720,11 +720,8 @@ onBeforeUnmount(() => {
                 :archive-id="archive.id"
                 :entry="entryAt(index)"
                 :data-photo-index="index"
-                :show-name="showArchiveName"
-                :show-size="showArchiveSize"
-                :show-dimensions="showArchiveDimensions"
                 @ratio="setArchiveRatio(entryAt(index), $event)"
-                @open="openAt((page - 1) * pageSize + index)"
+                @open="openAt(index)"
               />
             </template>
           </JustifiedGrid>
@@ -735,20 +732,14 @@ onBeforeUnmount(() => {
               :data-photo-index="i"
               :archive-id="archive.id"
               :entry="entry"
-              :show-name="showArchiveName"
-              :show-size="showArchiveSize"
-              :show-dimensions="showArchiveDimensions"
-              @open="openAt((page - 1) * pageSize + i)"
+              @open="openAt(i)"
             />
           </template>
         </div>
 
         <div class="archive-infinite-foot" aria-live="polite">
           <span v-if="hasMore">继续下滑加载下一页 · 第 {{ page }} / {{ pageCount }} 页</span>
-          <span v-else-if="page > 1 && pageEntries.length < totalEntries">
-            第 {{ page }} 页起已全部显示 · 共 {{ pageEntries.length }} 张
-          </span>
-          <span v-else>全部 {{ totalEntries }} 张</span>
+          <span v-else>共 {{ totalEntries }} 张 · 已加载 {{ pageEntries.length }} 张</span>
         </div>
       </section>
     </template>
@@ -781,7 +772,11 @@ onBeforeUnmount(() => {
       :archive-id="archive?.id || 0"
       :archive-name="archive?.name || ''"
       :archive-path="archive?.path || ''"
-      :entries="sortedEntries"
+      :entries="pageEntries"
+      :total="totalEntries"
+      :start="(startPage - 1) * readerPageSize"
+      :navigating="entriesLoading"
+      @navigate="navigateArchiveLightbox"
     />
   </div>
 </template>

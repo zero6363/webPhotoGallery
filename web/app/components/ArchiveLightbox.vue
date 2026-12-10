@@ -2,18 +2,29 @@
 import type { ArchiveEntry } from '~/composables/useArchiveGallery'
 import { trapTabKey } from '~/utils/focusTrap'
 
-const props = defineProps<{
-  open: boolean
-  archiveId: number
-  archiveName: string
-  archivePath: string
-  entries: ArchiveEntry[]
-  index: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    archiveId: number
+    archiveName: string
+    archivePath: string
+    entries: ArchiveEntry[]
+    index: number
+    total?: number
+    start?: number
+    navigating?: boolean
+  }>(),
+  {
+    total: undefined,
+    start: 0,
+    navigating: false
+  }
+)
 
 const emit = defineEmits<{
   'update:open': [value: boolean]
   'update:index': [value: number]
+  navigate: [delta: number]
 }>()
 
 const api = useApi()
@@ -70,9 +81,16 @@ const ext = computed(() => {
   const dot = name.lastIndexOf('.')
   return dot >= 0 ? name.slice(dot + 1).toUpperCase() : 'IMAGE'
 })
-const atStart = computed(() => props.index <= 0)
-const atEnd = computed(() => props.index >= props.entries.length - 1)
-const hasMultiple = computed(() => props.entries.length > 1)
+const modifiedText = computed(() => {
+  const value = Number(current.value?.mtime || 0)
+  if (!value) return '未知'
+  return formatDateTime(new Date(value * 1000).toISOString())
+})
+const atStart = computed(() => props.start + props.index <= 0)
+const totalCount = computed(() => props.total ?? props.entries.length)
+const globalIndex = computed(() => props.start + props.index + 1)
+const atEnd = computed(() => globalIndex.value >= totalCount.value)
+const hasMultiple = computed(() => totalCount.value > 1)
 const zoomPercent = computed(() => Math.round(zoom.value * 100))
 const previewErrorMessage = computed(() => {
   const value = ext.value.toLowerCase()
@@ -257,7 +275,10 @@ function onBlankClick() {
 
 function go(delta: number) {
   const next = props.index + delta
-  if (next < 0 || next >= props.entries.length) return
+  if (next < 0 || next >= props.entries.length) {
+    emit('navigate', delta)
+    return
+  }
   emit('update:index', next)
 }
 
@@ -533,7 +554,7 @@ onBeforeUnmount(() => {
       <header v-if="!barCollapsed" class="lightbox-bar" @click.self="onBlankClick">
         <div class="lightbox-bar-head">
           <div class="lightbox-title">
-            <span class="lightbox-count">{{ index + 1 }} / {{ entries.length }}</span>
+            <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
           </div>
           <button
             ref="collapseButton"
@@ -722,6 +743,10 @@ onBeforeUnmount(() => {
             <div>
               <dt>格式</dt>
               <dd>{{ ext }}</dd>
+            </div>
+            <div>
+              <dt>修改时间</dt>
+              <dd>{{ modifiedText }}</dd>
             </div>
             <div>
               <dt>压缩包</dt>

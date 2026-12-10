@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rand::RngCore;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::Serialize;
 use std::path::Path;
 use std::sync::Mutex;
@@ -84,6 +84,7 @@ pub struct ArchiveEntryRow {
     pub width: u32,
     pub height: u32,
     pub taken_at: Option<String>,
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,6 +96,7 @@ pub struct ArchiveEntryView {
     pub width: u32,
     pub height: u32,
     pub taken_at: Option<String>,
+    pub mtime: i64,
 }
 
 impl Db {
@@ -183,6 +185,7 @@ impl Db {
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
                 taken_at TEXT,
+                mtime INTEGER NOT NULL DEFAULT 0,
                 thumb_key TEXT,
                 PRIMARY KEY (archive_id, idx)
             );
@@ -241,6 +244,18 @@ impl Db {
         if !has_mtime_ns {
             conn.execute(
                 "ALTER TABLE media ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        // 旧库没有压缩包条目时间：补 0，下一次全量扫描重建索引时回填。
+        let has_archive_mtime = {
+            let mut stmt = conn.prepare("PRAGMA table_info(archive_entries)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "mtime")
+        };
+        if !has_archive_mtime {
+            conn.execute(
+                "ALTER TABLE archive_entries ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
         }
@@ -782,8 +797,8 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO archive_entries
-                 (archive_id, idx, name, raw_name, size, crc, is_image, width, height, taken_at, thumb_key)
-                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                 (archive_id, idx, name, raw_name, size, crc, is_image, width, height, taken_at, mtime, thumb_key)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
             )?;
             for entry in entries {
                 stmt.execute(params![
@@ -795,7 +810,8 @@ impl Db {
                     if entry.is_image { 1 } else { 0 },
                     entry.width,
                     entry.height,
-                    entry.taken_at
+                    entry.taken_at,
+                    entry.mtime
                 ])?;
             }
         }
@@ -816,10 +832,10 @@ impl Db {
             return Vec::new();
         };
         let sql = if images_only {
-            "SELECT idx, name, size, is_image, width, height, taken_at
+            "SELECT idx, name, size, is_image, width, height, taken_at, mtime
              FROM archive_entries WHERE archive_id = ?1 AND is_image = 1 ORDER BY idx ASC"
         } else {
-            "SELECT idx, name, size, is_image, width, height, taken_at
+            "SELECT idx, name, size, is_image, width, height, taken_at, mtime
              FROM archive_entries WHERE archive_id = ?1 ORDER BY idx ASC"
         };
         let mut stmt = match conn.prepare(sql) {
@@ -835,6 +851,7 @@ impl Db {
                 width: r.get(4)?,
                 height: r.get(5)?,
                 taken_at: r.get(6)?,
+                mtime: r.get(7)?,
             })
         });
         match rows {
@@ -843,10 +860,80 @@ impl Db {
         }
     }
 
+    /// 压缩包阅读页使用的后端分页。只返回图片条目，搜索和排序全部在 SQL 层
+    /// 完成，避免前端只拿到当前页后无法做全包搜索。
+    pub fn archive_entries_page(
+        &self,
+        archive_id: i64,
+        search: Option<&str>,
+        sort: Option<&str>,
+        dir: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> (Vec<ArchiveEntryView>, i64) {
+        let Ok(conn) = self.conn.lock() else {
+            return (Vec::new(), 0);
+        };
+        let mut clauses = vec!["archive_id = ?1".to_string(), "is_image = 1".to_string()];
+        let mut params: Vec<SqlValue> = vec![SqlValue::Integer(archive_id)];
+        if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
+            clauses.push("name LIKE ? ESCAPE '\\'".into());
+            params.push(SqlValue::Text(format!(
+                "%{}%",
+                crate::util::escape_like(search)
+            )));
+        }
+        let where_sql = clauses.join(" AND ");
+        let total: i64 = conn
+            .query_row(
+                &format!("SELECT COUNT(*) FROM archive_entries WHERE {where_sql}"),
+                params_from_iter(params.clone()),
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let direction = if dir == Some("desc") { "DESC" } else { "ASC" };
+        let order = match sort.unwrap_or("mtime") {
+            "name" => format!("name COLLATE NOCASE {direction}, idx ASC"),
+            "size" => format!("size {direction}, idx ASC"),
+            // taken_at 兼容旧本地状态，但压缩包条目没有 EXIF，实际按 mtime。
+            "taken_at" | "mtime" => format!(
+                "CASE WHEN mtime > 0 THEN mtime END {direction}, name COLLATE NOCASE ASC, idx ASC"
+            ),
+            _ => "name COLLATE NOCASE ASC, idx ASC".into(),
+        };
+        let sql = format!(
+            "SELECT idx, name, size, is_image, width, height, taken_at, mtime
+             FROM archive_entries WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
+        );
+        let mut all = params;
+        all.push(SqlValue::Integer(limit.clamp(1, 500)));
+        all.push(SqlValue::Integer(offset.max(0)));
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(stmt) => stmt,
+            Err(_) => return (Vec::new(), total),
+        };
+        let rows = stmt.query_map(params_from_iter(all), |r| {
+            Ok(ArchiveEntryView {
+                index: r.get(0)?,
+                name: r.get(1)?,
+                size: r.get(2)?,
+                is_image: r.get::<_, i64>(3)? != 0,
+                width: r.get(4)?,
+                height: r.get(5)?,
+                taken_at: r.get(6)?,
+                mtime: r.get(7)?,
+            })
+        });
+        match rows {
+            Ok(iter) => (iter.flatten().collect(), total),
+            Err(_) => (Vec::new(), total),
+        }
+    }
+
     pub fn archive_entry(&self, archive_id: i64, idx: i64) -> Option<ArchiveEntryRow> {
         let conn = self.conn.lock().ok()?;
         conn.query_row(
-            "SELECT idx, name, size, crc, is_image, width, height, taken_at
+            "SELECT idx, name, size, crc, is_image, width, height, taken_at, mtime
              FROM archive_entries WHERE archive_id = ?1 AND idx = ?2",
             params![archive_id, idx],
             |r| {
@@ -859,6 +946,7 @@ impl Db {
                     width: r.get(5)?,
                     height: r.get(6)?,
                     taken_at: r.get(7)?,
+                    mtime: r.get(8)?,
                 })
             },
         )

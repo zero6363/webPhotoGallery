@@ -33,9 +33,19 @@ export default defineNuxtConfig({
   },
   nitro: {
     devProxy: {
-      '/api': {
+      '/api/**': {
         target: 'http://127.0.0.1:55123',
         changeOrigin: true
+      }
+    }
+  },
+  vite: {
+    server: {
+      proxy: {
+        '/api': {
+          target: 'http://127.0.0.1:55123',
+          changeOrigin: true
+        }
       }
     }
   }

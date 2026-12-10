@@ -82,6 +82,7 @@ struct TreeQuery {
 struct PhotosQuery {
     source: Option<String>,
     view: Option<String>,
+    mode: Option<String>,
     folder: Option<String>,
     tree: Option<i32>,
     search: Option<String>,
@@ -109,6 +110,17 @@ struct ArchiveQuery {
     search: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ArchiveEntriesQuery {
+    search: Option<String>,
+    sort: Option<String>,
+    dir: Option<String>,
+    offset: Option<i64>,
+    limit: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -291,6 +303,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/recent", get(recent))
         .route("/api/archives", get(archives))
         .route("/api/archives/{id}", get(archive_detail))
+        .route("/api/archives/{id}/entries", get(archive_entries_page))
         .route("/api/archives/{id}/cache/status", get(archive_cache_status))
         .route("/api/archives/{id}/cover", get(archive_cover))
         .route(
@@ -768,8 +781,12 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
     (clauses.join(" AND "), params)
 }
 
+fn is_timeline_query(q: &PhotosQuery) -> bool {
+    q.mode.as_deref() == Some("timeline") || q.view.as_deref() == Some("timeline")
+}
+
 fn photo_order(q: &PhotosQuery) -> String {
-    if q.view.as_deref() == Some("timeline") {
+    if is_timeline_query(q) {
         return format!("{} DESC, id DESC", timeline_timestamp_expr());
     }
     let dir = if q.dir.as_deref() == Some("asc") {
@@ -780,7 +797,7 @@ fn photo_order(q: &PhotosQuery) -> String {
     let col = match q.sort.as_deref().unwrap_or("mtime") {
         "name" => "name COLLATE NOCASE",
         "size" => "size",
-        "taken_at" => "taken_at",
+        "taken_at" => timeline_timestamp_expr(),
         _ => "mtime",
     };
     format!("{} {}, id DESC", col, dir)
@@ -1131,10 +1148,65 @@ async fn recent() -> impl IntoResponse {
     Json(json!([]))
 }
 
+fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &str) -> JsonValue {
+    let cache_ready = archive_cache::is_cached(state, archive);
+    let progress = state.db.progress_for(archive.id);
+    let image_entries = state.db.archive_entries(archive.id, true);
+    let preview_entries: Vec<i64> = image_entries
+        .iter()
+        .take(8)
+        .map(|entry| entry.index)
+        .collect();
+    let cover_meta = archive
+        .cover_entry
+        .and_then(|index| image_entries.iter().find(|entry| entry.index == index))
+        .or_else(|| image_entries.first());
+    json!({
+        "id": archive.id,
+        "name": archive.name,
+        "path": archive.path,
+        "folder": Path::new(&archive.path).parent().map(|p| util::path_string(p)).unwrap_or_default(),
+        "size": archive.size,
+        "mtime": archive.mtime,
+        "entry_count": archive.entry_count,
+        "image_count": archive.image_count,
+        "indexed": archive.indexed,
+        "fingerprint": archive.fingerprint,
+        "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", archive.id, cover_version)) } else { json!(null) },
+        "cover_width": cover_meta.map(|entry| entry.width).unwrap_or(0),
+        "cover_height": cover_meta.map(|entry| entry.height).unwrap_or(0),
+        "preview_entries": preview_entries,
+        "cache_ready": cache_ready,
+        "progress": progress.map(|(last_index, updated_at)| json!({
+            "last_index": last_index,
+            "updated_at": updated_at,
+        })),
+    })
+}
+
 async fn archives(
     State(state): State<AppState>,
     Query(q): Query<ArchiveQuery>,
 ) -> ApiResult<Json<JsonValue>> {
+    let cfg = state.config();
+    let limit = q.limit.unwrap_or(cfg.page_size as i64).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let recent_archive_id = state.db.most_recent_archive_id();
+
+    // 特殊卡片只在无搜索、第 1 页、未选择目录时展示。它对应的压缩包
+    // 始终从普通网格和 total 中排除，保证翻到第 2 页时计数不跳变。
+    let list_scope = q.search.as_deref().map(str::trim).unwrap_or("").is_empty()
+        && q.folder.as_deref().map(str::trim).unwrap_or("").is_empty();
+    let featured_id = list_scope
+        .then(|| {
+            recent_archive_id
+                .and_then(|id| state.db.archive_by_id(id))
+                .filter(|archive| archive_cache::is_cached(&state, archive))
+                .map(|archive| archive.id)
+        })
+        .flatten();
+    let featured = if offset == 0 { featured_id } else { None };
+
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
     if let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1155,20 +1227,32 @@ async fn archives(
         clauses.push("name LIKE ? ESCAPE '\\'".into());
         params.push(SqlValue::Text(format!("%{}%", util::escape_like(search))));
     }
-    let order = match q.sort.as_deref().unwrap_or("name") {
-        "size" => "size",
-        "mtime" => "mtime",
-        _ => "name COLLATE NOCASE",
-    };
+    let base_clauses = clauses.clone();
+    let base_params = params.clone();
+    if let Some(featured_id) = featured_id {
+        clauses.push("id != ?".into());
+        params.push(SqlValue::Integer(featured_id));
+    }
     let dir = if q.dir.as_deref() == Some("desc") {
         "DESC"
     } else {
         "ASC"
     };
-    let (total, archives) = {
+    let order = match q.sort.as_deref().unwrap_or("name") {
+        "size" => format!("size {dir}, name COLLATE NOCASE ASC"),
+        "mtime" => format!("CASE WHEN mtime > 0 THEN mtime END {dir}, name COLLATE NOCASE ASC"),
+        _ => format!("name COLLATE NOCASE {dir}"),
+    };
+    let (total, regular_total, archives) = {
         let conn = state.db.conn();
-        let where_sql = clauses.join(" AND ");
+        let base_where_sql = base_clauses.join(" AND ");
         let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM archives WHERE {}", base_where_sql),
+            params_from_iter(base_params),
+            |r| r.get(0),
+        )?;
+        let where_sql = clauses.join(" AND ");
+        let regular_total: i64 = conn.query_row(
             &format!("SELECT COUNT(*) FROM archives WHERE {}", where_sql),
             params_from_iter(params.clone()),
             |r| r.get(0),
@@ -1176,11 +1260,14 @@ async fn archives(
         let sql = format!(
             "SELECT id, name, path, size, mtime, entry_count, image_count, fingerprint, cover_entry, cover_checked_at,
                     indexed_at IS NOT NULL
-             FROM archives WHERE {} ORDER BY {} {}, id DESC",
-            where_sql, order, dir
+             FROM archives WHERE {} ORDER BY {}, id DESC LIMIT ? OFFSET ?",
+            where_sql, order
         );
+        let mut all = params;
+        all.push(SqlValue::Integer(limit));
+        all.push(SqlValue::Integer(offset));
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params), |r| {
+        let rows = stmt.query_map(params_from_iter(all), |r| {
             Ok(ArchiveFull {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -1196,54 +1283,27 @@ async fn archives(
             })
         })?;
         let archives = rows.collect::<Result<Vec<_>, _>>()?;
-        (total, archives)
+        (total, regular_total, archives)
     };
-    let recent_archive_id = state.db.most_recent_archive_id();
     let cover_version = {
         let cfg = state.config();
         format!("{}-{}", cfg.thumb_size, cfg.thumb_quality)
     };
     let items: Vec<JsonValue> = archives
         .iter()
-        .map(|archive| {
-            let cache_ready = archive_cache::is_cached(&state, archive);
-            let progress = state.db.progress_for(archive.id);
-            let image_entries = state.db.archive_entries(archive.id, true);
-            let preview_entries: Vec<i64> = image_entries
-                .iter()
-                .take(8)
-                .map(|entry| entry.index)
-                .collect();
-            let cover_meta = archive
-                .cover_entry
-                .and_then(|index| image_entries.iter().find(|entry| entry.index == index))
-                .or_else(|| image_entries.first());
-            json!({
-                "id": archive.id,
-                "name": archive.name,
-                "path": archive.path,
-                "folder": Path::new(&archive.path).parent().map(|p| util::path_string(p)).unwrap_or_default(),
-                "size": archive.size,
-                "mtime": archive.mtime,
-                "entry_count": archive.entry_count,
-                "image_count": archive.image_count,
-                "indexed": archive.indexed,
-                "fingerprint": archive.fingerprint,
-                "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", archive.id, cover_version)) } else { json!(null) },
-                "cover_width": cover_meta.map(|entry| entry.width).unwrap_or(0),
-                "cover_height": cover_meta.map(|entry| entry.height).unwrap_or(0),
-                "preview_entries": preview_entries,
-                "cache_ready": cache_ready,
-                "progress": progress.map(|(last_index, updated_at)| json!({
-                    "last_index": last_index,
-                    "updated_at": updated_at,
-                })),
-            })
-        })
+        .map(|archive| archive_item_json(&state, archive, &cover_version))
         .collect();
+    let featured_json = featured
+        .and_then(|id| state.db.archive_by_id(id))
+        .map(|archive| archive_item_json(&state, &archive, &cover_version));
     Ok(Json(json!({
+        "featured": featured_json,
         "items": items,
         "total": total,
+        "regular_total": regular_total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + items.len() as i64) < regular_total,
         "recent_archive_id": recent_archive_id,
     })))
 }
@@ -1341,6 +1401,7 @@ async fn archive_detail(
                 "width": entry.width,
                 "height": entry.height,
                 "taken_at": entry.taken_at,
+                "mtime": entry.mtime,
                 "is_favorite": favorite_indices.contains(&entry.index),
             })
         })
@@ -1372,6 +1433,55 @@ async fn archive_detail(
             "updated_at": updated_at,
         })),
         "message": message,
+    })))
+}
+
+async fn archive_entries_page(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Query(q): Query<ArchiveEntriesQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    if state.db.archive_by_id(id).is_none() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+    }
+    let cfg = state.config();
+    let limit = q.limit.unwrap_or(cfg.page_size as i64).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0).max(0);
+    let (entries, total) = state.db.archive_entries_page(
+        id,
+        q.search.as_deref(),
+        q.sort.as_deref(),
+        q.dir.as_deref(),
+        offset,
+        limit,
+    );
+    let favorite_indices: HashSet<i64> = state
+        .db
+        .favorite_archive_entry_indices(id)
+        .into_iter()
+        .collect();
+    let items: Vec<JsonValue> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "index": entry.index,
+                "name": entry.name,
+                "size": entry.size,
+                "is_image": entry.is_image,
+                "width": entry.width,
+                "height": entry.height,
+                "taken_at": entry.taken_at,
+                "mtime": entry.mtime,
+                "is_favorite": favorite_indices.contains(&entry.index),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "items": items,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "has_more": (offset + items.len() as i64) < total,
     })))
 }
 
@@ -2703,7 +2813,7 @@ async fn put_settings(
     }
     if let Some(v) = payload.sort_key {
         let value = v.trim().to_ascii_lowercase();
-        if matches!(value.as_str(), "mtime" | "name" | "size") {
+        if matches!(value.as_str(), "mtime" | "taken_at" | "name" | "size") {
             cfg.sort_key = value;
         }
     }

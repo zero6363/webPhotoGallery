@@ -8,11 +8,13 @@ interface FavoriteConfig {
 
 export function useFavoriteGallery() {
   const api = useApi()
+  const shared = useGallery()
   const items = useState<PhotoItem[]>('favorites.items', () => [])
   const total = useState<number>('favorites.total', () => 0)
   const loading = useState<boolean>('favorites.loading', () => true)
   const page = useState<number>('favorites.page', () => 1)
-  const pageSize = useState<number>('favorites.pageSize', () => 60)
+  const startPage = useState<number>('favorites.startPage', () => 1)
+  const pageSize = computed(() => shared.clientConfig.value.page_size || 60)
   const hasMore = useState<boolean>('favorites.hasMore', () => false)
   const search = useState<string>('favorites.search', () => '')
   const sort = useState<string>('favorites.sort', () => 'mtime')
@@ -25,7 +27,7 @@ export function useFavoriteGallery() {
     if (configLoaded) return
     try {
       const data = await api<FavoriteConfig>('/api/config')
-      if (data.page_size > 0) pageSize.value = data.page_size
+      if (data.page_size > 0) shared.clientConfig.value.page_size = data.page_size
       if (data.sort_key && ['mtime', 'taken_at', 'name', 'size'].includes(data.sort_key)) {
         sort.value = data.sort_key
       }
@@ -45,6 +47,7 @@ export function useFavoriteGallery() {
     try {
       await ensureConfig()
       const limit = limitOverride ?? pageSize.value
+      const offset = reset ? (page.value - 1) * pageSize.value : page.value * pageSize.value
       const data = await api<{
         items: PhotoItem[]
         total: number
@@ -55,14 +58,14 @@ export function useFavoriteGallery() {
           search: search.value.trim() || undefined,
           sort: sort.value,
           dir: dir.value,
-          offset: reset ? 0 : items.value.length,
+          offset,
           limit
         }
       })
       if (my !== seq) return
       if (reset) {
         items.value = data.items
-        page.value = 1
+        startPage.value = page.value
       } else {
         items.value.push(...data.items)
         page.value += 1
@@ -76,6 +79,11 @@ export function useFavoriteGallery() {
 
   async function reload() {
     page.value = 1
+    await load(true)
+  }
+
+  async function loadPage(target: number) {
+    page.value = Math.min(Math.max(Math.trunc(target), 1), pageCount.value)
     await load(true)
   }
 
@@ -105,6 +113,7 @@ export function useFavoriteGallery() {
     total,
     loading,
     page,
+    startPage,
     pageSize,
     pageCount,
     hasMore,
@@ -113,6 +122,7 @@ export function useFavoriteGallery() {
     dir,
     reload,
     load,
+    loadPage,
     loadMore,
     refreshCurrentPage,
     setSort,

@@ -10,9 +10,9 @@ const props = withDefaults(
     showDimensions?: boolean
   }>(),
   {
-    showName: true,
-    showSize: true,
-    showDimensions: true
+    showName: undefined,
+    showSize: undefined,
+    showDimensions: undefined
   }
 )
 
@@ -23,9 +23,12 @@ const failed = ref(false)
 const naturalRatio = ref<number | null>(null)
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
-const gallery = useGallery()
+const cardDisplay = useCardDisplay()
 const { frameStyleFor } = useImageLayout()
 
+const showName = computed(() => props.showName ?? cardDisplay.value.name)
+const showSize = computed(() => props.showSize ?? cardDisplay.value.size)
+const showDimensions = computed(() => props.showDimensions ?? cardDisplay.value.dimensions)
 const displayName = computed(() => props.entry.name)
 const ratio = computed(() => {
   if (naturalRatio.value) return naturalRatio.value
@@ -53,14 +56,14 @@ const displayWidth = computed(() => props.entry.width || naturalWidth.value)
 const displayHeight = computed(() => props.entry.height || naturalHeight.value)
 const meta = computed(() => {
   const bits: string[] = []
-  if (props.showSize) bits.push(formatBytes(props.entry.size))
-  if (props.showDimensions && displayWidth.value && displayHeight.value) {
+  if (showSize.value) bits.push(formatBytes(props.entry.size))
+  if (showDimensions.value && displayWidth.value && displayHeight.value) {
     bits.push(`${displayWidth.value}×${displayHeight.value}`)
   }
   return bits.join(' · ')
 })
 const hasInfo = computed(
-  () => props.showName || Boolean(meta.value)
+  () => showName.value || Boolean(meta.value)
 )
 </script>
 
