@@ -50,6 +50,11 @@ interface Status {
   stats: Stats
 }
 
+const props = withDefaults(defineProps<{ collapsed?: boolean, scopeLabel?: string }>(), {
+  collapsed: false,
+  scopeLabel: ''
+})
+
 const api = useApi()
 const source = ref('')
 const thumbDir = ref('')
@@ -185,9 +190,9 @@ onBeforeUnmount(stopPolling)
 </script>
 
 <template>
-  <section id="settings-migrate" class="settings-section">
+  <section id="settings-migrate" class="settings-section" :class="{ 'is-mobile-collapsed': props.collapsed }">
     <div class="settings-section-head">
-      <h2>导入旧数据</h2>
+      <h2>导入旧数据 <span v-if="props.scopeLabel" class="settings-scope-tag is-client">{{ props.scopeLabel }}</span></h2>
       <p>读取旧版 config.json 里的数据库和缩略图位置，再把索引和缩略图迁移到指定目录。原图仍需在原路径存在，否则记录会被跳过。</p>
     </div>
     <div class="settings-card">

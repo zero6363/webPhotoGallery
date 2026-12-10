@@ -131,15 +131,30 @@ fn main() {
                 last_autostart = cfg.autostart;
             });
 
+            let restart_state = state.clone();
+            let restart_handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(300));
+                if restart_state
+                    .restart_requested
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    restart_handle.request_restart();
+                    break;
+                }
+            });
+
             let gallery_item =
                 MenuItem::with_id(app, "gallery", "打开图库", true, None::<&str>)?;
             let scan_item = MenuItem::with_id(app, "scan", "立即扫描", true, None::<&str>)?;
             let settings_item =
                 MenuItem::with_id(app, "settings", "客户端设置", true, None::<&str>)?;
+            let restart_item =
+                MenuItem::with_id(app, "restart", "重启客户端", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
-                &[&gallery_item, &scan_item, &settings_item, &quit_item],
+                &[&gallery_item, &scan_item, &settings_item, &restart_item, &quit_item],
             )?;
 
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
@@ -160,6 +175,7 @@ fn main() {
                         }
                     }
                     "settings" => show_main(app),
+                    "restart" => app.request_restart(),
                     "quit" => app.exit(0),
                     _ => {}
                 })

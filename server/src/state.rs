@@ -148,6 +148,8 @@ pub struct AppState {
     pub thumb_locks: Arc<Mutex<HashSet<String>>>,
     pub ffmpeg: Arc<RwLock<Option<PathBuf>>>,
     pub migrate: Arc<Mutex<crate::migrate::Status>>,
+    /// Desktop shell polls this flag and restarts the whole client when set.
+    pub restart_requested: Arc<AtomicBool>,
     pub started_at: String,
     pub version: &'static str,
     pub client_token: String,
@@ -173,6 +175,7 @@ impl AppState {
             thumb_locks: Arc::new(Mutex::new(HashSet::new())),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
             migrate: Arc::new(Mutex::new(Default::default())),
+            restart_requested: Arc::new(AtomicBool::new(false)),
             started_at: crate::util::now_local_string(),
             version: APP_VERSION,
             client_token: format!(

@@ -21,7 +21,7 @@ function effectiveRootOptions(data: Settings): ScanRootOption[] {
   })
 }
 
-const props = withDefaults(defineProps<{ mode?: 'web' | 'desktop' }>(), { mode: 'web' })
+const props = withDefaults(defineProps<{ mode?: 'common' | 'desktop' }>(), { mode: 'common' })
 const isDesktopMode = computed(() => props.mode === 'desktop')
 const openingGallery = ref(false)
 const scan = useScan()
@@ -153,6 +153,15 @@ const newRoot = ref('')
 const newPassword = ref('')
 const passwordEnabled = ref(false)
 const clearPassword = ref(false)
+const passwordStateLabel = computed(() => {
+  if (settings.value?.password_required) return passwordEnabled.value ? '已设置' : '已设置 · 待清除'
+  return passwordEnabled.value ? '待设置' : '未设置'
+})
+const passwordStatePending = computed(
+  () =>
+    (!!settings.value?.password_required && !passwordEnabled.value) ||
+    (!settings.value?.password_required && passwordEnabled.value)
+)
 const testing = ref(false)
 const ffmpegResult = ref<FfmpegResult | null>(null)
 const cache = ref({
@@ -173,11 +182,20 @@ const updateError = ref('')
 const updateMessage = ref('')
 const updateRestarting = ref(false)
 const updateConfirmOpen = ref(false)
+const restartClientBusy = ref(false)
+const restartConfirmOpen = ref(false)
+const restartClientNotice = ref('')
+const restartConfirmMessage = computed(() => {
+  const parts = ['客户端会退出并重新启动，浏览器中的图库会短暂断开。']
+  if (isDirty.value) parts.push('当前未保存的修改会先保存。')
+  if (scanBusy.value) parts.push('正在扫描，重启会中断当前扫描。')
+  return parts.join(' ')
+})
 const UPDATE_CHECK_AT_KEY = 'gallery.update_checked_at'
 const UPDATE_CHECK_SESSION_KEY = 'gallery.update_checked_session'
 const UPDATE_CHECK_POLL_MS = 30 * 60 * 1000
 let autoCheckTimer: ReturnType<typeof setInterval> | null = null
-const webAddress = computed(() => {
+const browserAddress = computed(() => {
   if (server.value?.lan_url) return server.value.lan_url
   if (server.value?.local_url) return server.value.local_url
   if (settings.value?.port) return `http://127.0.0.1:${settings.value.port}`
@@ -198,22 +216,62 @@ const replaceIndex = ref(-1)
 
 const tocEl = ref<HTMLElement | null>(null)
 const tocActive = ref('settings-scan')
-const tocItems = computed(() => {
-  const items = [
+
+type SettingsScope = 'common' | 'client'
+type SettingsScopeFilter = 'all' | 'common' | 'client'
+
+// 章节作用域：common=浏览器与客户端都可用的通用设置；client=仅桌面客户端。
+// 以后把某个设置整体移到客户端时，改这里的 scope 即可；单项移动可用 client-only-setting。
+const SECTION_SCOPES: Record<string, SettingsScope> = {
+  'settings-scan': 'common',
+  'settings-display': 'common',
+  'settings-sort': 'common',
+  'settings-info': 'common',
+  'settings-video': 'client',
+  'settings-network': 'common',
+  'settings-desktop': 'client',
+  'settings-storage': 'common',
+  'settings-migrate': 'client',
+  'settings-update': 'common',
+  'settings-about': 'common'
+}
+
+const scopeFilter = ref<SettingsScopeFilter>('all')
+const scopeOptions = [
+  { value: 'all' as const, label: '全部' },
+  { value: 'common' as const, label: '通用' },
+  { value: 'client' as const, label: '客户端' }
+]
+
+function scopeOf(id: string): SettingsScope {
+  return SECTION_SCOPES[id] ?? 'common'
+}
+
+function sectionVisible(scope: SettingsScope) {
+  if (!isDesktopMode.value) return scope !== 'client'
+  return scopeFilter.value === 'all' || scope === scopeFilter.value
+}
+
+const allTocItems = computed(() => {
+  const items: Array<{ id: string, label: string }> = [
     { id: 'settings-scan', label: '图库与扫描' },
     { id: 'settings-display', label: '显示与性能' },
     { id: 'settings-sort', label: '相册排序' },
     { id: 'settings-info', label: '信息显示' },
-    { id: 'settings-video', label: '视频与 ffmpeg' },
-    { id: 'settings-network', label: '访问与网络' }
+    { id: 'settings-network', label: '访问与网络' },
+    { id: 'settings-storage', label: '存储与缓存' }
   ]
-  if (isDesktopMode.value) items.push({ id: 'settings-desktop', label: '桌面体验' })
-  items.push({ id: 'settings-storage', label: '存储与缓存' })
-  if (isDesktopMode.value) items.push({ id: 'settings-migrate', label: '导入旧数据' })
-  if (isDesktopMode.value) items.push({ id: 'settings-update', label: '版本更新' })
+  if (isDesktopMode.value) {
+    items.push({ id: 'settings-video', label: '视频与 ffmpeg' })
+    items.push({ id: 'settings-desktop', label: '桌面体验' })
+    items.push({ id: 'settings-migrate', label: '导入旧数据' })
+  }
+  items.push({ id: 'settings-update', label: '版本更新' })
   items.push({ id: 'settings-about', label: '关于' })
-  return items
+  return items.map(item => ({ ...item, scope: scopeOf(item.id) }))
 })
+
+const tocItems = computed(() => allTocItems.value.filter(item => sectionVisible(item.scope)))
 
 let scrollRoot: HTMLElement | null = null
 let tocFrame = 0
@@ -285,15 +343,42 @@ function unbindTocScroll() {
   }
 }
 
-const mobileOpenSection = ref('settings-scan')
+const collapsedSections = ref<Set<string>>(new Set())
 
 function settingsMobile() {
   return import.meta.client && window.innerWidth <= 720
 }
 
+function isSectionCollapsed(id: string) {
+  return collapsedSections.value.has(id)
+}
+
+function setSectionCollapsed(id: string, collapsed: boolean) {
+  const next = new Set(collapsedSections.value)
+  if (collapsed) next.add(id)
+  else next.delete(id)
+  collapsedSections.value = next
+}
+
 function toggleMobileSection(id: string) {
   if (!settingsMobile()) return
-  mobileOpenSection.value = mobileOpenSection.value === id ? '' : id
+  setSectionCollapsed(id, !isSectionCollapsed(id))
+}
+
+function sectionClass(id: string) {
+  return {
+    'is-mobile-collapsed': isSectionCollapsed(id),
+    'is-scope-hidden': !sectionVisible(scopeOf(id))
+  }
+}
+
+function setScopeFilter(value: SettingsScopeFilter) {
+  scopeFilter.value = value
+  nextTick(() => {
+    const first = tocItems.value[0]
+    if (first) selectToc(first.id)
+    else scheduleTocUpdate()
+  })
 }
 
 function sectionIdFromHead(target: EventTarget | null) {
@@ -317,7 +402,7 @@ function selectToc(id: string) {
   tocActive.value = id
   tocLockUntil = Date.now() + 1200
   tocUserScrolled = false
-  if (settingsMobile()) mobileOpenSection.value = id
+  if (settingsMobile()) setSectionCollapsed(id, false)
   nextTick(() => {
     const section = document.getElementById(id)
     section?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -563,7 +648,7 @@ function formatUpdateSize(bytes: number | null) {
 }
 
 async function checkUpdate() {
-  if (!isDesktopMode.value || updateChecking.value || updateRestarting.value) return
+  if (updateChecking.value || updateRestarting.value) return
   updateChecking.value = true
   updateError.value = ''
   try {
@@ -588,7 +673,6 @@ function updateCheckIntervalMs(frequency: string) {
 }
 
 async function maybeAutoCheck() {
-  if (!isDesktopMode.value) return
   const frequency = normalizeUpdateCheck(settings.value?.update_check)
   if (frequency === 'never') return
   try {
@@ -669,8 +753,8 @@ async function confirmRefreshConfig() {
   await refreshConfig(true)
 }
 
-async function copyWebAddress() {
-  const value = webAddress.value
+async function copyBrowserAddress() {
+  const value = browserAddress.value
   if (!value) return
   let ok = false
   try {
@@ -760,21 +844,21 @@ async function autoDetect() {
   await testFfmpeg('')
 }
 
-async function save() {
+async function save(): Promise<boolean> {
   message.value = ''
   error.value = ''
   if (!form.host.trim()) {
     error.value = '监听地址不能为空'
-    return
+    return false
   }
   const port = Number(form.port)
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     error.value = '端口需要在 1–65535 之间'
-    return
+    return false
   }
   if (passwordEnabled.value && !settings.value?.password_required && !newPassword.value) {
     error.value = '开启访问密码时需要设置密码'
-    return
+    return false
   }
   const roots = form.scan_root_options.map((root) => ({
     path: root.path.trim(),
@@ -784,12 +868,12 @@ async function save() {
   const emptyRoot = roots.find((root) => !root.path)
   if (emptyRoot) {
     error.value = '扫描目录不能为空'
-    return
+    return false
   }
   const noContentRoot = roots.find((root) => !root.photos && !root.archives)
   if (noContentRoot) {
     error.value = `请为“${noContentRoot.path}”至少保留“照片/视频”或“压缩包”中的一项`
-    return
+    return false
   }
 
   const payload: Record<string, unknown> = {
@@ -920,8 +1004,10 @@ async function save() {
     markSaved()
     await Promise.all([gallery.ensureConfig(true), loadCache(), loadServerInfo(), useScan().refresh()])
     notifyGalleryConfigChanged()
+    return true
   } catch (e: any) {
     error.value = e?.data?.message || e?.message || '保存失败'
+    return false
   } finally {
     saving.value = false
   }
@@ -932,6 +1018,36 @@ function ensureCacheCanClear() {
   error.value = '扫描正在进行，请等扫描结束后再清理缓存'
   message.value = ''
   return false
+}
+
+function requestRestartClient() {
+  if (!isDesktopMode.value || restartClientBusy.value || saving.value) return
+  restartClientNotice.value = ''
+  restartConfirmOpen.value = true
+}
+
+async function confirmRestartClient() {
+  if (!isDesktopMode.value || restartClientBusy.value) return
+  restartConfirmOpen.value = false
+  if (isDirty.value) {
+    const saved = await save()
+    if (!saved) return
+  }
+  restartClientBusy.value = true
+  restartClientNotice.value = '正在重启客户端…'
+  error.value = ''
+  try {
+    await api('/api/app/restart', { method: 'POST' })
+    window.setTimeout(() => {
+      if (!restartClientBusy.value) return
+      restartClientBusy.value = false
+      restartClientNotice.value = '重启请求已发送；若窗口仍未关闭，请从托盘菜单选择“重启客户端”。'
+    }, 12000)
+  } catch (e: any) {
+    restartClientBusy.value = false
+    restartClientNotice.value = ''
+    error.value = e?.data?.message || e?.message || '重启客户端失败'
+  }
 }
 
 function requestClearImageCache() {
@@ -1014,10 +1130,8 @@ async function confirmClearOrphanCache() {
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
   await Promise.all([load(), loadCache(), loadServerInfo(), scan.ensure()])
-  if (isDesktopMode.value) {
-    void maybeAutoCheck()
-    autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
-  }
+  void maybeAutoCheck()
+  autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
   await nextTick()
   bindTocScroll()
 })
@@ -1048,13 +1162,16 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="page settings-page" :class="{ 'is-dirty': isDirty }">
+  <div class="page settings-page" :class="{ 'is-dirty': isDirty, 'is-desktop-mode': isDesktopMode, 'is-common-mode': !isDesktopMode }">
     <header class="page-head">
       <div class="page-heading">
-        <p class="page-eyebrow"><UIcon name="i-lucide-settings-2" /> {{ isDesktopMode ? '客户端' : '设置' }}</p>
-        <h1 class="page-title">{{ isDesktopMode ? '客户端设置' : '应用设置' }}</h1>
+        <p class="page-eyebrow"><UIcon name="i-lucide-settings-2" /> {{ isDesktopMode ? '客户端' : '通用' }}</p>
+        <h1 class="page-title">{{ isDesktopMode ? '客户端设置' : '通用设置' }}</h1>
         <p class="page-sub">
-          {{ isDesktopMode ? '扫描目录、相册排序、显示信息、视频工具、访问方式与桌面行为；图库在浏览器中打开' : '扫描目录、相册排序、显示信息、视频工具和网络访问' }}
+          {{ isDesktopMode ? '包含通用设置与客户端专属设置；客户端项只影响这台电脑。' : '管理扫描目录、显示、排序、访问与网络等通用配置。' }}
+        </p>
+        <p v-if="!isDesktopMode" class="settings-common-note">
+          <UIcon name="i-lucide-info" /> 这里是通用设置；视频与 ffmpeg、桌面体验等客户端专属项请打开桌面客户端。
         </p>
       </div>
       <div class="page-head-actions">
@@ -1082,6 +1199,25 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <div v-if="isDesktopMode" class="settings-scope-bar">
+      <div class="settings-scope-copy">
+        <strong>设置范围</strong>
+        <span>通用设置同时影响浏览器和客户端；客户端设置只影响这台电脑。</span>
+      </div>
+      <div class="settings-scope-tabs" role="group" aria-label="筛选设置范围">
+        <button
+          v-for="option in scopeOptions"
+          :key="option.value"
+          type="button"
+          :class="{ 'is-active': scopeFilter === option.value }"
+          :aria-pressed="scopeFilter === option.value"
+          @click="setScopeFilter(option.value)"
+        >
+          {{ option.label }}
+        </button>
+      </div>
+    </div>
+
     <section v-if="isDesktopMode" class="client-service-card" aria-live="polite">
       <div class="client-service-state">
         <span class="client-service-dot" :class="{ 'is-offline': serverError }" />
@@ -1095,14 +1231,14 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="client-service-address">
-        <span>Web 访问地址</span>
+        <span>浏览器访问地址</span>
         <div class="client-service-url">
-          <code :title="webAddress">{{ webAddress || '读取中…' }}</code>
+          <code :title="browserAddress">{{ browserAddress || '读取中…' }}</code>
           <button
             type="button"
             class="client-service-copy"
-            :disabled="!webAddress"
-            @click="copyWebAddress"
+            :disabled="!browserAddress"
+            @click="copyBrowserAddress"
           >
             <UIcon :name="copyState === '已复制' ? 'i-lucide-check' : 'i-lucide-copy'" />
             {{ copyState || '复制' }}
@@ -1157,9 +1293,9 @@ onBeforeUnmount(() => {
           @keydown.enter.prevent="onSettingsContentKeydown"
           @keydown.space.prevent="onSettingsContentKeydown"
         >
-      <section id="settings-scan" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-scan' }">
+      <section id="settings-scan" class="settings-section" :class="sectionClass('settings-scan')">
         <div class="settings-section-head">
-          <h2>图库与扫描</h2>
+          <h2>图库与扫描 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>扫描根目录可以添加多个，每个目录分别决定扫描照片/视频还是压缩包，互不影响。</p>
         </div>
         <div class="settings-card">
@@ -1229,9 +1365,9 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-display" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-display' }">
+      <section id="settings-display" class="settings-section" :class="sectionClass('settings-display')">
         <div class="settings-section-head">
-          <h2>显示与性能</h2>
+          <h2>显示与性能 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>缩略图尺寸影响加载速度和缓存占用；图片加载模式决定网格直接显示缩略图还是原图。</p>
         </div>
         <div class="settings-card">
@@ -1331,9 +1467,9 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-sort" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-sort' }">
+      <section id="settings-sort" class="settings-section" :class="sectionClass('settings-sort')">
         <div class="settings-section-head">
-          <h2>相册排序</h2>
+          <h2>相册排序 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。</p>
         </div>
         <div class="settings-card">
@@ -1359,9 +1495,9 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-info" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-info' }">
+      <section id="settings-info" class="settings-section" :class="sectionClass('settings-info')">
         <div class="settings-section-head">
-          <h2>信息显示</h2>
+          <h2>信息显示 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>分别控制相册卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
         </div>
         <div class="settings-card is-info">
@@ -1416,54 +1552,10 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-video" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-video' }">
+      <section id="settings-network" class="settings-section" :class="sectionClass('settings-network')">
         <div class="settings-section-head">
-          <h2>视频与 ffmpeg</h2>
-          <p>视频缩略图依赖 ffmpeg。可以自动检测系统 PATH，也可以指定 ffmpeg.exe 的位置。</p>
-        </div>
-        <div class="settings-card">
-          <div class="ffmpeg-status" :class="{ 'is-ok': settings?.has_ffmpeg }">
-            <span class="ffmpeg-dot" />
-            <div>
-              <strong>{{ settings?.has_ffmpeg ? '已检测到 ffmpeg' : '未检测到 ffmpeg' }}</strong>
-              <small>
-                {{ settings?.ffmpeg_version || '图片浏览不受影响；视频缩略图和时长信息不可用' }}
-              </small>
-            </div>
-          </div>
-
-          <div class="settings-row is-stack">
-            <div class="settings-label">
-              <strong>ffmpeg 路径</strong>
-              <span>留空表示自动从 PATH 或常见安装位置查找。</span>
-            </div>
-            <div class="path-add">
-              <input
-                v-model="form.ffmpeg_path"
-                type="text"
-                class="field-input"
-                placeholder="例如 C:\ffmpeg\bin\ffmpeg.exe"
-              />
-              <button type="button" class="ghost-btn" :disabled="testing" @click="testFfmpeg()">
-                <UIcon :name="testing ? 'i-lucide-loader-circle' : 'i-lucide-stethoscope'" :class="{ 'animate-spin': testing }" />
-                测试
-              </button>
-              <button type="button" class="ghost-btn" :disabled="testing" @click="autoDetect">
-                <UIcon name="i-lucide-wand-sparkles" /> 自动检测
-              </button>
-            </div>
-            <p v-if="ffmpegResult" class="ffmpeg-result" :class="{ 'is-ok': ffmpegResult.ok }">
-              <UIcon :name="ffmpegResult.ok ? 'i-lucide-circle-check' : 'i-lucide-circle-x'" />
-              {{ ffmpegResult.message }}
-            </p>
-          </div>
-        </div>
-      </section>
-
-      <section id="settings-network" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-network' }">
-        <div class="settings-section-head">
-          <h2>访问与网络</h2>
-          <p>修改监听地址或端口需要重启应用。后台始终保留 127.0.0.1 回环访问；设置为 0.0.0.0 可以让同一局域网内的手机访问。</p>
+          <h2>访问与网络 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
+          <p>修改监听地址或端口后，需要重启客户端生效。后台始终保留 127.0.0.1 回环访问；设置为 0.0.0.0 可以让同一局域网内的手机访问。</p>
         </div>
         <div class="settings-card">
           <div class="settings-grid">
@@ -1475,16 +1567,27 @@ onBeforeUnmount(() => {
             <label class="field">
               <span>端口</span>
               <input v-model.number="form.port" type="number" min="1" max="65535" class="field-input" />
-              <small>默认 55000，修改后重启生效。</small>
+              <small>默认 55000，修改后点击下方“重启客户端”生效。</small>
             </label>
           </div>
 
           <div class="settings-row">
             <div class="settings-label">
-              <strong>访问密码</strong>
-              <span>{{ settings?.password_required ? '浏览器访问需要密码，客户端设置不需要' : '浏览器当前无需密码即可访问' }}</span>
+              <strong>浏览器访问密码</strong>
+              <span>{{ settings?.password_required ? '已设置密码：浏览器访问图库需要登录，本机客户端设置窗不需要' : '未设置密码：浏览器当前可以直接打开图库' }}</span>
             </div>
-            <ToggleSwitch v-model="passwordEnabled" label="启用访问密码" />
+            <div class="settings-inline">
+              <span
+                class="password-state"
+                role="status"
+                aria-live="polite"
+                :class="{ 'is-set': settings?.password_required && !passwordStatePending, 'is-pending': passwordStatePending }"
+              >
+                <UIcon :name="settings?.password_required ? 'i-lucide-lock-keyhole' : 'i-lucide-unlock'" />
+                {{ passwordStateLabel }}
+              </span>
+              <ToggleSwitch v-model="passwordEnabled" label="启用访问密码" />
+            </div>
           </div>
 
           <div v-if="passwordEnabled" class="settings-row is-stack">
@@ -1506,51 +1609,39 @@ onBeforeUnmount(() => {
           <p v-if="!passwordEnabled && settings?.password_required" class="settings-warning">
             <UIcon name="i-lucide-unlock" /> 保存后会清除密码，局域网内任何人都可以访问。
           </p>
+
+          <div v-if="isDesktopMode" class="settings-row is-stack restart-client-row">
+            <div class="settings-label">
+              <strong>重启客户端</strong>
+              <span>修改监听地址、端口或访问密码后，点这里保存并重启；客户端和内置图库服务会一起重启。</span>
+            </div>
+            <div class="settings-inline restart-client-actions">
+              <span v-if="restartClientNotice" class="restart-client-notice" role="status">
+                {{ restartClientNotice }}
+              </span>
+              <button
+                type="button"
+                class="ghost-btn"
+                :disabled="restartClientBusy || saving"
+                @click="requestRestartClient"
+              >
+                <UIcon
+                  :name="restartClientBusy ? 'i-lucide-loader-circle' : 'i-lucide-rotate-cw'"
+                  :class="{ 'animate-spin': restartClientBusy }"
+                />
+                {{ restartClientBusy ? '正在重启…' : '重启客户端' }}
+              </button>
+            </div>
+          </div>
+          <p v-if="!isDesktopMode" class="settings-note-line">
+            <UIcon name="i-lucide-info" /> 在通用端修改监听地址或端口后，请到客户端「访问与网络」点击“重启客户端”生效。
+          </p>
         </div>
       </section>
 
-      <section v-if="isDesktopMode" id="settings-desktop" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-desktop' }">
+      <section id="settings-storage" class="settings-section" :class="sectionClass('settings-storage')">
         <div class="settings-section-head">
-          <h2>桌面体验</h2>
-          <p>以下选项由桌面壳接管；Web 模式下只保存配置，不会修改系统启动项。</p>
-        </div>
-        <div class="settings-card">
-          <div class="settings-row">
-            <div class="settings-label">
-              <strong>开机自动启动</strong>
-              <span>登录 Windows 后在后台启动图库服务。</span>
-            </div>
-            <div class="settings-inline">
-              <span class="desktop-badge">桌面版</span>
-              <ToggleSwitch v-model="form.autostart" label="开机自启动" />
-            </div>
-          </div>
-          <div class="settings-row">
-            <div class="settings-label">
-              <strong>关闭窗口时最小化到托盘</strong>
-              <span>点关闭按钮不退出，服务和扫描继续运行。</span>
-            </div>
-            <div class="settings-inline">
-              <span class="desktop-badge">桌面版</span>
-              <ToggleSwitch v-model="form.close_to_tray" label="关闭到托盘" />
-            </div>
-          </div>
-          <div class="settings-row">
-            <div class="settings-label">
-              <strong>启动时最小化</strong>
-              <span>开机自启时不弹出窗口，只显示托盘图标。</span>
-            </div>
-            <div class="settings-inline">
-              <span class="desktop-badge">桌面版</span>
-              <ToggleSwitch v-model="form.start_minimized" label="启动时最小化" />
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <section id="settings-storage" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-storage' }">
-        <div class="settings-section-head">
-          <h2>存储与缓存</h2>
+          <h2>存储与缓存 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>缩略图、压缩包解压缓存以及收藏、删除目录都可以自定义；各类缓存可分别清理，互不影响。</p>
         </div>
         <div class="settings-card">
@@ -1625,11 +1716,98 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <OldDataImport v-if="isDesktopMode" />
-
-      <section v-if="isDesktopMode" id="settings-update" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-update' }">
+      <section v-if="isDesktopMode" id="settings-video" class="settings-section" :class="sectionClass('settings-video')">
         <div class="settings-section-head">
-          <h2>版本更新</h2>
+          <h2>视频与 ffmpeg <span class="settings-scope-tag is-client">客户端</span></h2>
+          <p>视频缩略图依赖 ffmpeg。可以自动检测系统 PATH，也可以指定 ffmpeg.exe 的位置。</p>
+        </div>
+        <div class="settings-card">
+          <div class="ffmpeg-status" :class="{ 'is-ok': settings?.has_ffmpeg }">
+            <span class="ffmpeg-dot" />
+            <div>
+              <strong>{{ settings?.has_ffmpeg ? '已检测到 ffmpeg' : '未检测到 ffmpeg' }}</strong>
+              <small>
+                {{ settings?.ffmpeg_version || '图片浏览不受影响；视频缩略图和时长信息不可用' }}
+              </small>
+            </div>
+          </div>
+
+          <div class="settings-row is-stack">
+            <div class="settings-label">
+              <strong>ffmpeg 路径</strong>
+              <span>留空表示自动从 PATH 或常见安装位置查找。</span>
+            </div>
+            <div class="path-add">
+              <input
+                v-model="form.ffmpeg_path"
+                type="text"
+                class="field-input"
+                placeholder="例如 C:\ffmpeg\bin\ffmpeg.exe"
+              />
+              <button type="button" class="ghost-btn" :disabled="testing" @click="testFfmpeg()">
+                <UIcon :name="testing ? 'i-lucide-loader-circle' : 'i-lucide-stethoscope'" :class="{ 'animate-spin': testing }" />
+                测试
+              </button>
+              <button type="button" class="ghost-btn" :disabled="testing" @click="autoDetect">
+                <UIcon name="i-lucide-wand-sparkles" /> 自动检测
+              </button>
+            </div>
+            <p v-if="ffmpegResult" class="ffmpeg-result" :class="{ 'is-ok': ffmpegResult.ok }">
+              <UIcon :name="ffmpegResult.ok ? 'i-lucide-circle-check' : 'i-lucide-circle-x'" />
+              {{ ffmpegResult.message }}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section v-if="isDesktopMode" id="settings-desktop" class="settings-section" :class="sectionClass('settings-desktop')">
+        <div class="settings-section-head">
+          <h2>桌面体验 <span class="settings-scope-tag is-client">客户端</span></h2>
+          <p>以下选项由桌面壳接管；只对这台电脑生效，不影响浏览器端。</p>
+        </div>
+        <div class="settings-card">
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>开机自动启动</strong>
+              <span>登录 Windows 后在后台启动图库服务。</span>
+            </div>
+            <div class="settings-inline">
+              <span class="desktop-badge">桌面版</span>
+              <ToggleSwitch v-model="form.autostart" label="开机自启动" />
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>关闭窗口时最小化到托盘</strong>
+              <span>点关闭按钮不退出，服务和扫描继续运行。</span>
+            </div>
+            <div class="settings-inline">
+              <span class="desktop-badge">桌面版</span>
+              <ToggleSwitch v-model="form.close_to_tray" label="关闭到托盘" />
+            </div>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>启动时最小化</strong>
+              <span>开机自启时不弹出窗口，只显示托盘图标。</span>
+            </div>
+            <div class="settings-inline">
+              <span class="desktop-badge">桌面版</span>
+              <ToggleSwitch v-model="form.start_minimized" label="启动时最小化" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <OldDataImport
+        v-if="isDesktopMode && sectionVisible('client')"
+        :collapsed="isSectionCollapsed('settings-migrate')"
+        scope-label="客户端"
+      />
+
+      <section id="settings-update" class="settings-section" :class="sectionClass('settings-update')">
+        <div class="settings-section-head">
+          <h2>版本更新 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>按设置的频率检查 GitHub Release 版本；自动检查只查询版本，下载和重启始终手动确认。</p>
         </div>
         <div class="settings-card update-card">
@@ -1711,9 +1889,9 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-about" class="settings-section" :class="{ 'is-mobile-collapsed': mobileOpenSection !== 'settings-about' }">
+      <section id="settings-about" class="settings-section" :class="sectionClass('settings-about')">
         <div class="settings-section-head">
-          <h2>关于</h2>
+          <h2>关于 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>本地优先的相册与压缩包图库，所有索引和缩略图都留在本机。</p>
         </div>
         <div class="settings-card about-card">
@@ -1780,6 +1958,16 @@ onBeforeUnmount(() => {
         :busy="updateApplying"
         @cancel="updateConfirmOpen = false"
         @confirm="confirmUpdate"
+      />
+
+      <ConfirmDialog
+        :open="restartConfirmOpen"
+        title="重启客户端？"
+        :message="restartConfirmMessage"
+        confirm-label="保存并重启"
+        :busy="restartClientBusy"
+        @cancel="restartConfirmOpen = false"
+        @confirm="confirmRestartClient"
       />
 
       <ConfirmDialog

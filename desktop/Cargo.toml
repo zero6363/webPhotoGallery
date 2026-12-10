@@ -1,6 +1,6 @@
 [package]
 name = "gallery-desktop"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "相屿桌面壳：托盘、单实例、自启动"
 

@@ -340,6 +340,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/cache", get(cache_info))
         .route("/api/cache/clear", post(cache_clear))
         .route("/api/app/open-browser", post(open_browser))
+        .route("/api/app/restart", post(restart_client))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth,
@@ -2994,6 +2995,13 @@ async fn open_browser(State(state): State<AppState>) -> impl IntoResponse {
     };
     crate::open_in_browser(&url);
     Json(json!({"ok": true, "url": url}))
+}
+
+async fn restart_client(State(state): State<AppState>) -> impl IntoResponse {
+    state
+        .restart_requested
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    Json(json!({"ok": true, "restarting": true}))
 }
 
 #[cfg(test)]

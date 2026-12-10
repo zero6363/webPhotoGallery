@@ -4797,8 +4797,12 @@ html.light .reader-cache-clear {
   scroll-padding-bottom: 110px;
 }
 
-.client-main .settings-toc {
-  top: 60px;
+.client-main .settings-toc-wrap {
+  top: 78px;
+  max-height: calc(100dvh - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 .client-main .settings-section {
@@ -7028,7 +7032,8 @@ html.light .notice-error button {
   flex-wrap: wrap;
 }
 
-.archive-page-summary {
+.archive-page-summary,
+.gallery-page-summary {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -7037,17 +7042,20 @@ html.light .notice-error button {
   white-space: nowrap;
 }
 
-.archive-page-summary b {
+.archive-page-summary b,
+.gallery-page-summary b {
   color: var(--text);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
-.archive-page-summary span {
+.archive-page-summary span,
+.gallery-page-summary span {
   color: var(--faint);
 }
 
-.archive-page-jump {
+.archive-page-jump,
+.gallery-page-jump {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -7056,7 +7064,8 @@ html.light .notice-error button {
   white-space: nowrap;
 }
 
-.archive-page-jump input {
+.archive-page-jump input,
+.gallery-page-jump input {
   width: 42px;
   height: 30px;
   padding: 0 5px;
@@ -7069,11 +7078,13 @@ html.light .notice-error button {
   outline: none;
 }
 
-.archive-page-jump input:focus {
+.archive-page-jump input:focus,
+.gallery-page-jump input:focus {
   border-color: rgba(146, 201, 178, 0.5);
 }
 
-.archive-page-jump button {
+.archive-page-jump button,
+.gallery-page-jump button {
   height: 30px;
   padding: 0 8px;
   border: 1px solid var(--line);
@@ -7084,7 +7095,8 @@ html.light .notice-error button {
   cursor: pointer;
 }
 
-.archive-page-jump button:hover {
+.archive-page-jump button:hover,
+.gallery-page-jump button:hover {
   color: var(--text);
   border-color: rgba(146, 201, 178, 0.35);
   background: rgba(146, 201, 178, 0.08);
@@ -7556,8 +7568,6 @@ html.light .pager-jump-btn {
   border-color: rgba(46, 107, 88, 0.25);
   background: rgba(46, 107, 88, 0.07);
 }
-
-
 
 /* ============================================================
    Morning Mist / Night Passage — approved design layer
@@ -11035,8 +11045,6 @@ html.dark .error-primary {
   }
 }
 
-
-
 /* ---------- interaction audit 2026-12-09 ---------- */
 
 /* D1/D8 灯箱：顶部缩放组、详情面板让出顶栏、错误态不再被压扁 */
@@ -11516,12 +11524,13 @@ html.dark .error-primary {
 }
 
 .view-tabs {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
 }
 
 .toolbar-right {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  row-gap: 8px;
   margin-left: auto;
   min-width: 0;
 }
@@ -11562,207 +11571,16 @@ html.dark .error-primary {
   text-overflow: ellipsis;
 }
 
-.toolbar-filter-trigger {
-  gap: 5px;
-  white-space: nowrap;
-}
-
-.toolbar-filter-trigger em {
-  min-width: 26px;
-  padding: 1px 4px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-family: var(--mono);
-  font-size: 8.5px;
-  font-style: normal;
-  text-align: center;
-}
-
-.toolbar-filter-panel {
-  width: 300px;
-  max-height: min(72dvh, 620px);
-  overflow-y: auto;
-  gap: 0;
-  padding: 12px;
-}
-
-.filter-panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding-bottom: 10px;
-}
-
-.filter-panel-head strong {
-  font-family: var(--serif);
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.filter-panel-close {
-  width: 32px;
-  height: 32px;
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.filter-panel-close:hover {
-  border-color: var(--line);
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.filter-panel-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px 0;
-  border-top: 1px solid var(--line);
-}
-
-.filter-panel-label {
-  color: var(--faint);
-  font-family: var(--mono);
-  font-size: 8.5px;
-  letter-spacing: 0.08em;
-}
-
-.filter-panel-section .sort-box,
-.filter-panel-section .column-control {
-  width: 100%;
-  height: 40px;
-}
-
-.filter-panel-section .sort-box select {
-  flex: 1;
-  width: 100%;
-  min-width: 120px;
-}
-
-.filter-panel-section .column-control {
-  justify-content: space-between;
-}
-
-.filter-panel-section .column-control span {
-  flex: 1;
-  text-align: center;
-}
-
-.filter-check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 32px;
-  padding: 0 4px;
-  border-radius: var(--radius-sm);
-  color: var(--muted);
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.filter-check-row:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.filter-check-row input {
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  accent-color: var(--accent);
-}
-
-.toolbar-filter-panel .filter-panel-section p {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  font-size: 10px;
-}
-
-.filter-page-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  color: var(--muted);
-  font-size: 11.5px;
-}
-
-.filter-page-row b {
-  color: var(--text);
-  font-size: 15px;
-  font-variant-numeric: tabular-nums;
-}
-
-.filter-page-row .gallery-page-step {
-  width: 36px;
-  height: 36px;
-}
-
-.filter-page-jump {
-  width: 100%;
-  margin: 0;
-}
-
-.filter-panel-done {
-  display: none;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  min-height: 42px;
-  margin-top: 4px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--radius-md);
-  background: var(--accent);
-  color: var(--on-accent);
-  font-size: 12px;
-  font-weight: 650;
-  cursor: pointer;
-}
-
-@media (min-width: 1181px) {
-  .gallery-toolbar .toolbar-filter-menu .filter-panel-copy {
-    display: none;
-  }
-}
-
-@media (min-width: 761px) {
-  .favorites-filter-menu {
-    display: none !important;
-  }
-
-  .archive-filter-menu .filter-panel-copy {
-    display: none;
-  }
-}
-
-@media (max-width: 1180px) {
-  .gallery-toolbar .toolbar-inline-filter {
-    display: none;
-  }
-
-  .gallery-toolbar .toolbar-filter-menu .filter-panel-copy {
-    display: flex;
-  }
-}
-
 @media (max-width: 900px) {
   .toolbar {
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
   }
 
   .toolbar-right {
     width: auto;
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     margin-left: auto;
     min-width: 0;
   }
@@ -11801,48 +11619,25 @@ html.dark .error-primary {
     display: none;
   }
 
-  .favorites-toolbar .toolbar-inline-filter,
-  .archive-toolbar .toolbar-inline-filter {
-    display: none;
-  }
-
   .toolbar {
     gap: 8px;
     margin-bottom: 12px;
   }
 
   .toolbar-right {
-    flex: 1 1 auto;
-    gap: 8px;
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+    row-gap: 6px;
+    column-gap: 6px;
+    justify-content: flex-end;
   }
 
   .toolbar .search-box {
-    flex: 1 1 0;
+    flex: 1 1 150px;
     width: auto;
-    min-width: 0;
-    height: 44px;
-  }
-
-  .toolbar-filter-menu,
-  .toolbar-filter-menu .display-trigger {
-    height: 44px;
-  }
-
-  .gallery-display-menu.toolbar-filter-menu {
-    display: block !important;
-  }
-
-  .toolbar-filter-menu .display-trigger {
-    min-height: 44px;
-    padding: 0 9px;
-  }
-
-  .toolbar-filter-menu .display-trigger span {
-    display: inline;
-  }
-
-  .toolbar-filter-menu .display-trigger em {
-    display: none;
+    min-width: 130px;
+    height: 40px;
   }
 
   .gallery-display-menu[open] {
@@ -11898,28 +11693,12 @@ html.dark .error-primary {
     height: 18px;
   }
 
-  .gallery-display-menu .filter-page-jump input {
-    width: 64px;
-    height: 44px;
-  }
-
-  .gallery-display-menu .filter-panel-close {
-    width: 44px;
-    height: 44px;
-  }
-
   .gallery-display-menu .gallery-page-step {
     min-width: 44px;
     height: 44px;
   }
 
-  .filter-panel-done {
-    display: flex;
-  }
 
-  .filter-panel-copy {
-    display: flex;
-  }
 }
 
 /* ---------- L3A：收藏小集合左对齐 ---------- */
@@ -12286,38 +12065,6 @@ html.light .archive-feature-status {
 
 /* ---------- 小屏弹层触控兜底 ---------- */
 
-@media (max-width: 480px) {
-  .display-panel .filter-panel-done {
-    width: 100%;
-    flex: 0 0 auto;
-    min-height: 46px;
-  }
-
-  .display-panel .filter-check-row input {
-    flex: 0 0 auto;
-    width: 18px;
-    height: 18px;
-  }
-
-  .display-panel .filter-page-row .gallery-page-step {
-    width: 44px;
-    min-width: 44px;
-    height: 44px;
-  }
-
-  .display-panel .filter-panel-close {
-    width: 44px;
-    height: 44px;
-    flex: 0 0 auto;
-  }
-
-  .display-panel .filter-page-jump input {
-    width: 64px;
-    height: 44px;
-    flex: 0 0 auto;
-  }
-}
-
 .tree-chevron {
   position: relative;
 }
@@ -12339,11 +12086,285 @@ html.light .archive-feature-status {
   }
 }
 
+
+
+
+/* ---------- 工具栏平铺控件：窄屏换行与触控尺寸 ---------- */
+
+.toolbar-right .sort-box,
+.toolbar-right .column-control,
+.toolbar-right .archive-page-summary,
+.toolbar-right .archive-page-jump,
+.toolbar-right .display-menu {
+  flex: 0 0 auto;
+}
+
+@media (max-width: 760px) {
+  .toolbar-right .archive-page-summary {
+    font-size: 11px;
+    order: 3;
+  }
+
+  .toolbar-right .archive-page-jump {
+    order: 4;
+  }
+
+  .toolbar-right .display-menu {
+    order: 5;
+  }
+}
+
+@media (max-width: 480px) {
+  .toolbar-right {
+    gap: 6px;
+  }
+
+  .toolbar-right .archive-page-jump input,
+  .toolbar-right .archive-page-jump button {
+    height: 44px;
+    min-height: 44px;
+  }
+
+  .toolbar-right .archive-page-jump input {
+    width: 52px;
+  }
+
+  .toolbar-right .archive-page-summary span {
+    display: none;
+  }
+}
+
+/* ============================================================
+   设置范围：通用设置与客户端设置
+   ============================================================ */
+.settings-scope-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin: 0 0 16px;
+  padding: 11px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.settings-scope-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-scope-copy strong {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.settings-scope-copy span {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.settings-scope-tabs {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+
+.settings-scope-tabs button {
+  min-height: 30px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.settings-scope-tabs button:hover {
+  color: var(--text);
+}
+
+.settings-scope-tabs button.is-active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.settings-scope-tabs button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.settings-scope-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  margin-left: 7px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-family: var(--sans);
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.03em;
+  line-height: 1;
+  vertical-align: 2px;
+}
+
+.settings-scope-tag.is-client {
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+}
+
+.settings-scope-tag.is-common {
+  color: var(--faint);
+}
+
+.settings-common-note {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 7px 0 0;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.settings-common-note svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+}
+
+.settings-section.is-scope-hidden {
+  display: none;
+}
+
+/* 以后把单个选项移到客户端时，给它加上 client-only-setting 即可从通用端隐藏。 */
+.settings-page.is-common-mode .client-only-setting {
+  display: none !important;
+}
+
+.password-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.password-state svg {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 12px;
+}
+
+.password-state.is-set {
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  color: var(--accent);
+}
+
 @media (max-width: 720px) {
-  .gallery-display-menu .display-panel .filter-panel-done {
-    position: sticky;
-    bottom: calc(-1 * env(safe-area-inset-bottom, 0px));
-    margin-top: 10px;
-    box-shadow: 0 -12px 26px color-mix(in srgb, var(--bg) 70%, transparent);
+  .settings-scope-bar {
+    align-items: stretch;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .settings-scope-tabs {
+    width: 100%;
+  }
+
+  .settings-scope-tabs button {
+    flex: 1;
+    padding: 0 6px;
+  }
+
+  .settings-scope-tag {
+    margin-left: 5px;
+  }
+
+  .password-state {
+    height: 22px;
+    padding: 0 7px;
+  }
+}
+
+.password-state.is-pending {
+  border-color: color-mix(in srgb, var(--danger) 28%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  color: var(--danger);
+}
+
+/* 访问与网络：保存并重启客户端 */
+.restart-client-row {
+  gap: 12px;
+}
+
+.restart-client-actions {
+  width: 100%;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+.restart-client-notice {
+  flex: 1 1 220px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: right;
+}
+
+.restart-client-actions .ghost-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.settings-note-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  margin: 10px 0 0;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.settings-note-line svg {
+  width: 13px;
+  height: 13px;
+  margin-top: 1px;
+  flex: 0 0 13px;
+}
+
+@media (max-width: 720px) {
+  .restart-client-notice {
+    flex-basis: 100%;
+    text-align: left;
+  }
+
+  .restart-client-actions .ghost-btn {
+    width: 100%;
+    justify-content: center;
   }
 }
