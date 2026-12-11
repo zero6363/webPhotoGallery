@@ -2284,7 +2284,7 @@ html.light .photo-favorite {
   flex-direction: column;
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: 16px;
+  border-radius: var(--grid-radius, 16px);
   overflow: hidden;
   background: rgba(255, 255, 255, 0.025);
   color: var(--text);
@@ -8624,7 +8624,7 @@ html.light .pager-jump-btn {
 
 .archive-card {
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: var(--grid-radius, 3px);
   background: var(--surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
@@ -14868,4 +14868,11 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
 
 .photo-grid.is-js-masonry:not(.is-masonry-ready) > .photo-card {
   visibility: hidden;
+}
+
+/* 压缩包图库的封面卡、包内预览和精选大卡共用图片圆角设置。 */
+.archive-card,
+.archive-strip-item,
+.archive-feature {
+  border-radius: var(--grid-radius, 3px);
 }
