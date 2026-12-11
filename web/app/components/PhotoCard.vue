@@ -7,7 +7,28 @@ const cardDisplay = useCardDisplay()
 const { frameStyleFor } = useImageLayout()
 const loaded = ref(false)
 const failed = ref(false)
+// 缩略图请求失败时先回退原图；原图也失败才显示占位图。
+const thumbFailed = ref(false)
 const naturalRatio = ref<number | null>(null)
+
+watch(
+  () => props.item.id,
+  () => {
+    loaded.value = false
+    failed.value = false
+    thumbFailed.value = false
+    naturalRatio.value = null
+  }
+)
+
+watch(
+  () => gallery.clientConfig.value.gallery_image_mode,
+  () => {
+    loaded.value = false
+    failed.value = false
+    thumbFailed.value = false
+  }
+)
 
 const ratio = computed(() => {
   // 浏览器解码后的比例最可靠：旧索引可能缺少宽高，或存的是旋转前的尺寸。
@@ -28,6 +49,15 @@ function onImageLoad(event: Event) {
     emit('ratio', naturalRatio.value)
   }
   loaded.value = true
+}
+
+function onImageError() {
+  if (props.item.kind === 'image' && usingThumbnail.value && !thumbFailed.value) {
+    thumbFailed.value = true
+    loaded.value = false
+    return
+  }
+  failed.value = true
 }
 
 const showName = computed(() => cardDisplay.value.name)
@@ -52,11 +82,15 @@ const preferredThumbWidth = computed(() => {
   return widths.includes(640) ? 640 : widths[widths.length - 1] || 640
 })
 const imageSrc = computed(() => {
-  if (!usingThumbnail.value) return gallery.fileUrl(props.item)
+  if (!usingThumbnail.value || (props.item.kind === 'image' && thumbFailed.value)) {
+    return gallery.fileUrl(props.item)
+  }
   return gallery.thumbUrl(props.item, preferredThumbWidth.value)
 })
 const imageSrcset = computed(() => {
-  if (!usingThumbnail.value) return undefined
+  if (!usingThumbnail.value || (props.item.kind === 'image' && thumbFailed.value)) {
+    return undefined
+  }
   return thumbWidths.value
     .map((width) => `${gallery.thumbUrl(props.item, width)} ${width}w`)
     .join(', ')
@@ -100,7 +134,7 @@ const hasInfo = computed(() => showName.value || Boolean(meta.value))
         class="photo-img"
         :class="{ 'is-loaded': loaded }"
         @load="onImageLoad"
-        @error="failed = true"
+        @error="onImageError"
       />
       <div v-else class="photo-fallback">
         <img
