@@ -10,8 +10,6 @@ const { columns, pageSize } = gallery
 const { folder, treeMode, search, sort, dir, items, featured, total, regularTotal, loading, hasMore, page, pageCount, loadPage, loadMore } = archives
 const maxColumns = 16
 const mainEl = ref<HTMLElement | null>(null)
-const archiveContentWidth = ref(import.meta.client ? window.innerWidth : 1440)
-let archiveResizeObserver: ResizeObserver | null = null
 const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
 const { generation, openModal } = useScan()
 const bootError = ref('')
@@ -59,10 +57,9 @@ const archiveCoverRatios = computed(() =>
 function archiveAt(index: number) {
   return gridItems.value[index] || gridItems.value[0]
 }
-const archiveJustifiedColumns = computed(() => {
-  const capacity = Math.max(1, Math.floor((archiveContentWidth.value || 1440) / 170))
-  return Math.max(1, Math.min(columns.value, capacity))
-})
+const archiveJustifiedColumns = computed(() =>
+  Math.max(1, Math.min(columns.value, maxColumns))
+)
 const featuredReadIndex = computed(() => {
   const archive = featuredArchive.value
   if (!archive?.progress) return 0
@@ -276,15 +273,6 @@ watch(generation, () => {
 
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
-  if (mainEl.value) {
-    archiveContentWidth.value = mainEl.value.clientWidth
-    if (typeof ResizeObserver !== 'undefined') {
-      archiveResizeObserver = new ResizeObserver(() => {
-        archiveContentWidth.value = mainEl.value?.clientWidth || 0
-      })
-      archiveResizeObserver.observe(mainEl.value)
-    }
-  }
   try {
     await archives.load()
     await restoreArchiveFocus()
@@ -293,8 +281,6 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
-  archiveResizeObserver?.disconnect()
-  archiveResizeObserver = null
   if (timer) clearTimeout(timer)
   if (import.meta.client && window.innerWidth <= 760) document.body.style.overflow = ''
 })

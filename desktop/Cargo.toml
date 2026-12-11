@@ -1,6 +1,6 @@
 [package]
 name = "gallery-desktop"
-version = "1.0.10"
+version = "1.0.11"
 edition = "2021"
 description = "相屿桌面壳：托盘、单实例、自启动"
 
@@ -23,3 +23,4 @@ opt-level = 3
 
 [profile.dev.package.png]
 opt-level = 3
+

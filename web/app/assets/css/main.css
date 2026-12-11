@@ -1201,9 +1201,9 @@ html.light .back-to-top:hover {
 
 .photo-top {
   position: absolute;
-  top: 8px;
-  left: 8px;
-  right: 8px;
+  top: clamp(3px, 2.9cqi, 8px);
+  left: clamp(3px, 2.9cqi, 8px);
+  right: clamp(3px, 2.9cqi, 8px);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
@@ -1242,15 +1242,24 @@ html.light .photo-favorite {
 .photo-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 21px;
-  padding: 0 6px;
+  gap: clamp(2px, 1.4cqi, 4px);
+  height: clamp(12px, 7.5cqi, 21px);
+  min-width: 0;
+  padding: 0 clamp(3px, 2.2cqi, 6px);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 6px;
+  border-radius: clamp(4px, 2.2cqi, 6px);
   background: rgba(5, 8, 13, 0.68);
   color: #eaf1ff;
-  font-size: 9.5px;
+  font-size: clamp(7px, 3.6cqi, 9.5px);
+  line-height: 1;
+  white-space: nowrap;
   backdrop-filter: blur(8px);
+}
+
+.photo-chip svg {
+  width: 1em;
+  height: 1em;
+  flex: none;
 }
 
 .photo-chip.is-live {
@@ -1285,6 +1294,36 @@ html.light .photo-favorite {
 
 @container (max-width: 44px) {
   .photo-play {
+    display: none;
+  }
+}
+
+/* 时长/实况角标在窄卡片上收成轻量文字，避免深色底板遮住缩略图。 */
+@container (max-width: 110px) {
+  .photo-top .photo-chip {
+    height: auto;
+    padding: 0;
+    border-color: transparent;
+    border-radius: 0;
+    background: transparent;
+    font-size: 6.5px;
+    gap: 0;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+    backdrop-filter: none;
+  }
+
+  .photo-top .photo-chip.is-live {
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .photo-top .photo-chip svg {
+    display: none;
+  }
+}
+
+@container (max-width: 58px) {
+  .photo-top .photo-chip {
     display: none;
   }
 }
@@ -8508,7 +8547,7 @@ html.light .pager-jump-btn {
 
 .photo-chip {
   font-family: var(--mono);
-  font-size: 8.5px;
+  font-size: clamp(7px, 3.6cqi, 9.2px);
 }
 
 .photo-skeleton,
@@ -10639,7 +10678,7 @@ html.light .reader-cache-track {
 }
 
 .photo-chip {
-  font-size: 9.2px;
+  font-size: clamp(7px, 3.6cqi, 9.2px);
 }
 
 .archive-feature-path,
