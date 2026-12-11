@@ -108,7 +108,13 @@ export function useArchiveGallery() {
       pageSize,
       countTotal: pageCountTotal,
       beforeLoad: () => ensureConfig(),
-      request: ({ offset, limit }) =>
+      cursor: (list) => {
+        const last = list[list.length - 1]
+        if (!last) return undefined
+        const value = sort.value === 'name' ? last.name : sort.value === 'size' ? last.size : last.mtime
+        return { value, id: last.id }
+      },
+      request: ({ offset, limit, cursor }) =>
         api<{
           featured?: ArchiveItem | null
           items: ArchiveItem[]
@@ -123,13 +129,17 @@ export function useArchiveGallery() {
             search: search.value.trim() || undefined,
             sort: sort.value,
             dir: dir.value,
-            offset,
-            limit
+            offset: cursor ? 0 : offset,
+            limit,
+            cursor_value: cursor?.value,
+            cursor_id: cursor?.id,
+            count: cursor || offset > 0 ? 0 : 1
           }
         }),
       onData: (data, ctx) => {
         if (ctx.reset) featured.value = data.featured ?? null
-        regularTotal.value = data.regular_total ?? data.total
+        const regularTotalValue = data.regular_total ?? data.total
+        if (regularTotalValue >= 0) regularTotal.value = regularTotalValue
         recentArchiveId.value = data.recent_archive_id ?? null
       }
     })

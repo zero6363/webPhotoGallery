@@ -121,6 +121,11 @@ struct ArchiveQuery {
     dir: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
+    /// 压缩包列表触底追加时的 keyset 游标（按当前排序字段）。
+    cursor_value: Option<String>,
+    cursor_id: Option<i64>,
+    /// 0=不重复统计总数，翻页时只返回当前页和 has_more。
+    count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1453,7 +1458,27 @@ async fn archives(
 ) -> ApiResult<Json<JsonValue>> {
     let cfg = state.config();
     let limit = q.limit.unwrap_or(cfg.page_size as i64).clamp(1, 500);
-    let offset = q.offset.unwrap_or(0).max(0);
+    let requested_offset = q.offset.unwrap_or(0).max(0);
+    let sort_key = match q.sort.as_deref().unwrap_or("name") {
+        "size" => "size",
+        "mtime" => "mtime",
+        _ => "name",
+    };
+    let dir = if q.dir.as_deref() == Some("desc") {
+        "DESC"
+    } else {
+        "ASC"
+    };
+    let cursor_value = q
+        .cursor_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let has_cursor = q.cursor_id.is_some()
+        && cursor_value.is_some()
+        && (sort_key == "name" || cursor_value.and_then(|v| v.parse::<i64>().ok()).is_some());
+    let offset = if has_cursor { 0 } else { requested_offset };
+    let want_count = q.count.unwrap_or(1) != 0;
     let recent_archive_id = state.db.most_recent_archive_id();
 
     // 特殊卡片只在无搜索、第 1 页、未选择目录时展示。它对应的压缩包
@@ -1463,12 +1488,16 @@ async fn archives(
     let featured_id = list_scope
         .then(|| {
             recent_archive_id
-                .and_then(|id| state.db.archive_by_id(id))
+                .and_then(|id| state.db.archive_by_id_read(id))
                 .filter(|archive| archive_cache::is_cached(&state, archive))
                 .map(|archive| archive.id)
         })
         .flatten();
-    let featured = if offset == 0 { featured_id } else { None };
+    let featured = if requested_offset == 0 && !has_cursor {
+        featured_id
+    } else {
+        None
+    };
 
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
@@ -1492,42 +1521,62 @@ async fn archives(
     }
     let base_clauses = clauses.clone();
     let base_params = params.clone();
+    if has_cursor {
+        let value = cursor_value.expect("checked above");
+        let id = q.cursor_id.expect("checked above");
+        let op = if dir == "ASC" { ">" } else { "<" };
+        if sort_key == "name" {
+            // 文件名带 COLLATE NOCASE，OR 写法才能下推到 (name, id) 索引范围。
+            clauses.push(format!(
+                "(name COLLATE NOCASE {op} ? OR (name COLLATE NOCASE = ? AND id {op} ?))"
+            ));
+            params.push(SqlValue::Text(value.to_string()));
+            params.push(SqlValue::Text(value.to_string()));
+            params.push(SqlValue::Integer(id));
+        } else if let Ok(value) = value.parse::<i64>() {
+            clauses.push(format!("({sort_key}, id) {op} (?, ?)"));
+            params.push(SqlValue::Integer(value));
+            params.push(SqlValue::Integer(id));
+        }
+    }
     if let Some(featured_id) = featured_id {
         clauses.push("id != ?".into());
         params.push(SqlValue::Integer(featured_id));
     }
-    let dir = if q.dir.as_deref() == Some("desc") {
-        "DESC"
-    } else {
-        "ASC"
+    let order = match sort_key {
+        "size" => format!("size {dir}, id {dir}"),
+        // 0 表示旧记录没有 mtime；直接按数值排序，0 会自然落在降序末尾。
+        "mtime" => format!("mtime {dir}, id {dir}"),
+        _ => format!("name COLLATE NOCASE {dir}, id {dir}"),
     };
-    let order = match q.sort.as_deref().unwrap_or("name") {
-        "size" => format!("size {dir}, name COLLATE NOCASE ASC"),
-        "mtime" => format!("CASE WHEN mtime > 0 THEN mtime END {dir}, name COLLATE NOCASE ASC"),
-        _ => format!("name COLLATE NOCASE {dir}"),
-    };
-    let (total, regular_total, archives) = {
-        let conn = state.db.conn();
+    let (total, regular_total, mut archives) = {
+        let conn = state.db.read();
         let base_where_sql = base_clauses.join(" AND ");
-        let total: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM archives WHERE {}", base_where_sql),
-            params_from_iter(base_params),
-            |r| r.get(0),
-        )?;
+        let total: i64 = if want_count {
+            conn.query_row(
+                &format!("SELECT COUNT(*) FROM archives WHERE {}", base_where_sql),
+                params_from_iter(base_params),
+                |r| r.get(0),
+            )?
+        } else {
+            -1
+        };
         let where_sql = clauses.join(" AND ");
-        let regular_total: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM archives WHERE {}", where_sql),
-            params_from_iter(params.clone()),
-            |r| r.get(0),
-        )?;
+        // featured 只是从同一个结果集里排除的一条普通压缩包，直接由 total 推导，
+        // 不再为 regular_total 重复扫一遍 COUNT(*)。
+        let regular_total = if want_count {
+            (total - i64::from(featured_id.is_some())).max(0)
+        } else {
+            -1
+        };
         let sql = format!(
             "SELECT id, name, path, size, mtime, entry_count, image_count, fingerprint, cover_entry, cover_checked_at,
                     indexed_at IS NOT NULL
-             FROM archives WHERE {} ORDER BY {}, id DESC LIMIT ? OFFSET ?",
+             FROM archives WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
             where_sql, order
         );
         let mut all = params;
-        all.push(SqlValue::Integer(limit));
+        all.push(SqlValue::Integer(limit.saturating_add(1)));
         all.push(SqlValue::Integer(offset));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(all), |r| {
@@ -1548,6 +1597,13 @@ async fn archives(
         let archives = rows.collect::<Result<Vec<_>, _>>()?;
         (total, regular_total, archives)
     };
+    let mut has_more = archives.len() as i64 > limit;
+    if has_more {
+        archives.truncate(limit as usize);
+    }
+    if want_count {
+        has_more = has_more || (offset + archives.len() as i64) < regular_total;
+    }
     let cover_version = {
         let cfg = state.config();
         format!("{}-{}", cfg.thumb_size, cfg.thumb_quality)
@@ -1557,16 +1613,16 @@ async fn archives(
         .map(|archive| archive_item_json(&state, archive, &cover_version))
         .collect();
     let featured_json = featured
-        .and_then(|id| state.db.archive_by_id(id))
+        .and_then(|id| state.db.archive_by_id_read(id))
         .map(|archive| archive_item_json(&state, &archive, &cover_version));
     Ok(Json(json!({
         "featured": featured_json,
         "items": items,
         "total": total,
         "regular_total": regular_total,
-        "offset": offset,
+        "offset": requested_offset,
         "limit": limit,
-        "has_more": (offset + items.len() as i64) < regular_total,
+        "has_more": has_more,
         "recent_archive_id": recent_archive_id,
     })))
 }
@@ -1575,7 +1631,7 @@ async fn archive_detail(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(mut archive) = state.db.archive_by_id(id) else {
+    let Some(mut archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
 
@@ -1612,7 +1668,7 @@ async fn archive_detail(
                 ));
             }
         }
-        let Some(fresh) = state.db.archive_by_id(id) else {
+        let Some(fresh) = state.db.archive_by_id_read(id) else {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
         };
         archive = fresh;
@@ -1620,7 +1676,10 @@ async fn archive_detail(
 
     let entries = state.db.archive_entries(id, true);
     let progress = state.db.progress_for(id);
-    state.db.touch_recent(&format!("archive:{}", id));
+    // 最近打开属于旁路信息；不要因为扫描正在写库而把详情页响应卡在写锁上。
+    let recent_state = state.clone();
+    let recent_key = format!("archive:{}", id);
+    tokio::task::spawn_blocking(move || recent_state.db.touch_recent(&recent_key));
 
     // 完整索引已建立，但图片仍未解压。打开详情时先把页面数据返回，
     // 解压加入全局串行队列，前端轮询 /cache/status 显示排队或解压进度。
@@ -1705,7 +1764,7 @@ async fn archive_entries_page(
     AxumPath(id): AxumPath<i64>,
     Query(q): Query<ArchiveEntriesQuery>,
 ) -> ApiResult<Json<JsonValue>> {
-    if state.db.archive_by_id(id).is_none() {
+    if state.db.archive_by_id_read(id).is_none() {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     }
     let cfg = state.config();
@@ -1752,7 +1811,7 @@ async fn archive_cache_status(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
     let info = archive_cache::cache_info(&state, &archive);
@@ -1774,7 +1833,7 @@ async fn archive_cache_status(
 }
 
 async fn archive_cover(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return (StatusCode::NOT_FOUND, "压缩包不存在").into_response();
     };
 
@@ -1860,7 +1919,7 @@ async fn archive_entry_thumb(
 ) -> Response {
     // 保留旧 URL 以免历史页面 404；新版本不再生成压缩包内页缩略图，
     // 这里直接返回原图，前端网格使用 /file 做懒加载。
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return (StatusCode::NOT_FOUND, "压缩包不存在").into_response();
     };
     let Some(entry) = state.db.archive_entry(id, idx) else {
@@ -1877,7 +1936,7 @@ async fn archive_entry_file(
     AxumPath((id, idx)): AxumPath<(i64, i64)>,
     Query(q): Query<FileQuery>,
 ) -> Response {
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return (StatusCode::NOT_FOUND, "压缩包不存在").into_response();
     };
     let Some(entry) = state.db.archive_entry(id, idx) else {
@@ -1915,7 +1974,7 @@ async fn set_archive_entry_favorite(
     AxumPath((id, idx)): AxumPath<(i64, i64)>,
     Json(payload): Json<FavoritePayload>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
     let Some(entry) = state.db.archive_entry(id, idx) else {
@@ -1998,7 +2057,7 @@ async fn delete_archive_item(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
 
@@ -2052,7 +2111,7 @@ async fn set_archive_progress(
     AxumPath(id): AxumPath<i64>,
     Json(payload): Json<ProgressPayload>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(_archive) = state.db.archive_by_id(id) else {
+    let Some(_archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
     state.db.set_progress(id, payload.index.max(0))?;
@@ -2095,7 +2154,7 @@ async fn archive_cache_drop(
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
     ensure_cache_idle(&state)?;
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
     let st = state.clone();
@@ -2115,7 +2174,7 @@ async fn archive_reindex(
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
     ensure_cache_idle(&state)?;
-    let Some(archive) = state.db.archive_by_id(id) else {
+    let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
     if state

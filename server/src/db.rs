@@ -38,7 +38,12 @@ fn open_read_conn(path: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("打开只读数据库失败: {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(10))?;
-    conn.execute_batch("PRAGMA query_only=ON;")?;
+    conn.execute_batch(
+        "PRAGMA query_only=ON;
+         PRAGMA cache_size=-16384;
+         PRAGMA mmap_size=268435456;
+         PRAGMA temp_store=MEMORY;",
+    )?;
     Ok(conn)
 }
 
@@ -152,7 +157,10 @@ impl Db {
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=NORMAL;
              PRAGMA busy_timeout=10000;
-             PRAGMA foreign_keys=ON;",
+             PRAGMA foreign_keys=ON;
+             PRAGMA cache_size=-16384;
+             PRAGMA mmap_size=268435456;
+             PRAGMA temp_store=MEMORY;",
         )?;
         let db = Self {
             conn: Mutex::new(conn),
@@ -358,6 +366,14 @@ impl Db {
                 ON media(source, missing, size, id);
             CREATE INDEX IF NOT EXISTS idx_media_source_folder_mtime
                 ON media(source, missing, folder, mtime, id);
+            CREATE INDEX IF NOT EXISTS idx_archives_missing_name
+                ON archives(missing, name COLLATE NOCASE, id);
+            CREATE INDEX IF NOT EXISTS idx_archives_missing_mtime
+                ON archives(missing, mtime, id);
+            CREATE INDEX IF NOT EXISTS idx_archives_missing_size
+                ON archives(missing, size, id);
+            CREATE INDEX IF NOT EXISTS idx_archive_entries_preview
+                ON archive_entries(archive_id, is_image, idx);
             CREATE INDEX IF NOT EXISTS idx_collection_items_item
                 ON collection_items(item_key);
             "#,
@@ -415,7 +431,7 @@ impl Db {
 
     /// 数据库文件与空闲页统计，用于设置页展示可回收空间。
     pub fn stats(&self, path: &Path) -> Result<DbStats> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.read();
         let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
@@ -733,9 +749,7 @@ impl Db {
     }
 
     pub fn favorite_archive_entry_indices(&self, archive_id: i64) -> Vec<i64> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
+        let conn = self.read();
         let prefix = format!("archive:{}:", archive_id);
         let mut stmt = match conn.prepare(
             "SELECT ci.item_key FROM collection_items ci
@@ -915,6 +929,35 @@ impl Db {
         .flatten()
     }
 
+    /// API 读取专用：浏览压缩包时不要和扫描写入抢同一个连接锁。
+    pub fn archive_by_id_read(&self, id: i64) -> Option<ArchiveFull> {
+        let conn = self.read();
+        conn.query_row(
+            "SELECT id, name, path, size, mtime, fingerprint, entry_count, image_count, cover_entry, cover_checked_at,
+                    indexed_at IS NOT NULL
+             FROM archives WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(ArchiveFull {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                    size: r.get(3)?,
+                    mtime: r.get(4)?,
+                    fingerprint: r.get(5)?,
+                    entry_count: r.get(6)?,
+                    image_count: r.get(7)?,
+                    cover_entry: r.get(8)?,
+                    cover_checked_at: r.get(9)?,
+                    indexed: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     pub fn reset_archive_index(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM archive_entries WHERE archive_id = ?1", [id])?;
@@ -1000,10 +1043,11 @@ impl Db {
         Ok(())
     }
 
-    pub fn archive_entries(&self, archive_id: i64, images_only: bool) -> Vec<ArchiveEntryView> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
+    fn query_archive_entries(
+        conn: &Connection,
+        archive_id: i64,
+        images_only: bool,
+    ) -> Vec<ArchiveEntryView> {
         let sql = if images_only {
             "SELECT idx, name, size, is_image, width, height, mtime
              FROM archive_entries WHERE archive_id = ?1 AND is_image = 1 ORDER BY idx ASC"
@@ -1032,11 +1076,26 @@ impl Db {
         }
     }
 
-    /// 压缩包列表卡片只需要前几张图片做预览，避免每个卡片都把整包条目读一遍。
-    pub fn archive_preview_entries(&self, archive_id: i64, limit: i64) -> Vec<ArchiveEntryView> {
+    pub fn archive_entries(&self, archive_id: i64, images_only: bool) -> Vec<ArchiveEntryView> {
+        let conn = self.read();
+        Self::query_archive_entries(&conn, archive_id, images_only)
+    }
+
+    /// 扫描阶段需要读到自己刚写入、可能还没对只读连接可见的条目。
+    pub fn archive_entries_write(
+        &self,
+        archive_id: i64,
+        images_only: bool,
+    ) -> Vec<ArchiveEntryView> {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
+        Self::query_archive_entries(&conn, archive_id, images_only)
+    }
+
+    /// 压缩包列表卡片只需要前几张图片做预览，避免每个卡片都把整包条目读一遍。
+    pub fn archive_preview_entries(&self, archive_id: i64, limit: i64) -> Vec<ArchiveEntryView> {
+        let conn = self.read();
         let mut stmt = match conn.prepare(
             "SELECT idx, name, size, is_image, width, height, mtime
              FROM archive_entries WHERE archive_id = ?1 AND is_image = 1
@@ -1064,7 +1123,7 @@ impl Db {
 
     /// 只取封面条目的尺寸，列表卡片不必加载完整条目列表。
     pub fn archive_entry_dimensions(&self, archive_id: i64, idx: i64) -> Option<(u32, u32)> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT width, height FROM archive_entries
              WHERE archive_id = ?1 AND idx = ?2 AND is_image = 1",
@@ -1087,9 +1146,7 @@ impl Db {
         offset: i64,
         limit: i64,
     ) -> (Vec<ArchiveEntryView>, i64) {
-        let Ok(conn) = self.conn.lock() else {
-            return (Vec::new(), 0);
-        };
+        let conn = self.read();
         let mut clauses = vec!["archive_id = ?1".to_string(), "is_image = 1".to_string()];
         let mut params: Vec<SqlValue> = vec![SqlValue::Integer(archive_id)];
         if let Some(search) = search.map(str::trim).filter(|value| !value.is_empty()) {
@@ -1146,7 +1203,7 @@ impl Db {
     }
 
     pub fn archive_entry(&self, archive_id: i64, idx: i64) -> Option<ArchiveEntryRow> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT idx, name, size, crc, is_image, width, height, mtime
              FROM archive_entries WHERE archive_id = ?1 AND idx = ?2",
@@ -1180,7 +1237,7 @@ impl Db {
     }
 
     pub fn progress_for(&self, archive_id: i64) -> Option<(i64, String)> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT last_index, updated_at FROM progress WHERE archive_id = ?1",
             [archive_id],
@@ -1217,7 +1274,7 @@ impl Db {
 
     /// 最近一次打开过的压缩包；只返回 id，是否已有缓存由调用方再判断。
     pub fn most_recent_archive_id(&self) -> Option<i64> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT CAST(substr(item_key, 9) AS INTEGER)
              FROM recent
@@ -1286,6 +1343,15 @@ impl Db {
     }
 
     pub fn last_scan_at(&self) -> Option<String> {
-        self.get_meta("last_scan_at")
+        // 目录树/时间线缓存只拿这个元信息做 key，走只读连接避免和扫描写事务抢锁。
+        let conn = self.read();
+        conn.query_row(
+            "SELECT value FROM meta WHERE key = 'last_scan_at'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 }

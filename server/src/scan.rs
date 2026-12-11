@@ -344,7 +344,7 @@ fn ensure_scan_archive_cover(state: &AppState, path: &Path, archive_id: i64) {
         if archive.entry_count >= 0 && archive.image_count > 0 {
             state
                 .db
-                .archive_entries(archive.id, true)
+                .archive_entries_write(archive.id, true)
                 .into_iter()
                 .find(|entry| entry.is_image)
                 .map(|entry| entry.index)
