@@ -4770,6 +4770,10 @@ html.light .reader-cache-clear {
 
 .update-apply {
   flex: 0 0 auto;
+  min-width: 124px;
+  justify-content: center;
+  border-radius: 10px;
+  white-space: nowrap;
 }
 
 .update-notes {
@@ -14460,5 +14464,374 @@ html.light .client-service-card {
 
   .gallery-toolbar .gallery-page-jump input {
     width: 32px;
+  }
+}
+
+/* ---------- 更新弹窗：版本信息、下载进度与稳定按钮 ---------- */
+.update-dialog-root {
+  padding: 16px;
+}
+
+.confirm-card.update-dialog {
+  width: min(468px, 100%);
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--line-strong);
+  border-radius: var(--modal-radius);
+  background: var(--panel-solid);
+  box-shadow: 0 32px 90px -38px rgba(0, 0, 0, 0.7), var(--shadow);
+}
+
+.update-dialog-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 22px 24px 18px;
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(120% 150% at 100% 0%, var(--accent-soft), transparent 58%),
+    linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, transparent), transparent 82%);
+}
+
+.update-dialog .confirm-icon {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  border-radius: 13px;
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 21px;
+}
+
+.update-dialog .confirm-icon.is-danger {
+  border-color: var(--danger-line);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.update-dialog-heading {
+  min-width: 0;
+  padding-top: 1px;
+}
+
+.update-dialog-kicker {
+  display: block;
+  color: var(--accent);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+}
+
+.confirm-card.update-dialog h2 {
+  margin: 3px 0 5px;
+  font-size: 20px;
+  line-height: 1.18;
+  letter-spacing: -0.02em;
+}
+
+.update-dialog-version {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.update-dialog-version svg {
+  font-size: 11px;
+  opacity: 0.55;
+}
+
+.update-dialog-version strong {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.update-dialog-body {
+  padding: 18px 24px 2px;
+}
+
+.update-dialog-meta {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  gap: 8px;
+}
+
+.update-dialog-meta > div {
+  min-width: 0;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.update-dialog-meta > div.is-wide {
+  grid-column: 1 / -1;
+}
+
+.update-dialog-meta span {
+  display: block;
+  color: var(--faint);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+}
+
+.update-dialog-meta strong {
+  display: block;
+  margin-top: 3px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-dialog-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.update-dialog-note svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--accent);
+  font-size: 14px;
+}
+
+.update-dialog-note code {
+  display: inline-block;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.update-dialog-hint {
+  margin: 12px 0 0;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.update-dialog-progress {
+  margin-top: 12px;
+  padding: 13px 14px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: 10px;
+  background: var(--accent-soft);
+}
+
+.update-dialog-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--accent);
+  font-size: 11.5px;
+}
+
+.update-dialog-progress-head strong {
+  font-family: var(--mono);
+  font-size: 17px;
+  letter-spacing: -0.02em;
+}
+
+.update-dialog-track {
+  height: 6px;
+  margin-top: 9px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.update-dialog-track span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, var(--accent), color-mix(in srgb, var(--accent) 72%, #fff));
+  transition: width 300ms ease;
+}
+
+.update-dialog-track.is-indeterminate span {
+  width: 38%;
+  animation: update-dialog-track 1.25s ease-in-out infinite;
+}
+
+@keyframes update-dialog-track {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+
+.update-dialog-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.update-dialog-progress-meta > span:first-child {
+  min-width: 0;
+}
+
+.update-dialog-progress-detail {
+  flex: 0 0 auto;
+  color: var(--faint);
+  font-family: var(--mono);
+}
+
+.update-dialog-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-line);
+  border-radius: 8px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.update-dialog-error svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+  font-size: 15px;
+}
+
+.update-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 18px 24px 22px;
+}
+
+.update-dialog-actions .update-dialog-btn {
+  flex: 0 0 auto;
+  min-width: 112px;
+  min-height: 44px;
+  padding: 0 18px;
+  border-radius: 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.update-dialog-actions .ghost-btn {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.update-dialog-actions .ghost-btn:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--surface-3);
+}
+
+.update-dialog-actions .update-dialog-primary {
+  min-width: 148px;
+  border-color: transparent;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white 12%), var(--accent));
+  color: var(--on-accent);
+  box-shadow: 0 12px 28px -18px var(--accent);
+  transition: filter 160ms ease;
+}
+
+.update-dialog-actions .update-dialog-primary:hover:not(:disabled) {
+  filter: brightness(1.05);
+}
+
+.update-dialog-actions .update-dialog-primary:disabled {
+  opacity: 0.72;
+  box-shadow: none;
+}
+
+html.light .update-dialog-actions .ghost-btn {
+  background: #fff;
+}
+
+html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+@media (max-width: 520px) {
+  .update-dialog-root {
+    padding: 12px;
+  }
+
+  .confirm-card.update-dialog {
+    width: 100%;
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+  }
+
+  .update-dialog-hero {
+    padding: 20px 18px 16px;
+  }
+
+  .update-dialog-body {
+    padding: 16px 18px 2px;
+  }
+
+  .confirm-card.update-dialog h2 {
+    font-size: 18px;
+  }
+
+  .update-dialog-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+    gap: 9px;
+    padding: 16px 18px 18px;
+  }
+
+  .update-dialog-actions .update-dialog-btn {
+    width: 100%;
+    min-width: 0;
+    padding: 0 10px;
+  }
+
+  .update-dialog-actions .update-dialog-btn:only-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 360px) {
+  .confirm-card.update-dialog h2 {
+    font-size: 17px;
+  }
+
+  .update-dialog-actions {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .update-dialog-actions .update-dialog-btn {
+    padding: 0 6px;
+    font-size: 12.5px;
+  }
+
+  .update-dialog-meta {
+    grid-template-columns: 1fr;
+  }
+
+  .update-dialog-meta > div.is-wide {
+    grid-column: auto;
   }
 }

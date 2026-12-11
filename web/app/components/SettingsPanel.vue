@@ -875,7 +875,6 @@ async function confirmUpdate() {
   updateApplying.value = true
   updateError.value = ''
   updateMessage.value = ''
-  updateConfirmOpen.value = false
   startUpdateProgressPolling()
   try {
     await api('/api/update/apply', { method: 'POST' })
@@ -2235,12 +2234,19 @@ onBeforeUnmount(() => {
         @confirm="confirmClearArchiveCache"
       />
 
-      <ConfirmDialog
+      <UpdateDialog
         :open="updateConfirmOpen"
-        title="下载并重启更新？"
-        message="程序会先下载新版并校验，然后退出；后台会先把当前 相屿.exe 备份为 相屿.exe.bak，再覆盖并重新启动。若覆盖失败，会尝试用备份恢复。扫描、解压压缩包或导入旧数据时，更新会被拒绝。"
-        confirm-label="下载并更新"
-        :busy="updateApplying"
+        :current="updateInfo?.current || settings?.version || ''"
+        :latest="updateInfo?.latest || ''"
+        :release-name="updateInfo?.release_name"
+        :published-at="updateInfo?.published_at"
+        :asset-name="updateInfo?.asset_name"
+        :asset-size="updateInfo?.asset_size"
+        :applying="updateApplying"
+        :restarting="updateRestarting"
+        :progress="updateProgress"
+        :error="updateError"
+        :success-message="updateMessage"
         @cancel="updateConfirmOpen = false"
         @confirm="confirmUpdate"
       />
