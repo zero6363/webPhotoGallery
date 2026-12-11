@@ -224,9 +224,9 @@ async fn apply_inner(state: &AppState) -> std::result::Result<ApplyResult, Updat
     tokio::fs::rename(download_file_path(&target), &new_file)
         .await
         .map_err(|err| UpdateError::failed(anyhow!("写入更新文件失败：{err}")))?;
-    if let Err(err) = spawn_replacer(&target, &new_file, &expected_sha256) {
+    if let Err(err) = install_update(&target, &new_file, &expected_sha256) {
         let _ = tokio::fs::remove_file(&new_file).await;
-        return Err(UpdateError::failed(anyhow!("启动更新程序失败：{err}")));
+        return Err(UpdateError::failed(anyhow!("安装更新失败：{err}")));
     }
 
     let version = release.version_text.clone();
@@ -703,113 +703,94 @@ fn backup_file_path(target: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn powershell_path() -> PathBuf {
-    if let Ok(root) = std::env::var("SystemRoot") {
-        let candidate = PathBuf::from(root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from("powershell.exe")
-}
-
-#[cfg(windows)]
-fn spawn_replacer(target: &Path, source: &Path, expected_sha256: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let workdir = target.parent().unwrap_or_else(|| Path::new("."));
+fn install_update(target: &Path, source: &Path, expected_sha256: &str) -> Result<()> {
+    let workdir = target.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
     let backup = backup_file_path(target);
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-function Get-Sha256([string]$Path) {
-  $sha = [System.Security.Cryptography.SHA256]::Create()
-  try {
-    $stream = [System.IO.File]::OpenRead($Path)
-    try {
-      $hash = $sha.ComputeHash($stream)
-      return ([System.BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
-    } finally {
-      $stream.Dispose()
+
+    let source_hash = sha256_file_sync(source)?;
+    if !source_hash.eq_ignore_ascii_case(expected_sha256) {
+        return Err(anyhow!("待更新文件 SHA-256 校验失败"));
     }
-  } finally {
-    $sha.Dispose()
-  }
-}
-$targetPid = [int]$env:GALLERY_UPDATE_PID
-$target = $env:GALLERY_UPDATE_TARGET
-$source = $env:GALLERY_UPDATE_SOURCE
-$backup = $env:GALLERY_UPDATE_BACKUP
-$workdir = $env:GALLERY_UPDATE_WORKDIR
-$expectedHash = $env:GALLERY_UPDATE_SHA256
-$replaced = $false
-try {
-  while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) {
-    Start-Sleep -Milliseconds 200
-  }
-  Start-Sleep -Milliseconds 300
-  if (-not (Test-Path -LiteralPath $target)) { throw '目标程序不存在' }
-  if (-not (Test-Path -LiteralPath $source)) { throw '待更新文件不存在' }
-  $sourceHash = Get-Sha256 $source
-  if ($sourceHash -ne $expectedHash) { throw '待更新文件 SHA-256 校验失败' }
-  if (Test-Path -LiteralPath $backup) {
-    Remove-Item -LiteralPath $backup -Force -ErrorAction Stop
-  }
-  [System.IO.File]::Replace($source, $target, $backup, $true)
-  $targetHash = Get-Sha256 $target
-  if ($targetHash -ne $expectedHash) { throw '覆盖后 SHA-256 校验失败' }
-  $replaced = $true
-  Start-Process -FilePath $target -WorkingDirectory $workdir
-} catch {
-  $restored = $false
-  if (-not $replaced -and (Test-Path -LiteralPath $backup)) {
-    try {
-      Copy-Item -LiteralPath $backup -Destination $target -Force
-      $restored = $true
-    } catch {
-      $restored = $false
+
+    if backup.exists() {
+        std::fs::remove_file(&backup).with_context(|| {
+            format!("无法清理旧版备份：{}", backup.display())
+        })?;
     }
-  }
-  if ($restored) {
-    try {
-      Start-Process -FilePath $target -WorkingDirectory $workdir
-    } catch {}
-  }
-  $message = "更新失败：$($_.Exception.Message)`r`n源文件：$source`r`n目标：$target`r`n备份：$backup`r`n已恢复备份：$restored"
-  Set-Content -LiteralPath (Join-Path $workdir 'update-error.log') -Value $message -Encoding utf8
-} finally {
-  Remove-Item -LiteralPath $source -Force -ErrorAction SilentlyContinue
-}
-"#;
-    let mut command = Command::new(powershell_path());
-    command
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            script,
-        ])
-        .env("GALLERY_UPDATE_PID", std::process::id().to_string())
-        .env("GALLERY_UPDATE_SOURCE", source)
-        .env("GALLERY_UPDATE_TARGET", target)
-        .env("GALLERY_UPDATE_BACKUP", &backup)
-        .env("GALLERY_UPDATE_SHA256", expected_sha256)
-        .env("GALLERY_UPDATE_WORKDIR", workdir)
+
+    // Windows 允许重命名正在运行的可执行文件。先让出原路径，再把已经
+    // 校验过的新文件放到目标位置，整个过程不依赖 cmd.exe 或 PowerShell。
+    std::fs::rename(target, &backup)
+        .with_context(|| format!("无法备份旧版程序：{}", target.display()))?;
+
+    if let Err(err) = std::fs::rename(source, target) {
+        let _ = std::fs::rename(&backup, target);
+        return Err(anyhow!("写入新版程序失败：{err}"));
+    }
+
+    let installed_hash = match sha256_file_sync(target) {
+        Ok(hash) => hash,
+        Err(err) => {
+            restore_update(target, &backup);
+            return Err(err.context("覆盖后读取新版程序失败"));
+        }
+    };
+    if !installed_hash.eq_ignore_ascii_case(expected_sha256) {
+        restore_update(target, &backup);
+        return Err(anyhow!("覆盖后 SHA-256 校验失败"));
+    }
+
+    // 新版进程会先等待旧进程退出，再初始化 Tauri 的单实例检查，
+    // 避免旧进程尚未退出时新进程被单实例逻辑直接结束。
+    let spawned = Command::new(target)
+        .arg("--wait-pid")
+        .arg(std::process::id().to_string())
+        .current_dir(&workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    command.spawn().context("无法启动 PowerShell 更新进程")?;
+        .spawn();
+
+    if let Err(err) = spawned {
+        restore_update(target, &backup);
+        return Err(anyhow!("启动新版程序失败：{err}"));
+    }
+
     Ok(())
 }
 
+#[cfg(windows)]
+fn restore_update(target: &Path, backup: &Path) {
+    let _ = std::fs::remove_file(target);
+    let _ = std::fs::rename(backup, target);
+}
+
+#[cfg(windows)]
+fn sha256_file_sync(path: &Path) -> Result<String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("打开文件失败：{}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .with_context(|| format!("读取文件失败：{}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 #[cfg(not(windows))]
-fn spawn_replacer(_target: &Path, _source: &Path, _expected_sha256: &str) -> Result<()> {
+fn install_update(_target: &Path, _source: &Path, _expected_sha256: &str) -> Result<()> {
     Err(anyhow!("自动更新目前仅支持 Windows"))
 }
 

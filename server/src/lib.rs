@@ -385,11 +385,39 @@ pub fn local_url_for(host: &str, port: u16) -> String {
 pub fn open_in_browser(url: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x08000000)
-            .spawn();
+        use std::ffi::{OsStr, c_void};
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut c_void,
+                operation: *const u16,
+                file: *const u16,
+                parameters: *const u16,
+                directory: *const u16,
+                show: i32,
+            ) -> *mut c_void;
+        }
+
+        let wide = |value: &str| -> Vec<u16> {
+            OsStr::new(value)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let operation = wide("open");
+        let file = wide(url);
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            );
+        }
     }
     #[cfg(not(windows))]
     {

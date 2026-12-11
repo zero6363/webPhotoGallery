@@ -46,7 +46,56 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+fn wait_for_previous_update() {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--wait-pid" {
+            if let Some(pid) = args.next().and_then(|value| value.parse::<u32>().ok()) {
+                wait_for_pid(pid, Duration::from_secs(20));
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_pid(pid: u32, timeout: Duration) {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(
+            desired_access: u32,
+            inherit_handle: i32,
+            process_id: u32,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let milliseconds = timeout.as_millis().min(u32::MAX as u128) as u32;
+
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            // 拿不到旧进程句柄时，留出一段固定缓冲，避免抢在旧进程退出前
+            // 初始化单实例检查。
+            std::thread::sleep(Duration::from_secs(2));
+            return;
+        }
+        WaitForSingleObject(handle, milliseconds);
+        CloseHandle(handle);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_pid(_pid: u32, _timeout: Duration) {}
+
 fn main() {
+    // 自更新替换完成后，旧进程还会短暂存活；先等它退出再初始化
+    // Tauri，避免单实例插件把刚启动的新版进程直接结束。
+    wait_for_previous_update();
     let base = resolve_base_dir();
 
     tauri::Builder::default()
