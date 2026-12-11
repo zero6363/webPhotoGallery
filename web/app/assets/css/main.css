@@ -5659,6 +5659,13 @@ html.light .reader-cache-clear {
   transition: opacity 160ms ease;
 }
 
+/* 关闭动画期间即使浏览器没有触发 transitionend，也不能让透明遮罩继续拦截点击 */
+.confirm-leave-active {
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity 160ms ease, visibility 0s linear 160ms;
+}
+
 .confirm-enter-active .confirm-card,
 .confirm-leave-active .confirm-card {
   transition: transform 160ms ease;

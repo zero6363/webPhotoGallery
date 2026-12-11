@@ -71,39 +71,37 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
 
 <template>
   <Teleport to="body">
-    <Transition name="confirm">
-      <div v-if="open" class="confirm-root" @click.self="cancel">
-        <div
-          ref="cardRef"
-          class="confirm-card"
-          role="alertdialog"
-          aria-modal="true"
-          :aria-label="title"
-          :aria-labelledby="titleId"
-          :aria-describedby="messageId"
-          tabindex="-1"
-        >
-          <div class="confirm-icon" :class="{ 'is-danger': danger }">
-            <UIcon :name="danger ? 'i-lucide-triangle-alert' : 'i-lucide-circle-help'" />
-          </div>
-          <h2 :id="titleId">{{ title }}</h2>
-          <p :id="messageId">{{ message }}</p>
-          <div class="confirm-actions">
-            <button ref="cancelButton" type="button" class="ghost-btn" :disabled="busy" @click="cancel">{{ cancelLabel }}</button>
-            <button
-              ref="confirmButton"
-              type="button"
-              class="confirm-primary"
-              :class="{ 'is-danger': danger }"
-              :disabled="busy"
-              @click="emit('confirm')"
-            >
-              <UIcon v-if="busy" name="i-lucide-loader-circle" class="animate-spin" />
-              {{ busy ? '处理中…' : confirmLabel }}
-            </button>
-          </div>
+    <div v-if="open" class="confirm-root" @click.self="cancel">
+      <div
+        ref="cardRef"
+        class="confirm-card"
+        role="alertdialog"
+        aria-modal="true"
+        :aria-label="title"
+        :aria-labelledby="titleId"
+        :aria-describedby="messageId"
+        tabindex="-1"
+      >
+        <div class="confirm-icon" :class="{ 'is-danger': danger }">
+          <UIcon :name="danger ? 'i-lucide-triangle-alert' : 'i-lucide-circle-help'" />
+        </div>
+        <h2 :id="titleId">{{ title }}</h2>
+        <p :id="messageId">{{ message }}</p>
+        <div class="confirm-actions">
+          <button ref="cancelButton" type="button" class="ghost-btn" :disabled="busy" @click="cancel">{{ cancelLabel }}</button>
+          <button
+            ref="confirmButton"
+            type="button"
+            class="confirm-primary"
+            :class="{ 'is-danger': danger }"
+            :disabled="busy"
+            @click="emit('confirm')"
+          >
+            <UIcon v-if="busy" name="i-lucide-loader-circle" class="animate-spin" />
+            {{ busy ? '处理中…' : confirmLabel }}
+          </button>
         </div>
       </div>
-    </Transition>
+    </div>
   </Teleport>
 </template>

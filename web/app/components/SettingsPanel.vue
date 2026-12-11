@@ -235,6 +235,16 @@ const passwordStatePending = computed(
     (!!settings.value?.password_required && !passwordEnabled.value) ||
     (!settings.value?.password_required && passwordEnabled.value)
 )
+interface DbInfo {
+  file_bytes: number
+  file_mb: number
+  free_bytes: number
+  free_mb: number
+  page_size: number
+  page_count: number
+  freelist_count: number
+  media_count: number
+}
 interface CacheInfo {
   thumb_bytes: number
   thumb_mb: number
@@ -244,6 +254,7 @@ interface CacheInfo {
   archive_mb: number
   known: boolean
   measured_at: string | null
+  db: DbInfo | null
 }
 
 const testing = ref(false)
@@ -256,12 +267,15 @@ const cache = ref<CacheInfo>({
   archive_bytes: 0,
   archive_mb: 0,
   known: false,
-  measured_at: null
+  measured_at: null,
+  db: null
 })
 // 点击清理时才统计，确认弹窗展示预计释放空间。
 const measuringImages = ref(false)
 const measuringArchive = ref(false)
 const measuringOrphans = ref(false)
+const optimizingDb = ref(false)
+const confirmOptimizeDbOpen = ref(false)
 const imageMeasureMb = ref(0)
 const archiveMeasureMb = ref(0)
 const orphanMeasure = ref({ total_mb: 0, thumb_mb: 0, archive_mb: 0, media: 0, archives: 0 })
@@ -1351,6 +1365,54 @@ const orphanCacheMessage = computed(
     `只删除数据库中源文件已不存在的图片/视频缩略图、压缩包解压缓存和封面；本次预计释放 ${formatMb(orphanMeasure.value.total_mb)} MB（缩略图 ${formatMb(orphanMeasure.value.thumb_mb)} MB，压缩包 ${formatMb(orphanMeasure.value.archive_mb)} MB，涉及 ${orphanMeasure.value.media} 条媒体记录、${orphanMeasure.value.archives} 个压缩包）。源文件还在的缓存不会被删除，索引记录也不会被删除。`
 )
 
+const dbOptimizeMessage = computed(() => {
+  const db = cache.value.db
+  if (!db) {
+    return '将重建数据库文件并整理索引，不会删除照片、索引记录或缓存；优化期间图库会短暂无响应，并需要约等于当前数据库大小的临时磁盘空间。'
+  }
+  if (db.free_mb < 0.1) {
+    return `当前数据库 ${formatMb(db.file_mb)} MB，没有明显可回收的空闲页。优化仍会重建文件并更新查询统计，不会删除照片、索引记录或缓存；优化期间图库会短暂无响应，并需要约 ${formatMb(db.file_mb)} MB 临时磁盘空间。`
+  }
+  return `当前数据库 ${formatMb(db.file_mb)} MB，其中约 ${formatMb(db.free_mb)} MB 是删除记录后留下的空闲页。优化会重建数据库文件并整理索引，预计释放约 ${formatMb(db.free_mb)} MB；不会删除照片、索引记录或缓存。优化期间图库会短暂无响应，并需要约 ${formatMb(db.file_mb)} MB 临时磁盘空间。`
+})
+
+function ensureDbCanOptimize() {
+  if (!scanBusy.value) return true
+  error.value = '扫描正在进行，请等扫描结束后再优化数据库'
+  message.value = ''
+  return false
+}
+
+async function requestOptimizeDb() {
+  if (!ensureDbCanOptimize() || optimizingDb.value) return
+  await loadCache()
+  confirmOptimizeDbOpen.value = true
+}
+
+async function confirmOptimizeDb() {
+  if (!ensureDbCanOptimize()) {
+    confirmOptimizeDbOpen.value = false
+    return
+  }
+  optimizingDb.value = true
+  error.value = ''
+  try {
+    const result = await api<{
+      before_mb: number
+      after_mb: number
+      freed_mb: number
+      duration_ms: number
+    }>('/api/db/optimize', { method: 'POST' })
+    await loadCache()
+    message.value = `数据库已优化：${formatMb(result.before_mb)} MB → ${formatMb(result.after_mb)} MB，释放 ${formatMb(result.freed_mb)} MB（耗时 ${result.duration_ms} ms）`
+    confirmOptimizeDbOpen.value = false
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '优化数据库失败'
+  } finally {
+    optimizingDb.value = false
+  }
+}
+
 async function requestClearImageCache() {
   if (!ensureCacheCanClear() || measuringImages.value) return
   measuringImages.value = true
@@ -2208,6 +2270,19 @@ onBeforeUnmount(() => {
               {{ measuringArchive ? '正在统计…' : '清空压缩包缓存' }}
             </button>
           </div>
+          <div class="settings-row">
+            <div class="settings-label">
+              <strong>数据库</strong>
+              <span v-if="cache.db">
+                当前 {{ formatMb(cache.db.file_mb) }} MB<template v-if="cache.db.free_mb >= 0.1">，其中 {{ formatMb(cache.db.free_mb) }} MB 是可回收的空闲页</template><template v-else>，暂无可回收的空闲页</template>；共 {{ cache.db.media_count }} 条媒体索引。
+              </span>
+              <span v-else>SQLite 删除记录后不会自动缩小文件，定期优化可回收空间。</span>
+            </div>
+            <button type="button" class="ghost-btn" :disabled="optimizingDb || scanBusy" @click="requestOptimizeDb">
+              <UIcon :name="optimizingDb ? 'i-lucide-loader-circle' : 'i-lucide-database'" :class="{ 'animate-spin': optimizingDb }" />
+              {{ optimizingDb ? '正在优化…' : '优化数据库' }}
+            </button>
+          </div>
         </div>
       </section>
 
@@ -2452,6 +2527,16 @@ onBeforeUnmount(() => {
         :busy="clearingArchive"
         @cancel="confirmArchiveCacheOpen = false"
         @confirm="confirmClearArchiveCache"
+      />
+
+      <ConfirmDialog
+        :open="confirmOptimizeDbOpen"
+        title="优化数据库？"
+        :message="dbOptimizeMessage"
+        confirm-label="开始优化"
+        :busy="optimizingDb"
+        @cancel="confirmOptimizeDbOpen = false"
+        @confirm="confirmOptimizeDb"
       />
 
       <UpdateDialog

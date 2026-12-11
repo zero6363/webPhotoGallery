@@ -152,6 +152,9 @@ pub struct AppState {
     pub archive_cache_queue: Arc<Mutex<VecDeque<i64>>>,
     pub archive_cache_worker_running: Arc<AtomicBool>,
     pub thumb_locks: Arc<Mutex<HashSet<String>>>,
+    /// 同时只允许少量缩略图生成任务，避免一次滚动几十张图同时解码、
+    /// 在机械盘上形成大量随机读。
+    pub thumb_gate: Arc<tokio::sync::Semaphore>,
     pub ffmpeg: Arc<RwLock<Option<PathBuf>>>,
     /// ffmpeg 版本号只在启动、保存配置或手动测试时读取一次；
     /// 读取设置页只返回这里的缓存值，避免每次请求都启动子进程。
@@ -189,6 +192,7 @@ impl AppState {
             archive_cache_queue: Arc::new(Mutex::new(VecDeque::new())),
             archive_cache_worker_running: Arc::new(AtomicBool::new(false)),
             thumb_locks: Arc::new(Mutex::new(HashSet::new())),
+            thumb_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
             ffmpeg_version: Arc::new(RwLock::new(ffmpeg_version)),
             migrate: Arc::new(Mutex::new(Default::default())),

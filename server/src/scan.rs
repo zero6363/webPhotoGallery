@@ -276,7 +276,7 @@ fn generate_scan_thumb(state: &AppState, path: &Path, kind: &str) {
             name
         );
     });
-    match crate::thumbs::ensure_thumb(state, &item, "grid") {
+    match crate::thumbs::ensure_thumb(state, &item, "grid", None) {
         Ok(_) => {
             state.set_scan_status(|s| {
                 s.thumb_done += 1;

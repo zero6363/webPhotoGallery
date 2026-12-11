@@ -176,7 +176,9 @@ export function useGallery() {
               ? timelineWindowTo.value
               : undefined,
           offset,
-          limit
+          limit,
+          // 只有第一页需要精确总数；后续翻页用 limit+1 判断 has_more。
+          count: offset === 0 ? 1 : 0
         }
       })
   })
@@ -346,10 +348,11 @@ export function useGallery() {
     )
   }
 
-  function thumbUrl(item: PhotoItem) {
+  function thumbUrl(item: PhotoItem, width?: number) {
     // thumb_key 只跟随源文件变化；把渲染参数版本一起放进 URL，改宽度/质量后
     // 浏览器会把它当成新资源，不会继续命中一年期的 immutable 旧图缓存。
-    return `/api/media/${item.id}/thumb?v=${encodeURIComponent(`${item.thumb_key}-${thumbRenderVersion()}`)}`
+    const size = width ? `&w=${Math.round(width)}` : ''
+    return `/api/media/${item.id}/thumb?v=${encodeURIComponent(`${item.thumb_key}-${thumbRenderVersion()}`)}${size}`
   }
 
   function previewUrl(item: PhotoItem) {
@@ -357,7 +360,11 @@ export function useGallery() {
   }
 
   function fileUrl(item: PhotoItem, download = false) {
-    return `/api/media/${item.id}/file${download ? '?dl=1' : ''}`
+    // 原图 URL 带 thumb_key 版本：源文件变化后 URL 变化，浏览器可以安全地
+    // 长时间缓存，重复浏览同一张图不再反复读机械盘；下载仍走 no-store。
+    const version = item.thumb_key ? `v=${encodeURIComponent(item.thumb_key)}` : ''
+    const query = [version, download ? 'dl=1' : ''].filter(Boolean).join('&')
+    return `/api/media/${item.id}/file${query ? `?${query}` : ''}`
   }
 
   return {

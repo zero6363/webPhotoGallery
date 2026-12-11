@@ -10,6 +10,16 @@ pub struct Db {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DbStats {
+    pub file_bytes: u64,
+    pub free_bytes: u64,
+    pub page_size: i64,
+    pub page_count: i64,
+    pub freelist_count: i64,
+    pub media_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct MediaItem {
     pub id: i64,
     pub name: String,
@@ -294,6 +304,25 @@ impl Db {
             "CREATE INDEX IF NOT EXISTS idx_media_source ON media(source)",
             [],
         )?;
+        // 列表默认按修改时间排序，并同时过滤 source/missing。
+        // 没有这几条复合索引时，SQLite 每翻一页都要把整个库取出来做临时排序，
+        // 大图库在机械盘上会表现为翻页越来越慢、持续随机读。
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_media_source_mtime
+                ON media(source, missing, mtime, id);
+            CREATE INDEX IF NOT EXISTS idx_media_source_created
+                ON media(source, missing, created_at, id);
+            CREATE INDEX IF NOT EXISTS idx_media_source_name
+                ON media(source, missing, name COLLATE NOCASE, id);
+            CREATE INDEX IF NOT EXISTS idx_media_source_size
+                ON media(source, missing, size, id);
+            CREATE INDEX IF NOT EXISTS idx_media_source_folder_mtime
+                ON media(source, missing, folder, mtime, id);
+            CREATE INDEX IF NOT EXISTS idx_collection_items_item
+                ON collection_items(item_key);
+            "#,
+        )?;
 
         conn.execute(
             "INSERT INTO meta(key, value) VALUES('schema_version', '1')
@@ -305,6 +334,8 @@ impl Db {
              VALUES('收藏', 'favorite', datetime('now','localtime'))",
             [],
         )?;
+        // 让刚创建的复合索引尽快有统计信息；PRAGMA optimize 只在需要时分析。
+        let _ = conn.execute_batch("PRAGMA optimize;");
         Ok(())
     }
 
@@ -318,6 +349,36 @@ impl Db {
 
     pub fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap()
+    }
+
+    /// 数据库文件与空闲页统计，用于设置页展示可回收空间。
+    pub fn stats(&self, path: &Path) -> Result<DbStats> {
+        let conn = self.conn.lock().unwrap();
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        let media_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))?;
+        let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let free_bytes = page_size.max(0) as u64 * freelist_count.max(0) as u64;
+        Ok(DbStats {
+            file_bytes,
+            free_bytes,
+            page_size,
+            page_count,
+            freelist_count,
+            media_count,
+        })
+    }
+
+    /// SQLite 删除记录后只会复用空闲页，不会缩小文件；
+    /// VACUUM 重建数据库并回收这些页，ANALYZE 让新索引的统计信息生效。
+    pub fn optimize(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")?;
+        // 有读者时 checkpoint 可能返回 busy；优化本身已经完成，失败不影响结果。
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {

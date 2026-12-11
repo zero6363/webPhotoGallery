@@ -1,5 +1,5 @@
 <script setup lang="ts">
-const props = defineProps<{ item: PhotoItem }>()
+const props = defineProps<{ item: PhotoItem; priority?: boolean }>()
 const emit = defineEmits<{ open: []; ratio: [ratio: number] }>()
 
 const gallery = useGallery()
@@ -38,14 +38,28 @@ const showFolder = computed(() => cardDisplay.value.folder)
 
 // 视频仍使用缩略图；图片在“原图模式”下直接请求原文件，
 // 由原生 loading="lazy" 只加载视口附近的图片。
+const usingThumbnail = computed(
+  () => !(props.item.kind === 'image' && gallery.clientConfig.value.gallery_image_mode === 'original')
+)
+const thumbWidths = computed(() => {
+  const max = Math.max(64, Math.round(Number(gallery.clientConfig.value.thumb_size) || 1024))
+  const widths = [320, 640, 1024].filter((width) => width < max)
+  widths.push(max)
+  return [...new Set(widths)].sort((a, b) => a - b)
+})
+const preferredThumbWidth = computed(() => {
+  const widths = thumbWidths.value
+  return widths.includes(640) ? 640 : widths[widths.length - 1] || 640
+})
 const imageSrc = computed(() => {
-  if (
-    props.item.kind === 'image' &&
-    gallery.clientConfig.value.gallery_image_mode === 'original'
-  ) {
-    return gallery.fileUrl(props.item)
-  }
-  return gallery.thumbUrl(props.item)
+  if (!usingThumbnail.value) return gallery.fileUrl(props.item)
+  return gallery.thumbUrl(props.item, preferredThumbWidth.value)
+})
+const imageSrcset = computed(() => {
+  if (!usingThumbnail.value) return undefined
+  return thumbWidths.value
+    .map((width) => `${gallery.thumbUrl(props.item, width)} ${width}w`)
+    .join(', ')
 })
 
 // 拍摄时间已下线，卡片统一显示文件修改时间。
@@ -77,8 +91,11 @@ const hasInfo = computed(() => showName.value || Boolean(meta.value))
       <img
         v-if="!failed"
         :src="imageSrc"
+        :srcset="imageSrcset"
+        sizes="(max-width: 640px) 50vw, (max-width: 1024px) 25vw, 20vw"
         :alt="item.name"
-        loading="lazy"
+        :loading="priority ? 'eager' : 'lazy'"
+        :fetchpriority="priority ? 'high' : 'low'"
         decoding="async"
         class="photo-img"
         :class="{ 'is-loaded': loaded }"

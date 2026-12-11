@@ -24,6 +24,7 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -95,6 +96,8 @@ struct PhotosQuery {
     dir: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
+    /// 1=返回精确 total；0=不 count，total 返回 -1。翻页时只需要 has_more。
+    count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -145,6 +148,14 @@ struct LoginPayload {
 #[derive(Debug, Deserialize, Default)]
 struct FileQuery {
     dl: Option<i32>,
+    /// 源文件版本；有值时说明 URL 已版本化，可安全长缓存。
+    v: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ThumbQuery {
+    /// 网格图请求宽度；缺省使用配置里的 thumb_size。
+    w: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -361,6 +372,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/cache", get(cache_info))
         .route("/api/cache/measure", post(cache_measure))
         .route("/api/cache/clear", post(cache_clear))
+        .route("/api/db/optimize", post(db_optimize))
         .route("/api/app/open-browser", post(open_browser))
         .route("/api/app/restart", post(restart_client))
         .layer(middleware::from_fn_with_state(
@@ -801,7 +813,9 @@ fn is_timeline_query(q: &PhotosQuery) -> bool {
 
 fn photo_order(q: &PhotosQuery) -> String {
     if is_timeline_query(q) {
-        return format!("{} DESC, id DESC", timeline_timestamp_expr());
+        // 本地时间格式是 mtime 的单调变换，直接按原始 mtime 排序即可，
+        // 这样能命中 idx_media_source_mtime，不必每页建临时 B-Tree。
+        return "mtime DESC, id DESC".into();
     }
     let dir = if q.dir.as_deref() == Some("asc") {
         "ASC"
@@ -816,7 +830,7 @@ fn photo_order(q: &PhotosQuery) -> String {
         "taken_at" => "mtime",
         _ => "mtime",
     };
-    format!("{} {}, id DESC", col, dir)
+    format!("{} {}, id {}", col, dir, dir)
 }
 
 async fn photos(
@@ -826,14 +840,38 @@ async fn photos(
     let cfg = state.config();
     let limit = q.limit.unwrap_or(cfg.page_size as i64).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
-    let (where_sql, params) = photo_where(&q);
-    let order = photo_order(&q);
+    let want_count = q.count.unwrap_or(1) != 0;
+    // SQLite 查询是同步阻塞的：放进 blocking 池，避免 count/深 offset 卡住
+    // 同一 runtime 上的缩略图、配置和扫描状态请求。
+    let data = tokio::task::spawn_blocking(move || {
+        photos_blocking(&state, &q, limit, offset, want_count)
+    })
+    .await
+    .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(data))
+}
+
+fn photos_blocking(
+    state: &AppState,
+    q: &PhotosQuery,
+    limit: i64,
+    offset: i64,
+    want_count: bool,
+) -> ApiResult<JsonValue> {
+    let (where_sql, params) = photo_where(q);
+    let order = photo_order(q);
     let conn = state.db.conn();
-    let total: i64 = conn.query_row(
-        &format!("SELECT COUNT(*) FROM media WHERE {}", where_sql),
-        params_from_iter(params.clone()),
-        |r| r.get(0),
-    )?;
+    let total: i64 = if want_count {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM media WHERE {}", where_sql),
+            params_from_iter(params.clone()),
+            |r| r.get(0),
+        )?
+    } else {
+        -1
+    };
+    // 多取一条只用于判断 has_more，避免每次翻页都执行 COUNT(*)。
+    let fetch_limit = limit.saturating_add(1);
     let sql = format!(
         "SELECT id, name, folder, kind, is_live, width, height, size, mtime, created_at, duration, COALESCE(thumb_key,''),
                 (media.source = 'favorite' OR EXISTS (SELECT 1 FROM collection_items ci
@@ -844,7 +882,7 @@ async fn photos(
         where_sql, order
     );
     let mut all = params;
-    all.push(SqlValue::Integer(limit));
+    all.push(SqlValue::Integer(fetch_limit));
     all.push(SqlValue::Integer(offset));
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(all), |r| {
@@ -865,15 +903,21 @@ async fn photos(
             is_favorite: r.get::<_, i64>(12)? != 0,
         })
     })?;
-    let items: Vec<MediaItem> = rows.collect::<Result<Vec<_>, _>>()?;
-    let has_more = offset + (items.len() as i64) < total;
-    Ok(Json(json!({
+    let mut items: Vec<MediaItem> = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut has_more = items.len() as i64 > limit;
+    if has_more {
+        items.truncate(limit as usize);
+    }
+    if want_count {
+        has_more = has_more || offset + (items.len() as i64) < total;
+    }
+    Ok(json!({
         "items": items,
         "total": total,
         "offset": offset,
         "limit": limit,
         "has_more": has_more,
-    })))
+    }))
 }
 
 async fn timeline_buckets(
@@ -940,6 +984,13 @@ async fn tree(
     State(state): State<AppState>,
     Query(q): Query<TreeQuery>,
 ) -> ApiResult<Json<JsonValue>> {
+    let data = tokio::task::spawn_blocking(move || tree_blocking(&state, &q))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(data))
+}
+
+fn tree_blocking(state: &AppState, q: &TreeQuery) -> ApiResult<JsonValue> {
     let cfg = state.config();
     let roots: Vec<String> = cfg.scan_roots.clone();
     let (folders, total) = if q.library.as_deref() == Some("archives") {
@@ -977,7 +1028,7 @@ async fn tree(
         (folders, total)
     };
     let tree = build_tree(folders, &roots);
-    Ok(Json(json!({ "tree": tree, "total": total })))
+    Ok(json!({ "tree": tree, "total": total }))
 }
 
 fn build_tree(folders: Vec<(String, i64)>, roots: &[String]) -> Vec<TreeNode> {
@@ -1842,6 +1893,21 @@ fn ensure_cache_idle(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn ensure_db_idle(state: &AppState) -> Result<(), ApiError> {
+    let busy = state
+        .scan
+        .lock()
+        .map(|status| status.running || status.queued > 0)
+        .unwrap_or(true);
+    if busy {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "扫描正在进行，请等扫描结束后再优化数据库",
+        ));
+    }
+    Ok(())
+}
+
 async fn archive_cache_drop(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
@@ -1921,9 +1987,11 @@ async fn archive_cache_clear(State(state): State<AppState>) -> ApiResult<Json<Js
 async fn media_thumb(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
+    Query(q): Query<ThumbQuery>,
     headers: HeaderMap,
 ) -> Response {
-    serve_thumb(state, id, false, headers).await
+    let width = q.w.map(|value| value.clamp(64, 2048));
+    serve_thumb(state, id, false, width, headers).await
 }
 
 async fn media_preview(
@@ -1931,7 +1999,7 @@ async fn media_preview(
     AxumPath(id): AxumPath<i64>,
     headers: HeaderMap,
 ) -> Response {
-    serve_thumb(state, id, true, headers).await
+    serve_thumb(state, id, true, None, headers).await
 }
 
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
@@ -1987,16 +2055,31 @@ fn resolve_media_path(state: &AppState, path: &str) -> PathBuf {
     direct
 }
 
-async fn serve_thumb(state: AppState, id: i64, preview: bool, headers: HeaderMap) -> Response {
+async fn serve_thumb(
+    state: AppState,
+    id: i64,
+    preview: bool,
+    width: Option<u32>,
+    headers: HeaderMap,
+) -> Response {
     let Some(item) = state.db.media_by_id(id) else {
         return (StatusCode::NOT_FOUND, "媒体不存在").into_response();
     };
-    let kind = if preview { "preview" } else { "grid" };
+    let base_kind = if preview { "preview" } else { "grid" };
+    // URL 参数可能被手改或来自旧前端；限制在合理范围，避免用超大尺寸
+    // 触发原图解码和磁盘写入。
+    let width = width.map(|value| value.clamp(64, 4096));
+    let kind = match width {
+        Some(value) => format!("{base_kind}-{value}"),
+        None => base_kind.to_string(),
+    };
     // 缓存键只包含源文件信息；渲染参数必须单独进入 ETag，否则改了缩略图
     // 宽度/预览宽度/JPEG 质量后，浏览器会继续用旧 ETag 命中旧图。
     let render_spec = thumbs::render_spec(&state.config());
     let etag = format!("\"{}-{}-{}\"", item.thumb_key, kind, render_spec);
-    let cache_control = HeaderValue::from_static("private, no-cache");
+    // 前端 URL 已带 thumb_key + render_spec；内容变化一定会换 URL，
+    // 因此可以 immutable 长缓存，避免每次滚动都发条件请求。
+    let cache_control = HeaderValue::from_static("private, max-age=31536000, immutable");
     let etag_value = HeaderValue::from_str(&etag).ok();
 
     if etag_matches(&headers, &etag) {
@@ -2014,7 +2097,17 @@ async fn serve_thumb(state: AppState, id: i64, preview: bool, headers: HeaderMap
     let st = state.clone();
     let mut item2 = item.clone();
     item2.path = util::path_string(&resolve_media_path(&state, &item.path));
-    let result = tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, kind)).await;
+    // 缩略图生成是 CPU + 磁盘密集操作；限制同时在跑的数量，避免首屏
+    // 几十张图一起解码把机械盘打到持续随机读。
+    let _permit = match state.thumb_gate.acquire().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "缩略图队列不可用").into_response();
+        }
+    };
+    let result =
+        tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, base_kind, width))
+            .await;
     let path = match result {
         Ok(Ok(path)) => path,
         Ok(Err(err)) => {
@@ -2061,11 +2154,19 @@ async fn media_file(
         .await
         .expect("ServeFile 不会失败");
     let mut response = resp.map(Body::new);
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=3600"),
-    );
-    if q.dl.unwrap_or(0) == 1 {
+    let download = q.dl.unwrap_or(0) == 1;
+    let cache_control = if download {
+        HeaderValue::from_static("private, no-store")
+    } else if q.v.as_deref().is_some_and(|value| !value.is_empty()) {
+        // 前端把 thumb_key 放进 URL；源文件变化时 URL 会变，可安全长缓存。
+        HeaderValue::from_static("private, max-age=604800, immutable")
+    } else {
+        HeaderValue::from_static("private, max-age=3600")
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, cache_control);
+    if download {
         if let Ok(value) = HeaderValue::from_str(&util::content_disposition(&item.name)) {
             response
                 .headers_mut()
@@ -3108,12 +3209,69 @@ fn cache_info_json(state: &AppState) -> JsonValue {
         // 只有统计过一次才展示数字，避免把“未统计”误显示成 0 MB。
         "known": measured_at.is_some(),
         "measured_at": measured_at,
+        "db": db_stats_json(state),
     })
+}
+
+fn db_stats_json(state: &AppState) -> JsonValue {
+    match state.db.stats(&state.base.join("gallery.db")) {
+        Ok(stats) => json!({
+            "file_bytes": stats.file_bytes,
+            "file_mb": mb(stats.file_bytes),
+            "free_bytes": stats.free_bytes,
+            "free_mb": mb(stats.free_bytes),
+            "page_size": stats.page_size,
+            "page_count": stats.page_count,
+            "freelist_count": stats.freelist_count,
+            "media_count": stats.media_count,
+        }),
+        Err(_) => JsonValue::Null,
+    }
 }
 
 async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
     // 只返回上次统计结果，不在每次打开设置页时遍历缓存目录。
     Json(cache_info_json(&state))
+}
+
+async fn db_optimize(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    ensure_db_idle(&state)?;
+    let path = state.base.join("gallery.db");
+    let before = state.db.stats(&path).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取数据库信息失败: {e}"),
+        )
+    })?;
+    let started = Instant::now();
+    let st = state.clone();
+    tokio::task::spawn_blocking(move || st.db.optimize())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("优化数据库失败: {e}"),
+            )
+        })?;
+    let after = state.db.stats(&path).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("读取数据库信息失败: {e}"),
+        )
+    })?;
+    let freed = before.file_bytes.saturating_sub(after.file_bytes);
+    Ok(Json(json!({
+        "ok": true,
+        "before_bytes": before.file_bytes,
+        "before_mb": mb(before.file_bytes),
+        "after_bytes": after.file_bytes,
+        "after_mb": mb(after.file_bytes),
+        "freed_bytes": freed,
+        "freed_mb": mb(freed),
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "db": db_stats_json(&state),
+    })))
 }
 
 #[derive(Deserialize)]

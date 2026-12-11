@@ -120,25 +120,35 @@ pub fn mark_cache_current(cfg: &crate::config::Config, base: &Path) -> std::io::
     write_cache_render_spec(&cfg.thumb_root(base), &render_spec(cfg))
 }
 
-pub fn ensure_thumb(state: &AppState, item: &MediaFull, kind: &str) -> Result<PathBuf> {
-    let size = {
+pub fn ensure_thumb(
+    state: &AppState,
+    item: &MediaFull,
+    kind: &str,
+    width: Option<u32>,
+) -> Result<PathBuf> {
+    let size = width.unwrap_or_else(|| {
         let cfg = state.config();
         if kind == "preview" {
             cfg.preview_size
         } else {
             cfg.thumb_size
         }
-    };
+    });
     let key = if item.thumb_key.is_empty() {
         crate::media::thumb_key(&item.path, item.size, item.mtime_ns)
     } else {
         item.thumb_key.clone()
     };
-    let dest = cache_path(state, &key, kind, &item.kind);
+    let storage_kind = if width.is_some() {
+        format!("{kind}-{size}")
+    } else {
+        kind.to_string()
+    };
+    let dest = cache_path(state, &key, &storage_kind, &item.kind);
     if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
         return Ok(dest);
     }
-    let lock_key = format!("{}:{}", key, kind);
+    let lock_key = format!("{}:{}", key, storage_kind);
     loop {
         let acquired = {
             let mut locks = state.thumb_locks.lock().unwrap();

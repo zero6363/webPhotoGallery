@@ -73,7 +73,8 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
         items.value.push(...data.items)
         page.value += 1
       }
-      total.value = data.total
+      // 非首页请求可以不带 count（后端返回 -1），保留首页已知的总数。
+      if (data.total >= 0) total.value = data.total
       hasMore.value = data.has_more ?? offset + data.items.length < data.total
       options.onData?.(data, { reset })
     } finally {

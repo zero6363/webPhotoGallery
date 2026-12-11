@@ -10,8 +10,9 @@ export function useFavoriteGallery() {
   const api = useApi()
   const shared = useGallery()
   const search = useState<string>('favorites.search', () => '')
-  const sort = useState<string>('favorites.sort', () => 'mtime')
-  const dir = useState<string>('favorites.dir', () => 'desc')
+  // 收藏列表拥有独立的排序偏好，不再被设置页默认排序反复覆盖。
+  const listSort = useListSort('favorites')
+  const { sort, dir } = listSort
   const pageSize = computed(() => shared.clientConfig.value.page_size || 60)
   let configLoaded = false
 
@@ -20,12 +21,10 @@ export function useFavoriteGallery() {
     try {
       const data = await api<FavoriteConfig>('/api/config')
       if (data.page_size > 0) shared.clientConfig.value.page_size = data.page_size
-      if (data.sort_key && ['mtime', 'created_at', 'name', 'size'].includes(data.sort_key)) {
-        sort.value = data.sort_key
-      }
-      if (data.sort_dir && ['asc', 'desc'].includes(data.sort_dir)) {
-        dir.value = data.sort_dir
-      }
+      const preferredSort = ['mtime', 'created_at', 'name', 'size'].includes(data.sort_key || '')
+        ? data.sort_key
+        : undefined
+      listSort.applyDefault(preferredSort, data.sort_dir)
       configLoaded = true
     } catch {
       // 后端未启动时保留默认每页数量。
@@ -46,7 +45,8 @@ export function useFavoriteGallery() {
             sort: sort.value,
             dir: dir.value,
             offset,
-            limit
+            limit,
+            count: offset === 0 ? 1 : 0
           }
         })
     })
@@ -56,13 +56,13 @@ export function useFavoriteGallery() {
   }
 
   async function setSort(next: string) {
-    sort.value = next
+    listSort.setSort(next)
     page.value = 1
     await load(true)
   }
 
   function toggleDir() {
-    dir.value = dir.value === 'asc' ? 'desc' : 'asc'
+    listSort.toggleDir()
     page.value = 1
     return load(true)
   }

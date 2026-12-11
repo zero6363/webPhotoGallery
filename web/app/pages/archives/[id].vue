@@ -12,7 +12,15 @@ const route = useRoute()
 const api = useApi()
 const gallery = useGallery()
 const { imageLayout, layoutClass } = useImageLayout()
-const { columns } = gallery
+const { columns: galleryColumns } = gallery
+// 包内条目列表使用独立列数：优先沿用压缩包列表的列数作为初始值，之后互不影响。
+const columns = useListColumns('archive.entries.columns', () => {
+  if (import.meta.client) {
+    const saved = Number(localStorage.getItem('archive.columns') || 0)
+    if (Number.isFinite(saved) && saved >= 1) return saved
+  }
+  return galleryColumns.value || 5
+})
 
 const archive = ref<ArchiveDetail | null>(null)
 const reader = useArchiveReader(() => Number(route.params.id) || archive.value?.id || 0)

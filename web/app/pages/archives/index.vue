@@ -6,7 +6,9 @@ useHead({ title: '压缩包图库 · 相屿' })
 const archives = useArchiveGallery()
 const gallery = useGallery()
 const { imageLayout } = useImageLayout()
-const { columns, pageSize } = gallery
+const { pageSize, columns: galleryColumns } = gallery
+// 压缩包列表使用自己的列数，不再改动文件夹图库的列数。
+const columns = useListColumns('archive.columns', () => galleryColumns.value || 5)
 const { folder, treeMode, search, sort, dir, items, featured, total, regularTotal, loading, hasMore, page, pageCount, loadPage, loadMore } = archives
 const maxColumns = 16
 const mainEl = ref<HTMLElement | null>(null)
@@ -249,8 +251,8 @@ async function restoreArchiveFocus() {
   )
 }
 
-function changeSort() {
-  archives.setSort(sort.value)
+function changeSort(next: string) {
+  archives.setSort(next)
 }
 
 function toggleSortDir() {

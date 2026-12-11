@@ -16,6 +16,13 @@ const { clientConfig } = useGallery()
 const gridRef = ref<HTMLElement | null>(null)
 let masonryObserver: ResizeObserver | null = null
 let masonryFrame = 0
+let masonrySignature = ''
+let masonryIds: number[] = []
+let masonryHeights: number[] = []
+let masonryRetry = 0
+let masonryRetryTimer = 0
+const ratioFrame = ref(0)
+let pendingRatios: Record<number, number> = {}
 const isJsMasonry = computed(
   () => imageLayout.value === 'masonry' && !(props.flow && Math.max(1, Math.floor(props.columns || 5)) === 1)
 )
@@ -30,10 +37,24 @@ const justifiedRatios = computed(() => {
   })
 })
 
+function flushRatios() {
+  ratioFrame.value = 0
+  if (!Object.keys(pendingRatios).length) return
+  photoRatioOverrides.value = { ...photoRatioOverrides.value, ...pendingRatios }
+  pendingRatios = {}
+}
+
 function setPhotoRatio(item: PhotoItem | undefined, ratio: number) {
   if (!item || !Number.isFinite(ratio) || ratio <= 0) return
+  const current =
+    photoRatioOverrides.value[item.id] ||
+    (item.width > 0 && item.height > 0 ? item.width / item.height : 0)
+  // 解码比例和索引比例只差一点点时没有必要重排；真正旋转/比例错误才纠正。
+  if (current > 0 && Math.abs(current - ratio) / current <= 0.01) return
   if (photoRatioOverrides.value[item.id] === ratio) return
-  photoRatioOverrides.value = { ...photoRatioOverrides.value, [item.id]: ratio }
+  pendingRatios[item.id] = ratio
+  if (ratioFrame.value || typeof window === 'undefined') return
+  ratioFrame.value = window.requestAnimationFrame(flushRatios)
 }
 
 function itemAt(index: number) {
@@ -51,6 +72,9 @@ function resetMasonryStyles() {
     card.style.left = ''
     card.style.top = ''
   })
+  masonrySignature = ''
+  masonryIds = []
+  masonryHeights = []
 }
 
 function layoutMasonry() {
@@ -61,6 +85,10 @@ function layoutMasonry() {
   const cards = [...grid.querySelectorAll<HTMLElement>(':scope > .photo-card')]
   if (!cards.length) {
     grid.style.height = ''
+    grid.classList.remove('is-masonry-ready')
+    masonrySignature = ''
+    masonryIds = []
+    masonryHeights = []
     return
   }
 
@@ -70,59 +98,99 @@ function layoutMasonry() {
   if (width <= 0) return
 
   const columnWidth = Math.max(0, (width - gap * (columnCount - 1)) / columnCount)
-  // 先统一宽度，再读取高度，避免逐张写宽造成反复布局。
-  cards.forEach((card) => {
-    const nextWidth = `${columnWidth}px`
-    if (card.style.width !== nextWidth) card.style.width = nextWidth
-  })
+  const signature = `${width}|${columnCount}|${gap}`
+  const ids = cards.map((card) => Number(card.dataset.photoId || 0))
+  // 只在尾部追加时复用已有列高，避免每翻一页都把前面的卡片重新测量一遍。
+  const canAppend =
+    signature === masonrySignature &&
+    masonryIds.length > 0 &&
+    ids.length >= masonryIds.length &&
+    masonryIds.every((id, index) => ids[index] === id)
+  const heights = canAppend
+    ? masonryHeights.slice()
+    : Array<number>(columnCount).fill(0)
+  const start = canAppend ? masonryIds.length : 0
 
-  const heights = Array<number>(columnCount).fill(0)
-  let maxHeight = 0
-  cards.forEach((card) => {
+  // 先统一设置新卡片宽度，再读高度，避免逐张写宽触发多次布局。
+  for (let index = start; index < cards.length; index += 1) {
+    const card = cards[index]
+    if (!card) continue
+    card.style.width = `${columnWidth}px`
+  }
+
+  let maxHeight = canAppend
+    ? Math.max(0, ...heights)
+    : 0
+  for (let index = start; index < cards.length; index += 1) {
+    const card = cards[index]
+    if (!card) continue
     let column = 0
     for (let i = 1; i < columnCount; i += 1) {
       if (heights[i] < heights[column]) column = i
     }
     const height = card.getBoundingClientRect().height
-    const left = column * (columnWidth + gap)
-    const top = heights[column]
-    const nextLeft = `${left}px`
-    const nextTop = `${top}px`
+    const nextLeft = `${column * (columnWidth + gap)}px`
+    const nextTop = `${heights[column]}px`
     if (card.style.left !== nextLeft) card.style.left = nextLeft
     if (card.style.top !== nextTop) card.style.top = nextTop
-    heights[column] = top + height + gap
+    heights[column] = heights[column] + height + gap
     if (heights[column] > maxHeight) maxHeight = heights[column]
-  })
+  }
 
   const nextHeight = `${Math.max(0, maxHeight - gap)}px`
   if (grid.style.height !== nextHeight) grid.style.height = nextHeight
   grid.classList.add('is-masonry-ready')
+  masonrySignature = signature
+  masonryIds = ids
+  masonryHeights = heights
 }
 
 function scheduleMasonryLayout() {
   if (masonryFrame) return
   masonryFrame = window.requestAnimationFrame(() => {
-    if (isJsMasonry.value) layoutMasonry()
-    else resetMasonryStyles()
+    masonryFrame = 0
+    if (!isJsMasonry.value) {
+      resetMasonryStyles()
+      return
+    }
+    const grid = gridRef.value
+    if (!grid) return
+    // 首次挂载时父容器可能还没完成布局，宽度为 0；短暂重试，避免卡片
+    // 一直停在 visibility:hidden。
+    if (grid.clientWidth <= 0) {
+      if (masonryRetry < 40) {
+        masonryRetry += 1
+        window.clearTimeout(masonryRetryTimer)
+        masonryRetryTimer = window.setTimeout(scheduleMasonryLayout, 50)
+      }
+      return
+    }
+    masonryRetry = 0
+    layoutMasonry()
   })
 }
 
-function observeMasonryCards() {
+function observeMasonryGrid() {
   masonryObserver?.disconnect()
   masonryObserver = null
   const grid = gridRef.value
   if (!grid || !isJsMasonry.value) return
 
-  masonryObserver = new ResizeObserver(scheduleMasonryLayout)
-  masonryObserver.observe(grid)
-  grid.querySelectorAll<HTMLElement>(':scope > .photo-card').forEach((card) => {
-    masonryObserver?.observe(card)
+  let lastWidth = grid.clientWidth
+  // 只观察容器宽度。以前每张卡片都挂 ResizeObserver，图片加载/骨架消失都会
+  // 触发一次全网格重排；卡片高度由比例样式决定，不需要逐张监听。
+  masonryObserver = new ResizeObserver(() => {
+    const nextWidth = grid.clientWidth
+    if (nextWidth === lastWidth) return
+    lastWidth = nextWidth
+    scheduleMasonryLayout()
   })
+  masonryObserver.observe(grid)
 }
 
 onMounted(() => {
   nextTick(() => {
-    observeMasonryCards()
+    observeMasonryGrid()
     scheduleMasonryLayout()
   })
 })
@@ -131,15 +199,25 @@ watch(
   () => [props.items, props.items.length, props.columns, props.flow, imageLayout.value, clientConfig.value.grid_gap],
   async () => {
     await nextTick()
-    observeMasonryCards()
+    observeMasonryGrid()
     scheduleMasonryLayout()
   }
 )
+
+watch(photoRatioOverrides, () => {
+  if (isJsMasonry.value) scheduleMasonryLayout()
+})
 
 onBeforeUnmount(() => {
   if (masonryFrame) {
     window.cancelAnimationFrame(masonryFrame)
     masonryFrame = 0
+  }
+  window.clearTimeout(masonryRetryTimer)
+  masonryRetryTimer = 0
+  if (ratioFrame.value) {
+    window.cancelAnimationFrame(ratioFrame.value)
+    ratioFrame.value = 0
   }
   masonryObserver?.disconnect()
   masonryObserver = null
@@ -171,6 +249,7 @@ onBeforeUnmount(() => {
           <PhotoCard
             :key="itemAt(index)?.id ?? index"
             :item="itemAt(index)"
+            :priority="index < 6"
             :data-photo-id="itemAt(index)?.id"
             :data-photo-index="index"
             @open="$emit('open', index)"
@@ -182,7 +261,9 @@ onBeforeUnmount(() => {
         <PhotoCard
           v-for="(item, index) in items"
           :key="item.id"
+          v-memo="[item.id, index, item.is_favorite, item.thumb_key, item.name, item.size, item.mtime]"
           :item="item"
+          :priority="index < 6"
           :data-photo-id="item.id"
           :data-photo-index="index"
           @open="$emit('open', index)"

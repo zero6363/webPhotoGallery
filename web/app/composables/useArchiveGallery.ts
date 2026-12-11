@@ -75,8 +75,9 @@ export function useArchiveGallery() {
   const folder = useState<string>('archive.folder', () => '')
   const treeMode = useState<boolean>('archive.treeMode', () => true)
   const search = useState<string>('archive.search', () => '')
-  const sort = useState<string>('archive.sort', () => 'mtime')
-  const dir = useState<string>('archive.dir', () => 'desc')
+  // 压缩包列表拥有独立的排序与列数偏好，不再跟随文件夹图库。
+  const listSort = useListSort('archive')
+  const { sort, dir } = listSort
   const featured = useState<ArchiveItem | null>('archive.featured', () => null)
   const regularTotal = useState<number>('archive.regularTotal', () => 0)
   const recentArchiveId = useState<number | null>('archive.recentId', () => null)
@@ -92,14 +93,13 @@ export function useArchiveGallery() {
         shared.clientConfig.value = { ...shared.clientConfig.value, ...data }
       }
       // 压缩包库没有拍摄/创建时间口径。设置为创建时间时回退文件名。
-      if (data.sort_key === 'created_at') {
-        sort.value = 'name'
-      } else if (data.sort_key && ['mtime', 'name', 'size'].includes(data.sort_key)) {
-        sort.value = data.sort_key
-      }
-      if (data.sort_dir && ['asc', 'desc'].includes(data.sort_dir)) {
-        dir.value = data.sort_dir
-      }
+      const preferredSort =
+        data.sort_key === 'created_at'
+          ? 'name'
+          : ['mtime', 'name', 'size'].includes(data.sort_key || '')
+            ? data.sort_key
+            : undefined
+      listSort.applyDefault(preferredSort, data.sort_dir)
       configLoaded = true
     } catch {
       // 后端未启动时保留默认排序。
@@ -151,13 +151,13 @@ export function useArchiveGallery() {
   }
 
   function setSort(next: string) {
-    sort.value = next === 'created_at' ? 'name' : next
+    listSort.setSort(next === 'created_at' ? 'name' : next)
     page.value = 1
     return load(true)
   }
 
   function toggleDir() {
-    dir.value = dir.value === 'asc' ? 'desc' : 'asc'
+    listSort.toggleDir()
     page.value = 1
     return load(true)
   }
