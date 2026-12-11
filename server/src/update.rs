@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::io::SeekFrom;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 pub const TARGET_EXE_NAME: &str = "相屿.exe";
 const RELEASE_API: &str = "https://api.github.com/repos/zero6363/webPhotoGallery/releases/latest";
@@ -20,7 +21,9 @@ const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 // 走单独的 CDN，慢网络下 20 MB 的安装包很容易超过 20 秒，reqwest 会在
 // 读取响应体时把它报成 “error decoding response body”。这里改为只限制
 // 连接和两段数据之间的等待时间，允许整个下载持续数分钟。
-const DOWNLOAD_ATTEMPTS: u32 = 4;
+const DOWNLOAD_ATTEMPTS: u32 = 8;
+const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_secs(2);
+const DOWNLOAD_RETRY_MAX_DELAY: Duration = Duration::from_secs(20);
 const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
@@ -351,10 +354,6 @@ async fn download_asset(
     let mut last_error = None;
 
     for attempt in 1..=DOWNLOAD_ATTEMPTS {
-        if attempt > 1 {
-            let delay = Duration::from_secs(u64::from(attempt - 1));
-            tokio::time::sleep(delay).await;
-        }
         match download_attempt(client, asset, &temp, &mut downloaded, progress).await {
             Ok(()) => {
                 store_progress(
@@ -368,13 +367,87 @@ async fn download_asset(
                 return verify_downloaded_asset(asset, &temp).await;
             }
             Err(err) => {
+                if !is_retryable_download_error(&err) {
+                    let _ = tokio::fs::remove_file(&temp).await;
+                    return Err(err);
+                }
                 last_error = Some(err);
+                if attempt < DOWNLOAD_ATTEMPTS {
+                    let delay = download_retry_delay(attempt);
+                    store_progress(
+                        progress,
+                        true,
+                        "retrying",
+                        downloaded,
+                        asset.size,
+                        &format!(
+                            "下载超时或连接中断，{} 秒后重试（第 {}/{} 次）…",
+                            delay.as_secs(),
+                            attempt + 1,
+                            DOWNLOAD_ATTEMPTS
+                        ),
+                    );
+                    tokio::time::sleep(delay).await;
+                }
             }
         }
     }
 
     let _ = tokio::fs::remove_file(&temp).await;
-    Err(last_error.unwrap_or_else(|| anyhow!("下载新版安装包失败")))
+    Err(last_error
+        .map(|err| err.context(format!("下载失败，已重试 {} 次", DOWNLOAD_ATTEMPTS - 1)))
+        .unwrap_or_else(|| anyhow!("下载新版安装包失败")))
+}
+
+fn download_retry_delay(failed_attempt: u32) -> Duration {
+    let exponent = failed_attempt.saturating_sub(1).min(4);
+    let seconds = DOWNLOAD_RETRY_BASE_DELAY
+        .as_secs()
+        .saturating_mul(1u64 << exponent)
+        .min(DOWNLOAD_RETRY_MAX_DELAY.as_secs());
+    Duration::from_secs(seconds.max(1))
+}
+
+fn is_retryable_download_error(err: &anyhow::Error) -> bool {
+    if let Some(reqwest_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<reqwest::Error>())
+    {
+        if reqwest_err.is_timeout()
+            || reqwest_err.is_connect()
+            || reqwest_err.is_body()
+            || reqwest_err.is_decode()
+        {
+            return true;
+        }
+        if reqwest_err.is_status() {
+            return reqwest_err
+                .status()
+                .map(|status| {
+                    status.is_server_error()
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                })
+                .unwrap_or(false);
+        }
+        if reqwest_err.is_request() {
+            return true;
+        }
+    }
+
+    let message = err.to_string();
+    [
+        "下载连接中断",
+        "下载不完整",
+        "下载到的安装包为空",
+        "服务器拒绝了断点续传请求",
+        "请求新版安装包失败",
+        "下载新版安装包失败",
+        "timed out",
+        "timeout",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 async fn download_attempt(
@@ -429,11 +502,20 @@ async fn download_attempt(
     }
 
     let mut file = if resume {
-        tokio::fs::OpenOptions::new()
-            .append(true)
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
             .open(temp)
             .await
-            .with_context(|| format!("打开下载临时文件失败：{}", temp.display()))?
+            .with_context(|| format!("打开下载临时文件失败：{}", temp.display()))?;
+        // 上次中断时可能已经写入了一部分数据但还没来得及更新计数；
+        // 续传前按已确认的偏移截断，避免重复字节导致校验失败。
+        file.set_len(*downloaded)
+            .await
+            .with_context(|| format!("截断下载临时文件失败：{}", temp.display()))?;
+        file.seek(SeekFrom::Start(*downloaded))
+            .await
+            .with_context(|| format!("定位下载临时文件失败：{}", temp.display()))?;
+        file
     } else {
         tokio::fs::File::create(temp)
             .await
@@ -950,6 +1032,24 @@ mod tests {
         let latest = Version::parse(&normalize_version("v1.2.3").unwrap()).unwrap();
         let current = Version::parse("1.2.2").unwrap();
         assert!(latest > current);
+    }
+
+    #[test]
+    fn download_retry_delay_grows_and_caps() {
+        assert_eq!(download_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(download_retry_delay(2), Duration::from_secs(4));
+        assert_eq!(download_retry_delay(3), Duration::from_secs(8));
+        assert_eq!(download_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(download_retry_delay(5), Duration::from_secs(20));
+        assert_eq!(download_retry_delay(8), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn only_network_and_incomplete_downloads_are_retryable() {
+        assert!(is_retryable_download_error(&anyhow!("下载连接中断")));
+        assert!(is_retryable_download_error(&anyhow!("下载不完整（已下载 1 / 2 字节）")));
+        assert!(!is_retryable_download_error(&anyhow!("新版安装包异常过大，已中止下载")));
+        assert!(!is_retryable_download_error(&anyhow!("写入下载临时文件失败")));
     }
 
     #[test]

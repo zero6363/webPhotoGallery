@@ -785,6 +785,13 @@ const updateProgressText = computed(() => {
   return progress.message
 })
 
+const updateApplyLabel = computed(() => {
+  if (updateApplying.value) return '下载中…'
+  if (updateRestarting.value) return '等待重启…'
+  if (updateError.value) return '重试下载'
+  return '下载并重启'
+})
+
 async function pollUpdateProgress() {
   try {
     updateProgress.value = await api<UpdateProgress>('/api/update/progress')
@@ -2117,7 +2124,7 @@ onBeforeUnmount(() => {
                 @click="requestUpdate"
               >
                 <UIcon :name="updateApplying ? 'i-lucide-loader-circle' : 'i-lucide-download'" :class="{ 'animate-spin': updateApplying }" />
-                {{ updateApplying ? '下载中…' : updateRestarting ? '等待重启…' : '下载并重启' }}
+                {{ updateApplyLabel }}
               </button>
             </div>
             <p class="update-asset">
