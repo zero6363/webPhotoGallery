@@ -59,6 +59,7 @@ interface Settings {
   gallery_image_mode: string
   image_layout: string
   grid_gap: number
+  grid_radius: number
   slideshow_interval_ms: number
   slideshow_animation: string
   thumb_size: number
@@ -632,6 +633,7 @@ const form = reactive({
   gallery_image_mode: 'thumb',
   image_layout: 'masonry',
   grid_gap: 8,
+  grid_radius: 3,
   slideshow_interval_ms: 3000,
   slideshow_animation: 'fade',
   thumb_size: 1024,
@@ -680,6 +682,10 @@ function normalizeGridGap() {
   const n = Math.round(Number(form.grid_gap) || 0)
   form.grid_gap = Math.max(0, Math.min(200, n))
 }
+function normalizeGridRadius() {
+  const n = Math.round(Number(form.grid_radius) || 0)
+  form.grid_radius = Math.max(0, Math.min(48, n))
+}
 
 
 async function load() {
@@ -702,6 +708,7 @@ async function load() {
         ? data.image_layout
         : 'masonry',
       grid_gap: Math.max(0, Math.min(200, Math.round(Number(data.grid_gap) ?? 8))),
+      grid_radius: Math.max(0, Math.min(48, Math.round(Number(data.grid_radius) ?? 3))),
       slideshow_interval_ms: Math.max(300, Number(data.slideshow_interval_ms) || 3000),
       slideshow_animation: ['none', 'fade'].includes(data.slideshow_animation)
         ? data.slideshow_animation
@@ -1056,6 +1063,7 @@ async function save(): Promise<boolean> {
     gallery_image_mode: form.gallery_image_mode,
     image_layout: form.image_layout,
     grid_gap: Math.max(0, Math.min(200, Math.round(Number(form.grid_gap) || 0))),
+    grid_radius: Math.max(0, Math.min(48, Math.round(Number(form.grid_radius) || 0))),
     slideshow_interval_ms: Math.max(300, Math.round(Number(form.slideshow_interval_ms) || 3000)),
     slideshow_animation: form.slideshow_animation,
     thumb_size: Number(form.thumb_size),
@@ -1119,6 +1127,7 @@ async function save(): Promise<boolean> {
         ? result.settings.image_layout
         : 'masonry',
       grid_gap: Math.max(0, Math.min(200, Math.round(Number(result.settings.grid_gap) ?? 8))),
+      grid_radius: Math.max(0, Math.min(48, Math.round(Number(result.settings.grid_radius) ?? 3))),
       slideshow_interval_ms: Math.max(
         300,
         Number(result.settings.slideshow_interval_ms) || 3000
@@ -1657,7 +1666,21 @@ onBeforeUnmount(() => {
                 aria-label="图片间距（像素）"
                 @blur="normalizeGridGap"
               />
-              <small>图片之间的间距，单位像素，范围 0-200。填 0 时图片紧挨、无边框间距。</small>
+              <small>同时控制图片卡片左右和上下的外边距，单位像素，范围 0-200。填 0 时卡片紧挨，仍保留 1px 描边。</small>
+            </label>
+            <label class="field">
+              <span>图片圆角</span>
+              <input
+                v-model.number="form.grid_radius"
+                type="number"
+                min="0"
+                max="48"
+                step="1"
+                class="field-input"
+                aria-label="图片圆角（像素）"
+                @blur="normalizeGridRadius"
+              />
+              <small>列表卡片圆角，单位像素，范围 0-48。填 0 时使用直角。</small>
             </label>
             <label class="field">
               <span>幻灯片切换间隔</span>

@@ -208,6 +208,7 @@ struct SettingsView {
     gallery_image_mode: String,
     image_layout: String,
     grid_gap: u32,
+    grid_radius: u32,
     slideshow_interval_ms: u32,
     slideshow_animation: String,
     thumb_size: u32,
@@ -256,6 +257,7 @@ struct SettingsUpdate {
     gallery_image_mode: Option<String>,
     image_layout: Option<String>,
     grid_gap: Option<u32>,
+    grid_radius: Option<u32>,
     slideshow_interval_ms: Option<u32>,
     slideshow_animation: Option<String>,
     thumb_size: Option<u32>,
@@ -666,6 +668,7 @@ async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
         "gallery_image_mode": cfg.gallery_image_mode,
         "image_layout": cfg.image_layout,
         "grid_gap": cfg.grid_gap,
+        "grid_radius": cfg.grid_radius,
         "slideshow_interval_ms": cfg.slideshow_interval_ms,
         "slideshow_animation": cfg.slideshow_animation,
         "thumb_size": cfg.thumb_size,
@@ -2564,6 +2567,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         gallery_image_mode: cfg.gallery_image_mode,
         image_layout: cfg.image_layout,
         grid_gap: cfg.grid_gap,
+        grid_radius: cfg.grid_radius,
         slideshow_interval_ms: cfg.slideshow_interval_ms,
         slideshow_animation: cfg.slideshow_animation,
         thumb_size: cfg.thumb_size,
@@ -2853,6 +2857,10 @@ async fn put_settings(
     // 图片间距：上限 200px 防止误输入把布局撑坏；0 表示无间距。
     if let Some(v) = payload.grid_gap {
         cfg.grid_gap = v.min(200);
+    }
+    // 图片圆角：0 为直角，上限 48px 防止卡片变成胶囊。
+    if let Some(v) = payload.grid_radius {
+        cfg.grid_radius = v.min(48);
     }
     if let Some(v) = payload.slideshow_interval_ms {
         cfg.slideshow_interval_ms = v.clamp(300, 3_600_000);

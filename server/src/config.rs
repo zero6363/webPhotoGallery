@@ -59,6 +59,9 @@ pub struct Config {
     /// 图片之间的间距（像素），0 表示紧挨无边框间距。
     #[serde(default = "default_grid_gap")]
     pub grid_gap: u32,
+    /// 图库卡片圆角（像素），0 表示直角。
+    #[serde(default = "default_grid_radius")]
+    pub grid_radius: u32,
     #[serde(default = "default_slideshow_interval_ms")]
     pub slideshow_interval_ms: u32,
     #[serde(default = "default_slideshow_animation")]
@@ -121,6 +124,10 @@ fn default_grid_gap() -> u32 {
     8
 }
 
+fn default_grid_radius() -> u32 {
+    3
+}
+
 fn default_slideshow_interval_ms() -> u32 {
     3000
 }
@@ -160,6 +167,7 @@ impl Default for Config {
             gallery_image_mode: default_gallery_image_mode(),
             image_layout: default_image_layout(),
             grid_gap: default_grid_gap(),
+            grid_radius: default_grid_radius(),
             slideshow_interval_ms: default_slideshow_interval_ms(),
             slideshow_animation: default_slideshow_animation(),
             ffmpeg_path: String::new(),
@@ -392,6 +400,13 @@ mod tests {
         let cfg: Config =
             serde_json::from_str(r#"{"host":"127.0.0.1","image_layout":"contain"}"#).unwrap();
         assert_eq!(cfg.image_layout, "contain");
+    }
+
+    #[test]
+    fn missing_grid_settings_use_visible_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
+        assert_eq!(cfg.grid_gap, 8);
+        assert_eq!(cfg.grid_radius, 3);
     }
 
     #[test]

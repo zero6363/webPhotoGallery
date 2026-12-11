@@ -1103,10 +1103,10 @@ html.light .back-to-top:hover {
   position: relative;
   display: block;
   width: 100%;
-  margin: 0 0 12px;
+  margin: 0 0 var(--grid-gap, 8px);
   padding: 0;
   border: 1px solid rgba(255, 255, 255, 0.06);
-  border-radius: 8px;
+  border-radius: var(--grid-radius, 3px);
   overflow: hidden;
   background: #11151c;
   color: inherit;
@@ -1176,9 +1176,9 @@ html.light .back-to-top:hover {
 .photo-skeleton.is-card {
   position: relative;
   aspect-ratio: 4 / 3;
-  margin-bottom: 12px;
+  margin-bottom: var(--grid-gap, 8px);
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--grid-radius, 3px);
   break-inside: avoid;
 }
 
@@ -6043,7 +6043,7 @@ html.dark .error-primary {
     column-gap: var(--grid-gap, 8px);
   }
   .photo-grid.is-flow {
-    gap: 6px;
+    gap: var(--grid-gap, 8px);
   }
   .photo-grid.is-flow .photo-card {
     width: calc((100% - var(--grid-gap, 8px) * (var(--cols, 1) - 1)) / var(--cols, 1));
@@ -6056,8 +6056,8 @@ html.dark .error-primary {
     flex-basis: 100%;
   }
   .photo-card {
-    margin-bottom: 8px;
-    border-radius: 8px;
+    margin-bottom: var(--grid-gap, 8px);
+    border-radius: var(--grid-radius, 3px);
   }
   .photo-info {
     padding: 6px 8px 7px;
@@ -6066,11 +6066,11 @@ html.dark .error-primary {
     display: none;
   }
   .photo-grid.is-compact {
-    column-gap: 5px;
+    column-gap: var(--grid-gap, 8px);
   }
   .photo-grid.is-compact .photo-card {
-    margin-bottom: 5px;
-    border-radius: 6px;
+    margin-bottom: var(--grid-gap, 8px);
+    border-radius: var(--grid-radius, 3px);
   }
   .photo-name {
     font-size: 10.5px;
@@ -8529,9 +8529,9 @@ html.light .pager-jump-btn {
 }
 
 .photo-card {
-  margin-bottom: 8px;
+  margin-bottom: var(--grid-gap, 8px);
   border: 1px solid var(--line);
-  border-radius: 3px;
+  border-radius: var(--grid-radius, 3px);
   background: var(--surface);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   transition: border-color 160ms ease, box-shadow 160ms ease;
@@ -8572,7 +8572,7 @@ html.light .pager-jump-btn {
 
 .photo-skeleton,
 .photo-skeleton.is-card {
-  border-radius: 3px;
+  border-radius: var(--grid-radius, 3px);
   background: var(--surface-2);
 }
 
@@ -9280,7 +9280,7 @@ pre {
   }
 
   .photo-card {
-    margin-bottom: 6px;
+    margin-bottom: var(--grid-gap, 8px);
   }
 
   .photo-info {
@@ -10340,7 +10340,7 @@ html.light .reader-cachebar {
   }
 
   .photo-grid.is-flow {
-    gap: 8px;
+    gap: var(--grid-gap, 8px);
   }
 
   .photo-grid.is-flow .photo-card {
@@ -10466,7 +10466,7 @@ html.light .reader-cachebar {
   grid-template-columns: repeat(var(--cols, 5), minmax(0, 1fr));
   column-count: unset;
   column-gap: 0;
-  gap: 8px;
+  gap: var(--grid-gap, 8px);
   align-items: start;
 }
 
@@ -10734,7 +10734,7 @@ html.light .reader-cache-track {
   grid-template-columns: repeat(var(--cols, 1), minmax(0, 1fr));
   column-count: unset;
   align-items: start;
-  gap: 10px;
+  gap: var(--grid-gap, 8px);
 }
 
 .favorites-grid.is-sparse .photo-grid {
@@ -10750,7 +10750,7 @@ html.light .reader-cache-track {
 }
 
 .archive-photo-grid.is-sparse {
-  width: min(100%, calc(var(--cols, 1) * 350px + (var(--cols, 1) - 1) * 10px));
+  width: min(100%, calc(var(--cols, 1) * 350px + (var(--cols, 1) - 1) * var(--grid-gap, 8px)));
   margin-inline: auto;
 }
 
@@ -12365,7 +12365,7 @@ html.light .archive-feature-status {
   }
 }
 
-.justified-cell > .photo-card {
+.photo-grid .justified-cell > .photo-card {
   width: 100%;
   max-width: none;
   margin: 0;
