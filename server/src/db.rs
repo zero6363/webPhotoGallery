@@ -86,6 +86,22 @@ pub struct MediaFull {
     pub size: i64,
     pub mtime: i64,
     pub mtime_ns: i64,
+    pub created_at: i64,
+}
+
+fn media_full_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaFull> {
+    Ok(MediaFull {
+        id: r.get(0)?,
+        path: r.get(1)?,
+        source: r.get(2)?,
+        name: r.get(3)?,
+        kind: r.get(4)?,
+        thumb_key: r.get(5)?,
+        size: r.get(6)?,
+        mtime: r.get(7)?,
+        mtime_ns: r.get(8)?,
+        created_at: r.get(9)?,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +120,30 @@ pub struct MediaUpsert {
     pub duration: Option<f64>,
     pub thumb_key: String,
 }
+
+const UPSERT_MEDIA_SQL: &str = r#"INSERT INTO media
+   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, missing, indexed_at)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now','localtime'))
+   ON CONFLICT(path) DO UPDATE SET
+     source = excluded.source,
+     name = excluded.name,
+     folder = excluded.folder,
+     kind = excluded.kind,
+     size = excluded.size,
+     mtime = excluded.mtime,
+     mtime_ns = excluded.mtime_ns,
+     created_at = excluded.created_at,
+     width = excluded.width,
+     height = excluded.height,
+     duration = excluded.duration,
+     thumb_key = excluded.thumb_key,
+     missing = 0,
+     indexed_at = excluded.indexed_at"#;
+
+const SELECT_MEDIA_BY_PATH_SQL: &str =
+    "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime,
+            COALESCE(mtime_ns, 0), created_at
+     FROM media WHERE path = ?1";
 
 #[derive(Debug, Clone)]
 pub struct ArchiveFull {
@@ -503,34 +543,11 @@ impl Db {
     pub fn media_by_id(&self, id: i64) -> Option<MediaFull> {
         let conn = self.read();
         conn.query_row(
-            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime, COALESCE(mtime_ns, 0)
+            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime,
+                    COALESCE(mtime_ns, 0), created_at
              FROM media WHERE id = ?1",
             [id],
-            |r| {
-                Ok(MediaFull {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    source: r.get(2)?,
-                    name: r.get(3)?,
-                    kind: r.get(4)?,
-                    thumb_key: r.get(5)?,
-                    size: r.get(6)?,
-                    mtime: r.get(7)?,
-                    mtime_ns: r.get(8)?,
-                })
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
-    }
-
-    pub fn existing_fingerprint(&self, path: &str) -> Option<(i64, i64, i64, String, String)> {
-        let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT size, mtime, COALESCE(mtime_ns, 0), COALESCE(thumb_key, ''), source FROM media WHERE path = ?1",
-            [path],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            media_full_from_row,
         )
         .optional()
         .ok()
@@ -548,27 +565,29 @@ impl Db {
         Ok(())
     }
 
+    /// 未变文件很多时，创建时间补写也按批提交，避免每条文件一次事务。
+    pub fn update_media_created_at_batch(&self, updates: &[(String, i64)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE media SET created_at = ?2 WHERE path = ?1 AND created_at <> ?2",
+            )?;
+            for (path, created_at) in updates {
+                stmt.execute(params![path, created_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_media(&self, item: &MediaUpsert) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            r#"INSERT INTO media
-               (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, missing, indexed_at)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now','localtime'))
-               ON CONFLICT(path) DO UPDATE SET
-                 source = excluded.source,
-                 name = excluded.name,
-                 folder = excluded.folder,
-                 kind = excluded.kind,
-                 size = excluded.size,
-                 mtime = excluded.mtime,
-                 mtime_ns = excluded.mtime_ns,
-                 created_at = excluded.created_at,
-                 width = excluded.width,
-                 height = excluded.height,
-                 duration = excluded.duration,
-                 thumb_key = excluded.thumb_key,
-                 missing = 0,
-                 indexed_at = excluded.indexed_at"#,
+            UPSERT_MEDIA_SQL,
             params![
                 item.path,
                 item.source,
@@ -586,6 +605,45 @@ impl Db {
             ],
         )?;
         Ok(())
+    }
+
+    /// 扫描时批量写入新增/更新记录。一个事务内完成所有 upsert，并返回落库后的
+    /// 完整记录，供缩略图生成直接复用，避免每处理一个文件就单独开事务。
+    pub fn upsert_media_batch(&self, items: &[MediaUpsert]) -> Result<Vec<MediaFull>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(UPSERT_MEDIA_SQL)?;
+            for item in items {
+                stmt.execute(params![
+                    item.path,
+                    item.source,
+                    item.name,
+                    item.folder,
+                    item.kind,
+                    item.size,
+                    item.mtime,
+                    item.mtime_ns,
+                    item.created_at,
+                    item.width,
+                    item.height,
+                    item.duration,
+                    item.thumb_key
+                ])?;
+            }
+        }
+        let mut rows = Vec::with_capacity(items.len());
+        {
+            let mut stmt = tx.prepare(SELECT_MEDIA_BY_PATH_SQL)?;
+            for item in items {
+                rows.push(stmt.query_row([&item.path], media_full_from_row)?);
+            }
+        }
+        tx.commit()?;
+        Ok(rows)
     }
 
     pub fn update_media_probe(
@@ -608,16 +666,22 @@ impl Db {
     }
 
     pub fn all_media_paths(&self) -> Vec<(i64, String, i64, i64, String, String, i64)> {
+        self.media_paths_query(None)
+    }
+
+    /// 单目录重扫只需要该目录前缀下的记录；避免把全库路径装进内存再过滤。
+    pub fn media_paths_under(&self, root: &str) -> Vec<(i64, String, i64, i64, String, String, i64)> {
+        self.media_paths_query(Some(root))
+    }
+
+    fn media_paths_query(
+        &self,
+        prefix: Option<&str>,
+    ) -> Vec<(i64, String, i64, i64, String, String, i64)> {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        let mut stmt = match conn.prepare(
-            "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source, COALESCE(missing, 0) FROM media",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map([], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -627,10 +691,32 @@ impl Db {
                 r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
             ))
-        });
-        match rows {
-            Ok(iter) => iter.flatten().collect(),
-            Err(_) => Vec::new(),
+        };
+        if let Some(root) = prefix {
+            let mut stmt = match conn.prepare(
+                "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source, COALESCE(missing, 0)
+                 FROM media WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = stmt.query_map(params![root, like_prefix(root)], map_row);
+            match rows {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let mut stmt = match conn.prepare(
+                "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source, COALESCE(missing, 0) FROM media",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = stmt.query_map([], map_row);
+            match rows {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            }
         }
     }
 
@@ -771,27 +857,10 @@ impl Db {
 
     pub fn media_by_path(&self, path: &str) -> Option<MediaFull> {
         let conn = self.conn.lock().ok()?;
-        conn.query_row(
-            "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime, COALESCE(mtime_ns, 0)
-             FROM media WHERE path = ?1",
-            [path],
-            |r| {
-                Ok(MediaFull {
-                    id: r.get(0)?,
-                    path: r.get(1)?,
-                    source: r.get(2)?,
-                    name: r.get(3)?,
-                    kind: r.get(4)?,
-                    thumb_key: r.get(5)?,
-                    size: r.get(6)?,
-                    mtime: r.get(7)?,
-                    mtime_ns: r.get(8)?,
-                })
-            },
-        )
-        .optional()
-        .ok()
-        .flatten()
+        conn.query_row(SELECT_MEDIA_BY_PATH_SQL, [path], media_full_from_row)
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn remove_media_by_path(&self, path: &str) -> Result<()> {
@@ -873,23 +942,48 @@ impl Db {
     }
 
     pub fn all_archive_paths(&self) -> Vec<(i64, String, String)> {
+        self.archive_paths_query(None)
+    }
+
+    /// 单目录重扫只需要该目录前缀下的压缩包记录。
+    pub fn archive_paths_under(&self, root: &str) -> Vec<(i64, String, String)> {
+        self.archive_paths_query(Some(root))
+    }
+
+    fn archive_paths_query(&self, prefix: Option<&str>) -> Vec<(i64, String, String)> {
         let Ok(conn) = self.conn.lock() else {
             return Vec::new();
         };
-        let mut stmt = match conn.prepare("SELECT id, path, fingerprint FROM archives") {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        let rows = stmt.query_map([], |r| {
+        let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
             ))
-        });
-        match rows {
-            Ok(iter) => iter.flatten().collect(),
-            Err(_) => Vec::new(),
+        };
+        if let Some(root) = prefix {
+            let mut stmt = match conn.prepare(
+                "SELECT id, path, fingerprint FROM archives
+                 WHERE path = ?1 OR path LIKE ?2 ESCAPE '\\'",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = stmt.query_map(params![root, like_prefix(root)], map_row);
+            match rows {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let mut stmt = match conn.prepare("SELECT id, path, fingerprint FROM archives") {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = stmt.query_map([], map_row);
+            match rows {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            }
         }
     }
 
@@ -1354,4 +1448,20 @@ impl Db {
         .ok()
         .flatten()
     }
+}
+
+/// 构造 SQLite LIKE 的目录前缀，转义用户路径里的 `%`、`_` 和 `\`。
+fn like_prefix(root: &str) -> String {
+    let trimmed = root.trim_end_matches(|c| c == '\\' || c == '/');
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for ch in trimmed.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('\\');
+    out.push('\\');
+    out.push('%');
+    out
 }

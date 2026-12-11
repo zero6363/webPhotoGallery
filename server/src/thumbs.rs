@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+use walkdir::WalkDir;
 
 /// 缩略图/预览图的渲染参数版本。
 ///
@@ -105,34 +106,82 @@ pub fn cache_path_at(
 }
 
 pub fn cache_path(state: &AppState, key: &str, kind: &str, media_kind: &str) -> PathBuf {
+    let cfg = state.config();
     cache_path_at(
-        &state.config().thumb_root(&state.base),
-        &render_tag(&state.config()),
+        &cfg.thumb_root(&state.base),
+        &render_tag(&cfg),
         key,
         kind,
         media_kind,
     )
 }
 
-/// 迁移完成后把目标缓存标记为当前渲染参数，避免启动或首次整库扫描
-/// 把刚导入的缩略图当成旧版本缓存清空。
-pub fn mark_cache_current(cfg: &crate::config::Config, base: &Path) -> std::io::Result<()> {
-    write_cache_render_spec(&cfg.thumb_root(base), &render_spec(cfg))
+/// 扫描期间复用的缩略图参数，避免每个文件都 clone 一次完整配置并重新计算
+/// render_tag。配置在一次扫描内不变，因此可以在扫描开始时构造一次。
+#[derive(Clone, Debug)]
+pub struct ThumbContext {
+    pub root: PathBuf,
+    pub render_tag: String,
+    pub render_spec: String,
+    pub zip_root: PathBuf,
+    pub thumb_size: u32,
+    pub preview_size: u32,
+    pub quality: u8,
 }
 
-pub fn ensure_thumb(
-    state: &AppState,
+impl ThumbContext {
+    pub fn new(cfg: &crate::config::Config, base: &Path) -> Self {
+        Self {
+            root: cfg.thumb_root(base),
+            render_tag: render_tag(cfg),
+            render_spec: render_spec(cfg),
+            zip_root: cfg.zip_cache_root(base),
+            thumb_size: cfg.thumb_size,
+            preview_size: cfg.preview_size,
+            quality: cfg.thumb_quality.clamp(50, 95),
+        }
+    }
+}
+
+/// 扫描开始时枚举一次缩略图目录，后续按目标路径判断缓存是否存在。
+/// 生成过程使用临时文件 + rename，正常缓存不会留下空文件；这里仍检查大小，
+/// 以免外部工具截断成 0 字节后被误认为可用。
+#[derive(Default)]
+pub struct ThumbCacheIndex {
+    files: HashSet<PathBuf>,
+}
+
+impl ThumbCacheIndex {
+    pub fn scan(root: &Path) -> Self {
+        let mut files = HashSet::new();
+        for entry in WalkDir::new(root).follow_links(false).into_iter().flatten() {
+            if entry.file_type().is_file()
+                && entry
+                    .metadata()
+                    .map(|m| m.len() > 0)
+                    .unwrap_or(false)
+            {
+                files.insert(entry.path().to_path_buf());
+            }
+        }
+        Self { files }
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.files.contains(path)
+    }
+}
+
+fn thumb_target(
+    ctx: &ThumbContext,
     item: &MediaFull,
     kind: &str,
     width: Option<u32>,
-) -> Result<PathBuf> {
-    let size = width.unwrap_or_else(|| {
-        let cfg = state.config();
-        if kind == "preview" {
-            cfg.preview_size
-        } else {
-            cfg.thumb_size
-        }
+) -> (PathBuf, u32, String) {
+    let size = width.unwrap_or(if kind == "preview" {
+        ctx.preview_size
+    } else {
+        ctx.thumb_size
     });
     let key = if item.thumb_key.is_empty() {
         crate::media::thumb_key(&item.path, item.size, item.mtime_ns)
@@ -144,11 +193,43 @@ pub fn ensure_thumb(
     } else {
         kind.to_string()
     };
-    let dest = cache_path(state, &key, &storage_kind, &item.kind);
-    if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+    (
+        cache_path_at(&ctx.root, &ctx.render_tag, &key, &storage_kind, &item.kind),
+        size,
+        storage_kind,
+    )
+}
+
+fn usable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+pub fn ensure_thumb(
+    state: &AppState,
+    item: &MediaFull,
+    kind: &str,
+    width: Option<u32>,
+) -> Result<PathBuf> {
+    // API 单张请求仍需读取当前配置；扫描路径会复用 ThumbContext。
+    let cfg = state.config();
+    let ctx = ThumbContext::new(&cfg, &state.base);
+    ensure_thumb_with_context(state, &ctx, item, kind, width)
+}
+
+pub fn ensure_thumb_with_context(
+    state: &AppState,
+    ctx: &ThumbContext,
+    item: &MediaFull,
+    kind: &str,
+    width: Option<u32>,
+) -> Result<PathBuf> {
+    let (dest, size, storage_kind) = thumb_target(ctx, item, kind, width);
+    if usable_file(&dest) {
         return Ok(dest);
     }
-    let lock_key = format!("{}:{}", key, storage_kind);
+    let lock_key = format!("{}:{}", dest.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default(), storage_kind);
     loop {
         let acquired = {
             let mut locks = state.thumb_locks.lock().unwrap();
@@ -162,7 +243,7 @@ pub fn ensure_thumb(
         if acquired {
             break;
         }
-        if dest.is_file() {
+        if usable_file(&dest) {
             return Ok(dest);
         }
         sleep(Duration::from_millis(80));
@@ -171,18 +252,38 @@ pub fn ensure_thumb(
         }
     }
 
-    let result = generate(state, item, kind, size, &dest);
+    let result = generate(state, item, size, &dest, ctx.quality);
     state.thumb_locks.lock().unwrap().remove(&lock_key);
     result.map(|_| dest)
 }
 
-fn generate(state: &AppState, item: &MediaFull, _kind: &str, size: u32, dest: &Path) -> Result<()> {
+pub fn ensure_thumb_indexed(
+    state: &AppState,
+    ctx: &ThumbContext,
+    index: &ThumbCacheIndex,
+    item: &MediaFull,
+    kind: &str,
+    width: Option<u32>,
+) -> Result<PathBuf> {
+    let (dest, _, _) = thumb_target(ctx, item, kind, width);
+    if index.contains(&dest) {
+        return Ok(dest);
+    }
+    ensure_thumb_with_context(state, ctx, item, kind, width)
+}
+
+/// 迁移完成后把目标缓存标记为当前渲染参数，避免启动或首次整库扫描
+/// 把刚导入的缩略图当成旧版本缓存清空。
+pub fn mark_cache_current(cfg: &crate::config::Config, base: &Path) -> std::io::Result<()> {
+    write_cache_render_spec(&cfg.thumb_root(base), &render_spec(cfg))
+}
+
+fn generate(state: &AppState, item: &MediaFull, size: u32, dest: &Path, quality: u8) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
-    let quality = state.config().thumb_quality.clamp(50, 95);
     let result = if item.kind == "video" {
         make_video_thumb(state, &item.path, size, &tmp)
     } else {
@@ -306,15 +407,23 @@ pub fn archive_cover_key(fingerprint: &str, idx: i64, render_spec: &str) -> Stri
     ))
 }
 
-pub fn archive_cover_path(state: &AppState, fingerprint: &str, idx: i64) -> PathBuf {
-    let key = archive_cover_key(fingerprint, idx, &render_spec(&state.config()));
+pub fn archive_cover_path_with_context(
+    ctx: &ThumbContext,
+    fingerprint: &str,
+    idx: i64,
+) -> PathBuf {
+    let key = archive_cover_key(fingerprint, idx, &ctx.render_spec);
     let prefix = if key.len() >= 2 { &key[..2] } else { "00" };
-    state
-        .config()
-        .zip_cache_root(&state.base)
+    ctx.zip_root
         .join("covers")
         .join(prefix)
         .join(format!("{}_cover.jpg", key))
+}
+
+pub fn archive_cover_path(state: &AppState, fingerprint: &str, idx: i64) -> PathBuf {
+    let cfg = state.config();
+    let ctx = ThumbContext::new(&cfg, &state.base);
+    archive_cover_path_with_context(&ctx, fingerprint, idx)
 }
 
 pub fn ensure_archive_cover(
@@ -323,14 +432,23 @@ pub fn ensure_archive_cover(
     fingerprint: &str,
     idx: i64,
 ) -> Result<PathBuf> {
-    let dest = archive_cover_path(state, fingerprint, idx);
-    if dest.is_file() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+    let cfg = state.config();
+    let ctx = ThumbContext::new(&cfg, &state.base);
+    ensure_archive_cover_with_context(&ctx, archive_path, fingerprint, idx)
+}
+
+pub fn ensure_archive_cover_with_context(
+    ctx: &ThumbContext,
+    archive_path: &str,
+    fingerprint: &str,
+    idx: i64,
+) -> Result<PathBuf> {
+    let dest = archive_cover_path_with_context(ctx, fingerprint, idx);
+    if usable_file(&dest) {
         return Ok(dest);
     }
     let bytes = read_zip_entry(archive_path, idx)?;
-    let size = state.config().thumb_size;
-    let quality = state.config().thumb_quality.clamp(50, 95);
-    make_cover_from_bytes(&bytes, size, quality, &dest)?;
+    make_cover_from_bytes(&bytes, ctx.thumb_size, ctx.quality, &dest)?;
     Ok(dest)
 }
 
