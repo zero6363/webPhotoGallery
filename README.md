@@ -83,4 +83,4 @@ output\相屿-debug-1.0.0.exe     调试版
 - 旧的 Python 版本仅保留作迁移参考，新版本不依赖旧数据格式；客户端设置中提供图形化旧数据导入。
 - 扫描性能与实现细节见 [`docs/scan-performance.md`](docs/scan-performance.md)。
 
-当前版本：**1.0.9**
+当前版本：**1.0.10**
