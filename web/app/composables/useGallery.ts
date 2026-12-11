@@ -130,6 +130,9 @@ export function notifyGalleryConfigChanged() {
   }
 }
 
+/// 同一时刻只保留一个公开配置请求；SSR 关闭，模块级 Promise 只在客户端共享。
+let configInFlight: Promise<void> | null = null
+
 export function useGallery() {
   const api = useApi()
   const view = useState<GalleryView>('gallery.view', () => 'all')
@@ -210,31 +213,45 @@ export function useGallery() {
 
   async function ensureConfig(force = false) {
     if (configLoaded.value && !force) return clientConfig.value
-    const firstLoad = !configLoaded.value
+    // 首页会同时有认证、目录树、扫描弹窗等多个调用方；并发时共享同一个
+    // 请求，避免一次打开页面就发 3~5 个 /api/config，占满连接后又互相排队。
+    if (!force && configInFlight) {
+      await configInFlight
+      return clientConfig.value
+    }
+    const task = (async () => {
+      const firstLoad = !configLoaded.value
+      try {
+        const data = await api<ClientConfig>('/api/config')
+        clientConfig.value = { ...DEFAULT_CONFIG, ...data }
+        if (!['crop', 'contain', 'masonry', 'justified'].includes(clientConfig.value.image_layout)) {
+          clientConfig.value.image_layout = DEFAULT_CONFIG.image_layout
+        }
+        const slideshowInterval = Number(clientConfig.value.slideshow_interval_ms)
+        clientConfig.value.slideshow_interval_ms = Number.isFinite(slideshowInterval)
+          ? Math.max(300, Math.round(slideshowInterval))
+          : DEFAULT_CONFIG.slideshow_interval_ms
+        if (!['none', 'fade'].includes(clientConfig.value.slideshow_animation)) {
+          clientConfig.value.slideshow_animation = DEFAULT_CONFIG.slideshow_animation
+        }
+        if (firstLoad) {
+          if (['mtime', 'created_at', 'name', 'size'].includes(clientConfig.value.sort_key)) {
+            sort.value = clientConfig.value.sort_key
+          }
+          if (['asc', 'desc'].includes(clientConfig.value.sort_dir)) {
+            dir.value = clientConfig.value.sort_dir
+          }
+        }
+        configLoaded.value = true
+      } catch {
+        // 后端未启动时保留默认值，页面会显示空状态
+      }
+    })()
+    if (!force) configInFlight = task
     try {
-      const data = await api<ClientConfig>('/api/config')
-      clientConfig.value = { ...DEFAULT_CONFIG, ...data }
-      if (!['crop', 'contain', 'masonry', 'justified'].includes(clientConfig.value.image_layout)) {
-        clientConfig.value.image_layout = DEFAULT_CONFIG.image_layout
-      }
-      const slideshowInterval = Number(clientConfig.value.slideshow_interval_ms)
-      clientConfig.value.slideshow_interval_ms = Number.isFinite(slideshowInterval)
-        ? Math.max(300, Math.round(slideshowInterval))
-        : DEFAULT_CONFIG.slideshow_interval_ms
-      if (!['none', 'fade'].includes(clientConfig.value.slideshow_animation)) {
-        clientConfig.value.slideshow_animation = DEFAULT_CONFIG.slideshow_animation
-      }
-      if (firstLoad) {
-        if (['mtime', 'created_at', 'name', 'size'].includes(clientConfig.value.sort_key)) {
-          sort.value = clientConfig.value.sort_key
-        }
-        if (['asc', 'desc'].includes(clientConfig.value.sort_dir)) {
-          dir.value = clientConfig.value.sort_dir
-        }
-      }
-      configLoaded.value = true
-    } catch {
-      // 后端未启动时保留默认值，页面会显示空状态
+      await task
+    } finally {
+      if (configInFlight === task) configInFlight = null
     }
     return clientConfig.value
   }

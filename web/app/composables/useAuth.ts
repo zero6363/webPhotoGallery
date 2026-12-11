@@ -1,3 +1,5 @@
+let authRefreshInFlight: Promise<void> | null = null
+
 export function useAuth() {
   const required = useState<boolean>('auth.required', () => false)
   const authed = useState<boolean>('auth.authed', () => true)
@@ -9,34 +11,44 @@ export function useAuth() {
   async function refresh(force = false) {
     if (!import.meta.client) return
     if (checked.value && !force) return
-    try {
-      const headers = new Headers()
-      const token = localStorage.getItem('gallery.client_token')
-      if (token) headers.set('x-gallery-client', token)
-      // 先读公开配置里的 password_enabled：未开启密码时不必再请求认证状态。
-      const publicConfig = await $fetch<{ password_enabled?: boolean; version?: string }>(
-        '/api/config',
-        { headers }
-      )
-      if (publicConfig?.password_enabled === false) {
-        required.value = false
-        authed.value = true
-        version.value = publicConfig.version || version.value
+    // 路由中间件和 AppShell 会在首屏同时调用；共享同一个探测请求。
+    if (!force && authRefreshInFlight) return authRefreshInFlight
+    const task = (async () => {
+      try {
+        const headers = new Headers()
+        const token = localStorage.getItem('gallery.client_token')
+        if (token) headers.set('x-gallery-client', token)
+        // 先读公开配置里的 password_enabled：未开启密码时不必再请求认证状态。
+        const publicConfig = await $fetch<{ password_enabled?: boolean; version?: string }>(
+          '/api/config',
+          { headers }
+        )
+        if (publicConfig?.password_enabled === false) {
+          required.value = false
+          authed.value = true
+          version.value = publicConfig.version || version.value
+          checked.value = true
+          return
+        }
+        const data = await $fetch<{ required: boolean; authed: boolean; version: string }>(
+          '/api/auth/status',
+          { headers }
+        )
+        required.value = data.required
+        authed.value = data.authed
+        version.value = data.version
+      } catch {
+        required.value = true
+        authed.value = false
+      } finally {
         checked.value = true
-        return
       }
-      const data = await $fetch<{ required: boolean; authed: boolean; version: string }>(
-        '/api/auth/status',
-        { headers }
-      )
-      required.value = data.required
-      authed.value = data.authed
-      version.value = data.version
-    } catch {
-      required.value = true
-      authed.value = false
+    })()
+    if (!force) authRefreshInFlight = task
+    try {
+      await task
     } finally {
-      checked.value = true
+      if (authRefreshInFlight === task) authRefreshInFlight = null
     }
   }
 

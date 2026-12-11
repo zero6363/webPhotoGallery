@@ -8,7 +8,7 @@ pub const CLIENT_TOKEN_HEADER: &str = "x-gallery-client";
 const SESSION_SECONDS: i64 = 24 * 60 * 60;
 
 pub fn auth_key(db: &Db, password: &str) -> String {
-    let secret = db.get_meta("db_secret").unwrap_or_default();
+    let secret = db.auth_secret().unwrap_or_default();
     sha256_hex(&format!("{}\0{}", secret, password))
 }
 

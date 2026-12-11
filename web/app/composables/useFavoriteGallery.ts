@@ -1,11 +1,5 @@
 import type { PhotoItem } from './useGallery'
 
-interface FavoriteConfig {
-  page_size: number
-  sort_key?: string
-  sort_dir?: string
-}
-
 export function useFavoriteGallery() {
   const api = useApi()
   const shared = useGallery()
@@ -19,12 +13,12 @@ export function useFavoriteGallery() {
   async function ensureConfig() {
     if (configLoaded) return
     try {
-      const data = await api<FavoriteConfig>('/api/config')
-      if (data.page_size > 0) shared.clientConfig.value.page_size = data.page_size
-      const preferredSort = ['mtime', 'created_at', 'name', 'size'].includes(data.sort_key || '')
-        ? data.sort_key
+      // 复用图库的公开配置请求；并发时不会为收藏页再单独发一份 /api/config。
+      const cfg = await shared.ensureConfig()
+      const preferredSort = ['mtime', 'created_at', 'name', 'size'].includes(cfg.sort_key || '')
+        ? cfg.sort_key
         : undefined
-      listSort.applyDefault(preferredSort, data.sort_dir)
+      listSort.applyDefault(preferredSort, cfg.sort_dir)
       configLoaded = true
     } catch {
       // 后端未启动时保留默认每页数量。

@@ -1,5 +1,3 @@
-import type { ClientConfig } from './useGallery'
-
 export interface ArchiveItem {
   id: number
   name: string
@@ -88,10 +86,8 @@ export function useArchiveGallery() {
   async function ensureConfig() {
     if (configLoaded) return
     try {
-      const data = await api<Partial<ClientConfig>>('/api/config')
-      if (!shared.clientConfig.value.version) {
-        shared.clientConfig.value = { ...shared.clientConfig.value, ...data }
-      }
+      // 复用图库的公开配置请求；压缩包页不再单独拉一份并覆盖全局配置。
+      const data = await shared.ensureConfig()
       // 压缩包库没有拍摄/创建时间口径。设置为创建时间时回退文件名。
       const preferredSort =
         data.sort_key === 'created_at'

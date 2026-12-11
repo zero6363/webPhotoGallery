@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// 认证密钥在进程内缓存，避免每个图片/配置请求都去抢 SQLite 锁查 meta。
+    secret: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +124,7 @@ impl Db {
         )?;
         let db = Self {
             conn: Mutex::new(conn),
+            secret: Mutex::new(None),
         };
         db.init_schema()?;
         Ok(db)
@@ -345,6 +348,22 @@ impl Db {
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// 读取认证密钥；首次读取后缓存在内存，后续请求不再抢数据库锁。
+    pub fn auth_secret(&self) -> Option<String> {
+        if let Ok(cache) = self.secret.lock() {
+            if let Some(value) = cache.as_ref() {
+                return Some(value.clone());
+            }
+        }
+        let value = self.get_meta("db_secret");
+        if let Some(ref secret) = value {
+            if let Ok(mut cache) = self.secret.lock() {
+                *cache = Some(secret.clone());
+            }
+        }
+        value
     }
 
     pub fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
