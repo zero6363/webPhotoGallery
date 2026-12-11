@@ -1212,10 +1212,10 @@ html.light .back-to-top:hover {
 
 .photo-favorite {
   position: absolute;
-  top: 7px;
-  right: 8px;
-  width: 22px;
-  height: 22px;
+  top: clamp(2px, 2.9cqi, 8px);
+  right: clamp(2px, 2.9cqi, 8px);
+  width: clamp(9px, 12cqi, 26px);
+  height: clamp(9px, 12cqi, 26px);
   display: grid;
   place-items: center;
   padding: 0;
@@ -1228,10 +1228,17 @@ html.light .back-to-top:hover {
 }
 
 .photo-favorite svg {
-  width: 18px;
-  height: 18px;
+  width: clamp(7px, 9.6cqi, 21px);
+  height: clamp(7px, 9.6cqi, 21px);
   fill: currentColor;
   stroke: none;
+}
+
+/* 极端窄列（手机 12-16 列）没有足够空间，避免半个爱心被裁切。 */
+@container (max-width: 34px) {
+  .photo-favorite {
+    display: none;
+  }
 }
 
 html.light .photo-favorite {
