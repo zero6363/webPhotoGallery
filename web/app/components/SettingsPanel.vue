@@ -1666,7 +1666,7 @@ onBeforeUnmount(() => {
                 aria-label="图片间距（像素）"
                 @blur="normalizeGridGap"
               />
-              <small>同时控制图片卡片左右和上下的外边距，单位像素，范围 0-200。填 0 时卡片紧挨，仍保留 1px 描边。</small>
+              <small>同时控制图片卡片左右和上下的外边距，单位像素，范围 0-200。填 0 时卡片完全紧挨，不再保留描边。</small>
             </label>
             <label class="field">
               <span>图片圆角</span>

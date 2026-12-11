@@ -14876,3 +14876,10 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
 .archive-feature {
   border-radius: var(--grid-radius, 3px);
 }
+
+/* 图片卡片不再保留外描边，避免间距为 0 时仍出现分隔线。 */
+.photo-card,
+.photo-skeleton.is-card {
+  border: 0 !important;
+  box-shadow: none;
+}
