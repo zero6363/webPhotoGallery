@@ -1136,6 +1136,7 @@ html.light .back-to-top:hover {
   width: 100%;
   overflow: hidden;
   background: #11151c;
+  container-type: inline-size;
 }
 
 .photo-img {
@@ -1258,22 +1259,38 @@ html.light .photo-favorite {
   background: rgba(90, 20, 50, 0.55);
 }
 
+/* 播放按钮跟随缩略图宽度缩放，列数越多越小，避免遮住画面。 */
 .photo-play {
   position: absolute;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  width: 42px;
-  height: 42px;
+  width: 32px;
+  height: 32px;
+  width: clamp(12px, 14cqi, 32px);
+  height: clamp(12px, 14cqi, 32px);
   display: grid;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 50%;
-  background: rgba(6, 9, 14, 0.55);
+  background: rgba(6, 9, 14, 0.3);
   color: #fff;
-  font-size: 19px;
-  backdrop-filter: blur(8px);
+  font-size: 15px;
+  font-size: clamp(7px, 6.5cqi, 15px);
+  opacity: 0.5;
+  backdrop-filter: blur(4px);
   pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+@container (max-width: 44px) {
+  .photo-play {
+    display: none;
+  }
+}
+
+.photo-card:hover .photo-play {
+  opacity: 0.78;
 }
 
 .photo-info {
