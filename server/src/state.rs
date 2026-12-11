@@ -153,6 +153,9 @@ pub struct AppState {
     pub archive_cache_worker_running: Arc<AtomicBool>,
     pub thumb_locks: Arc<Mutex<HashSet<String>>>,
     pub ffmpeg: Arc<RwLock<Option<PathBuf>>>,
+    /// ffmpeg 版本号只在启动、保存配置或手动测试时读取一次；
+    /// 读取设置页只返回这里的缓存值，避免每次请求都启动子进程。
+    pub ffmpeg_version: Arc<RwLock<Option<String>>>,
     pub migrate: Arc<Mutex<crate::migrate::Status>>,
     /// Desktop shell polls this flag and restarts the whole client when set.
     pub restart_requested: Arc<AtomicBool>,
@@ -170,6 +173,9 @@ impl AppState {
         let db = Db::open(&base.join("gallery.db"))?;
         db.ensure_secret()?;
         let ffmpeg = detect_ffmpeg(&cfg);
+        let ffmpeg_version = ffmpeg
+            .as_deref()
+            .and_then(|path| ffmpeg_cached_version(&db, path));
         let state = Self {
             base: Arc::new(base),
             config: Arc::new(RwLock::new(cfg)),
@@ -184,6 +190,7 @@ impl AppState {
             archive_cache_worker_running: Arc::new(AtomicBool::new(false)),
             thumb_locks: Arc::new(Mutex::new(HashSet::new())),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
+            ffmpeg_version: Arc::new(RwLock::new(ffmpeg_version)),
             migrate: Arc::new(Mutex::new(Default::default())),
             restart_requested: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
@@ -219,6 +226,19 @@ impl AppState {
 
     pub fn ffmpeg_path(&self) -> Option<PathBuf> {
         self.ffmpeg.read().unwrap().clone()
+    }
+
+    pub fn ffmpeg_version(&self) -> Option<String> {
+        self.ffmpeg_version.read().unwrap().clone()
+    }
+
+    pub fn set_ffmpeg(&self, path: Option<PathBuf>, version: Option<String>) {
+        if let Ok(mut current) = self.ffmpeg.write() {
+            *current = path;
+        }
+        if let Ok(mut current) = self.ffmpeg_version.write() {
+            *current = version;
+        }
     }
 
     pub fn refresh_scan_counts(&self) {
@@ -337,11 +357,11 @@ impl AppState {
 }
 
 pub fn detect_ffmpeg(cfg: &Config) -> Option<PathBuf> {
+    // 配置里保存过路径就只认这个路径：不再扫描 PATH 和常见安装位置，
+    // 避免设置页读取时去触碰系统环境或失效盘符。
     if !cfg.ffmpeg_path.trim().is_empty() {
         let p = PathBuf::from(&cfg.ffmpeg_path);
-        if p.is_file() {
-            return Some(p);
-        }
+        return p.is_file().then_some(p);
     }
     if let Some(p) = find_in_path("ffmpeg.exe") {
         return Some(p);
@@ -368,6 +388,19 @@ pub fn detect_ffmpeg(cfg: &Config) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 读取缓存的 ffmpeg 版本号；只有路径变化或从未记录时才执行一次 `-version`。
+pub fn ffmpeg_cached_version(db: &Db, path: &Path) -> Option<String> {
+    let path_text = crate::util::path_string(path);
+    if db.get_meta("ffmpeg_version_path").as_deref() != Some(path_text.as_str()) {
+        let version = ffmpeg_version(path)?;
+        let _ = db.set_meta("ffmpeg_version_path", &path_text);
+        let _ = db.set_meta("ffmpeg_version_text", &version);
+        return Some(version);
+    }
+    db.get_meta("ffmpeg_version_text")
+        .filter(|value| !value.trim().is_empty())
 }
 
 pub fn find_in_path(name: &str) -> Option<PathBuf> {

@@ -71,6 +71,11 @@ impl RunningServer {
             match thumbs::clear_image_cache(&state) {
                 Ok(freed) => {
                     let _ = state.db.set_meta("thumb_render_spec", &render_spec);
+                    // 缩略图缓存刚刚被整体清空，同步失效旧的占用统计。
+                    let _ = state.db.set_meta("cache_image_bytes", "0");
+                    let _ = state
+                        .db
+                        .set_meta("cache_measured_at", &crate::util::now_local_string());
                     if freed > 0 {
                         println!("已清理旧版本缩略图缓存（{} 字节）", freed);
                     }

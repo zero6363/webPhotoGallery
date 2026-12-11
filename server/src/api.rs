@@ -6,7 +6,7 @@ use crate::db::MediaFull;
 use crate::db::{ArchiveEntryRow, ArchiveFull};
 use crate::migrate;
 use crate::scan;
-use crate::state::{detect_ffmpeg, ffmpeg_version, AppState};
+use crate::state::{detect_ffmpeg, ffmpeg_cached_version, AppState};
 use crate::thumbs;
 use crate::util;
 use axum::body::Body;
@@ -359,6 +359,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/fs/list", get(fs_list))
         .route("/api/ffmpeg/test", post(ffmpeg_test))
         .route("/api/cache", get(cache_info))
+        .route("/api/cache/measure", post(cache_measure))
         .route("/api/cache/clear", post(cache_clear))
         .route("/api/app/open-browser", post(open_browser))
         .route("/api/app/restart", post(restart_client))
@@ -678,6 +679,8 @@ async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
         "detail_show_original": cfg.detail_show_original,
         "has_ffmpeg": ffmpeg.is_some(),
         "ffmpeg_path": ffmpeg.as_ref().map(|p| util::path_string(p)).unwrap_or_default(),
+        // 是否启用访问密码：只从配置读取，客户端不需要额外探测认证接口。
+        "password_enabled": !cfg.password.is_empty(),
         "show_file_name": cfg.show_file_name,
         "show_file_size": cfg.show_file_size,
         "show_dimensions": cfg.show_dimensions,
@@ -1910,6 +1913,8 @@ async fn archive_cache_clear(State(state): State<AppState>) -> ApiResult<Json<Js
     let freed = tokio::task::spawn_blocking(move || archive_cache::clear_all(&st))
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    let image = cached_cache_bytes(&state, CACHE_IMAGE_BYTES_META);
+    store_cache_sizes(&state, image, 0);
     Ok(Json(json!({"ok": true, "freed_bytes": freed})))
 }
 
@@ -2526,7 +2531,7 @@ async fn migrate_status(State(state): State<AppState>) -> impl IntoResponse {
 fn settings_view(state: &AppState) -> SettingsView {
     let cfg = state.config();
     let ffmpeg = state.ffmpeg_path();
-    let version = ffmpeg.as_ref().and_then(|p| ffmpeg_version(p));
+    let version = state.ffmpeg_version();
     let cache_root = cfg.cache_dir.trim_end_matches(['\\', '/']);
     let thumb_cache_dir = if cfg.thumb_cache_dir.trim().is_empty() {
         format!("{cache_root}/thumbs")
@@ -2961,8 +2966,11 @@ async fn put_settings(
     cfg.ensure_dirs(&state.base)?;
     cfg.save(&state.base)?;
     let detected = detect_ffmpeg(&cfg);
+    let detected_version = detected
+        .as_deref()
+        .and_then(|path| ffmpeg_cached_version(&state.db, path));
     *state.config.write().unwrap() = cfg.clone();
-    *state.ffmpeg.write().unwrap() = detected;
+    state.set_ffmpeg(detected, detected_version);
 
     // 逐目录扫描内容是“当前可见内容”的一部分：关闭照片/视频或压缩包扫描后，
     // 立即移除旧索引，避免设置页保存后图库仍显示已排除的文件。
@@ -2985,6 +2993,10 @@ async fn put_settings(
                     let _ = state
                         .db
                         .set_meta("thumb_render_spec", &thumbs::render_spec(&state.config()));
+                    let _ = state.db.set_meta("cache_image_bytes", "0");
+                    let _ = state
+                        .db
+                        .set_meta("cache_measured_at", &util::now_local_string());
                     thumb_cache_cleared = true;
                 }
                 Ok(Err(err)) => thumb_cache_error = Some(err.to_string()),
@@ -3043,7 +3055,7 @@ async fn ffmpeg_test(
             "version": null,
         })));
     }
-    let version = ffmpeg_version(&path);
+    let version = ffmpeg_cached_version(&state.db, &path);
     Ok(Json(json!({
         "ok": version.is_some(),
         "message": version.as_deref().unwrap_or("无法执行 ffmpeg -version"),
@@ -3052,24 +3064,128 @@ async fn ffmpeg_test(
     })))
 }
 
-async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
-    let st = state.clone();
-    let total = tokio::task::spawn_blocking(move || thumbs::cache_size_bytes(&st))
-        .await
-        .unwrap_or(0);
-    let st = state.clone();
-    let archive = tokio::task::spawn_blocking(move || archive_cache::cache_size_bytes(&st))
-        .await
-        .unwrap_or(0);
-    let image = total.saturating_sub(archive);
-    Json(json!({
+const CACHE_IMAGE_BYTES_META: &str = "cache_image_bytes";
+const CACHE_ARCHIVE_BYTES_META: &str = "cache_archive_bytes";
+const CACHE_MEASURED_AT_META: &str = "cache_measured_at";
+
+fn cached_cache_bytes(state: &AppState, key: &str) -> u64 {
+    state
+        .db
+        .get_meta(key)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn cache_measured_at(state: &AppState) -> Option<String> {
+    state
+        .db
+        .get_meta(CACHE_MEASURED_AT_META)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn store_cache_sizes(state: &AppState, image: u64, archive: u64) {
+    let _ = state.db.set_meta(CACHE_IMAGE_BYTES_META, &image.to_string());
+    let _ = state
+        .db
+        .set_meta(CACHE_ARCHIVE_BYTES_META, &archive.to_string());
+    let _ = state
+        .db
+        .set_meta(CACHE_MEASURED_AT_META, &util::now_local_string());
+}
+
+fn cache_info_json(state: &AppState) -> JsonValue {
+    let image = cached_cache_bytes(state, CACHE_IMAGE_BYTES_META);
+    let archive = cached_cache_bytes(state, CACHE_ARCHIVE_BYTES_META);
+    let total = image.saturating_add(archive);
+    let measured_at = cache_measured_at(state);
+    json!({
         "thumb_bytes": total,
         "thumb_mb": mb(total),
         "image_bytes": image,
         "image_mb": mb(image),
         "archive_bytes": archive,
         "archive_mb": mb(archive),
-    }))
+        // 只有统计过一次才展示数字，避免把“未统计”误显示成 0 MB。
+        "known": measured_at.is_some(),
+        "measured_at": measured_at,
+    })
+}
+
+async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
+    // 只返回上次统计结果，不在每次打开设置页时遍历缓存目录。
+    Json(cache_info_json(&state))
+}
+
+#[derive(Deserialize)]
+struct CacheMeasurePayload {
+    target: String,
+}
+
+async fn cache_measure(
+    State(state): State<AppState>,
+    Json(payload): Json<CacheMeasurePayload>,
+) -> ApiResult<Json<JsonValue>> {
+    ensure_cache_idle(&state)?;
+    match payload.target.trim().to_ascii_lowercase().as_str() {
+        "images" => {
+            let st = state.clone();
+            let image = tokio::task::spawn_blocking(move || thumbs::image_cache_size_bytes(&st))
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let archive = cached_cache_bytes(&state, CACHE_ARCHIVE_BYTES_META);
+            store_cache_sizes(&state, image, archive);
+            Ok(Json(json!({
+                "ok": true,
+                "target": "images",
+                "image_bytes": image,
+                "image_mb": mb(image),
+            })))
+        }
+        "archives" => {
+            let st = state.clone();
+            let archive =
+                tokio::task::spawn_blocking(move || archive_cache::cache_size_bytes(&st))
+                    .await
+                    .map_err(|e| {
+                        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                    })?;
+            let image = cached_cache_bytes(&state, CACHE_IMAGE_BYTES_META);
+            store_cache_sizes(&state, image, archive);
+            Ok(Json(json!({
+                "ok": true,
+                "target": "archives",
+                "archive_bytes": archive,
+                "archive_mb": mb(archive),
+            })))
+        }
+        "orphans" => {
+            let st = state.clone();
+            let (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned) =
+                tokio::task::spawn_blocking(move || {
+                    let (thumb_bytes, media_cleaned) = thumbs::missing_source_cache_bytes(&st);
+                    let (archive_bytes, archives_cleaned) =
+                        archive_cache::missing_source_cache_bytes(&st);
+                    (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned)
+                })
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(json!({
+                "ok": true,
+                "target": "orphans",
+                "freed_bytes": thumb_bytes.saturating_add(archive_bytes),
+                "thumb_bytes": thumb_bytes,
+                "thumb_mb": mb(thumb_bytes),
+                "archive_bytes": archive_bytes,
+                "archive_mb": mb(archive_bytes),
+                "media_cleaned": media_cleaned,
+                "archives_cleaned": archives_cleaned,
+            })))
+        }
+        _ => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "未知的缓存统计类型",
+        )),
+    }
 }
 
 async fn server_info(State(state): State<AppState>) -> impl IntoResponse {
@@ -3112,6 +3228,7 @@ async fn cache_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     let spec = thumbs::render_spec(&state.config());
     let _ = state.db.set_meta("thumb_render_spec", &spec);
+    store_cache_sizes(&state, 0, 0);
     Ok(Json(json!({"ok": true, "freed_bytes": freed})))
 }
 
@@ -3123,6 +3240,8 @@ async fn cache_image_clear(State(state): State<AppState>) -> ApiResult<Json<Json
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     let spec = thumbs::render_spec(&state.config());
     let _ = state.db.set_meta("thumb_render_spec", &spec);
+    let archive = cached_cache_bytes(&state, CACHE_ARCHIVE_BYTES_META);
+    store_cache_sizes(&state, 0, archive);
     Ok(Json(json!({"ok": true, "freed_bytes": freed})))
 }
 
@@ -3138,6 +3257,10 @@ async fn cache_orphan_clear(State(state): State<AppState>) -> ApiResult<Json<Jso
         })
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let image = cached_cache_bytes(&state, CACHE_IMAGE_BYTES_META).saturating_sub(thumb_bytes);
+    let archive =
+        cached_cache_bytes(&state, CACHE_ARCHIVE_BYTES_META).saturating_sub(archive_bytes);
+    store_cache_sizes(&state, image, archive);
     Ok(Json(json!({
         "ok": true,
         "freed_bytes": thumb_bytes + archive_bytes,

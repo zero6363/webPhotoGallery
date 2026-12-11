@@ -380,6 +380,23 @@ pub fn drop_missing_source_caches(state: &AppState) -> (u64, usize) {
     (freed, cleaned)
 }
 
+/// 只统计不删除：设置页确认清理失效缓存前展示预计释放空间。
+pub fn missing_source_cache_bytes(state: &AppState) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut cleaned = 0usize;
+    for (id, path, _) in state.db.all_archive_paths() {
+        if Path::new(&path).is_file() {
+            continue;
+        }
+        let Some(archive) = state.db.archive_by_id(id) else {
+            continue;
+        };
+        bytes += dir_size_bytes(&cache_dir(state, &archive));
+        cleaned += 1;
+    }
+    (bytes, cleaned)
+}
+
 pub fn clear_all(state: &AppState) -> Result<u64> {
     let root = state.config().zip_cache_root(&state.base);
     let bytes = dir_size_bytes(&root);

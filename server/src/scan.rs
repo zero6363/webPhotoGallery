@@ -130,6 +130,7 @@ fn is_cancelled(state: &AppState) -> bool {
 
 fn finish_cancelled_scan(state: &AppState, started: Instant) -> ScanOutcome {
     state.refresh_scan_counts();
+    let _ = state.db.set_meta("cache_measured_at", "");
     let (done, total, added, updated, skipped, errors) = state
         .scan
         .lock()
@@ -1116,6 +1117,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     }
     state.db.set_meta("last_scan_at", &util::now_local_string())?;
     state.db.set_meta("scan_done", "1")?;
+    // 扫描会大量补生成缩略图，旧的缓存占用统计不再可信；
+    // 置空后设置页显示“尚未统计”，等用户点击清理时再重新统计。
+    let _ = state.db.set_meta("cache_measured_at", "");
     state.refresh_scan_counts();
     let cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
     let (thumb_total, thumb_done, thumb_errors, thumb_skipped) = state

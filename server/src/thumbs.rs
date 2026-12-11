@@ -495,6 +495,63 @@ pub fn drop_missing_source_caches(state: &AppState) -> (u64, usize) {
     (freed, cleaned)
 }
 
+/// 只统计不删除：用于设置页点击“清理失效缓存”时先展示预计释放空间。
+pub fn missing_source_cache_bytes(state: &AppState) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut cleaned = 0usize;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for (_, path, _, _, thumb_key, _, missing) in state.db.all_media_paths() {
+        if missing != 0 || thumb_key.is_empty() || Path::new(&path).is_file() {
+            continue;
+        }
+        cleaned += 1;
+        if !seen_keys.insert(thumb_key.clone()) {
+            continue;
+        }
+        bytes += cache_bytes_for_key(state, &thumb_key);
+    }
+    (bytes, cleaned)
+}
+
+fn cache_bytes_for_key(state: &AppState, key: &str) -> u64 {
+    if key.is_empty() {
+        return 0;
+    }
+    let root = state.config().thumb_root(&state.base);
+    let prefix = if key.len() >= 2 { &key[..2] } else { "00" };
+    let mut bytes = 0u64;
+    for folder in ["images", "videos"] {
+        let dir = root.join(folder).join(prefix);
+        for kind in ["grid", "preview"] {
+            bytes += dir_bytes_with_prefix(&dir, &format!("{}_{}", key, kind));
+        }
+    }
+    let legacy_dir = root.join(prefix);
+    for kind in ["grid", "preview"] {
+        bytes += dir_bytes_with_prefix(&legacy_dir, &format!("{}_{}", key, kind));
+    }
+    bytes
+}
+
+fn dir_bytes_with_prefix(dir: &Path, prefix: &str) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut bytes = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(prefix) && name.ends_with(".jpg") {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+    bytes
+}
+
 fn dir_size_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
@@ -510,6 +567,11 @@ fn dir_size_bytes(root: &Path) -> u64 {
 pub fn cache_size_bytes(state: &AppState) -> u64 {
     let cfg = state.config();
     dir_size_bytes(&cfg.thumb_root(&state.base)) + dir_size_bytes(&cfg.zip_cache_root(&state.base))
+}
+
+/// 只统计图片/视频缩略图目录（不含压缩包缓存），供缓存占用展示使用。
+pub fn image_cache_size_bytes(state: &AppState) -> u64 {
+    dir_size_bytes(&state.config().thumb_root(&state.base))
 }
 
 pub fn clear_cache(state: &AppState) -> Result<u64, std::io::Error> {

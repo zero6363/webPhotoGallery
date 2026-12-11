@@ -13,6 +13,18 @@ export function useAuth() {
       const headers = new Headers()
       const token = localStorage.getItem('gallery.client_token')
       if (token) headers.set('x-gallery-client', token)
+      // 先读公开配置里的 password_enabled：未开启密码时不必再请求认证状态。
+      const publicConfig = await $fetch<{ password_enabled?: boolean; version?: string }>(
+        '/api/config',
+        { headers }
+      )
+      if (publicConfig?.password_enabled === false) {
+        required.value = false
+        authed.value = true
+        version.value = publicConfig.version || version.value
+        checked.value = true
+        return
+      }
       const data = await $fetch<{ required: boolean; authed: boolean; version: string }>(
         '/api/auth/status',
         { headers }

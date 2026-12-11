@@ -1486,6 +1486,56 @@ html.light .photo-favorite {
   color: var(--faint);
 }
 
+/* 时间线：搜索与时间线设置共用一条工具栏；空间不足时整体换行。 */
+.timeline-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin: 0 0 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+}
+
+.timeline-toolbar .gallery-list-toolbar-right {
+  flex: 1 1 260px;
+  width: auto;
+  min-width: 0;
+  margin-left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.timeline-toolbar .search-box {
+  flex: 1 1 220px;
+  width: auto;
+  max-width: 360px;
+}
+
+.timeline-toolbar .timeline-settings {
+  flex: 0 1 auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+}
+
+.timeline-toolbar .timeline-settings-hint {
+  display: none;
+  white-space: nowrap;
+}
+
+@media (min-width: 1280px) {
+  .timeline-toolbar .timeline-settings-hint {
+    display: inline;
+  }
+}
+
 .timeline-grid {
   position: relative;
   display: block;
@@ -6188,6 +6238,31 @@ html.dark .error-primary {
   }
   .timeline-head {
     margin: 0 0 8px;
+  }
+  /* 时间线工具栏：手机上搜索占一行，跨度/按小时/列数换到第二行。 */
+  .timeline-toolbar {
+    gap: 8px;
+    padding: 8px 10px;
+    margin-bottom: 12px;
+  }
+  .timeline-toolbar .gallery-list-toolbar-right {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+  }
+  .timeline-toolbar .search-box {
+    flex: 1 1 100%;
+    max-width: none;
+  }
+  .timeline-toolbar .timeline-settings {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+  .timeline-toolbar .timeline-hour-text {
+    display: none;
+  }
+  .timeline-toolbar .timeline-settings-hint {
+    display: none;
   }
   .timeline-settings {
     gap: 7px 10px;

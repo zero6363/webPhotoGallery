@@ -1231,7 +1231,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="toolbar gallery-toolbar">
+    <div v-if="displayMode !== 'timeline'" class="toolbar gallery-toolbar">
       <GalleryListToolbar
         v-if="showToolbarFilters"
         :search="search"
@@ -1257,6 +1257,45 @@ onBeforeUnmount(() => {
         @jump="goToPage"
       />
       <span v-if="pageNotice" class="gallery-page-notice" role="status">{{ pageNotice }}</span>
+    </div>
+
+    <div v-if="displayMode === 'timeline'" class="timeline-toolbar">
+      <GalleryListToolbar
+        v-if="showToolbarFilters"
+        :search="search"
+        :show-sort="false"
+        :show-columns="false"
+        :show-page-jump="false"
+        :show-page-summary="false"
+        @update:search="search = $event"
+      />
+      <div class="timeline-settings">
+        <label class="timeline-setting">
+          <span>跨度</span>
+          <select v-model="timelineSpan" aria-label="时间线跨度">
+            <option v-for="option in timelineSpanOptions" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </option>
+          </select>
+        </label>
+        <label v-if="timelineSpan === 'day'" class="timeline-setting timeline-hour-setting" title="当天按小时分隔">
+          <ToggleSwitch v-model="timelineHourDetail" label="当天按小时分隔" />
+          <span class="timeline-hour-text">当天按小时分隔</span>
+        </label>
+        <div class="timeline-setting timeline-column-setting">
+          <span>列数上限</span>
+          <div class="column-control timeline-column-control" title="时间线每组最多显示多少列">
+            <button type="button" aria-label="减少时间线列数" :disabled="timelineColumns <= 1" @click="stepTimelineColumns(-1)">
+              <UIcon name="i-lucide-minus" />
+            </button>
+            <span>{{ timelineColumns }}</span>
+            <button type="button" aria-label="增加时间线列数" :disabled="timelineColumns >= TIMELINE_MAX_COLUMNS" @click="stepTimelineColumns(1)">
+              <UIcon name="i-lucide-plus" />
+            </button>
+          </div>
+        </div>
+        <span class="timeline-settings-hint">每组按图片数收窄 · 越久远越接近绝对日期</span>
+      </div>
     </div>
 
     <div v-if="folder" class="folder-chip-row">
@@ -1285,34 +1324,6 @@ onBeforeUnmount(() => {
     </button>
 
     <template v-if="displayMode === 'timeline'">
-      <div class="timeline-settings">
-        <span class="timeline-settings-title">时间线设置</span>
-        <label class="timeline-setting">
-          <span>跨度</span>
-          <select v-model="timelineSpan" aria-label="时间线跨度">
-            <option v-for="option in timelineSpanOptions" :key="option.value" :value="option.value">
-              {{ option.label }}
-            </option>
-          </select>
-        </label>
-        <label v-if="timelineSpan === 'day'" class="timeline-setting timeline-hour-setting">
-          <ToggleSwitch v-model="timelineHourDetail" label="当天按小时分隔" />
-          <span>当天按小时分隔</span>
-        </label>
-        <div class="timeline-setting timeline-column-setting">
-          <span>列数上限</span>
-          <div class="column-control timeline-column-control" title="时间线每组最多显示多少列">
-            <button type="button" aria-label="减少时间线列数" :disabled="timelineColumns <= 1" @click="stepTimelineColumns(-1)">
-              <UIcon name="i-lucide-minus" />
-            </button>
-            <span>{{ timelineColumns }}</span>
-            <button type="button" aria-label="增加时间线列数" :disabled="timelineColumns >= TIMELINE_MAX_COLUMNS" @click="stepTimelineColumns(1)">
-              <UIcon name="i-lucide-plus" />
-            </button>
-          </div>
-        </div>
-        <span class="timeline-settings-hint">每组按图片数收窄 · 越久远越接近绝对日期</span>
-      </div>
       <PhotoGrid
         v-if="!timelineGroups.length"
         :items="items"

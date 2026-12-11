@@ -235,16 +235,36 @@ const passwordStatePending = computed(
     (!!settings.value?.password_required && !passwordEnabled.value) ||
     (!settings.value?.password_required && passwordEnabled.value)
 )
+interface CacheInfo {
+  thumb_bytes: number
+  thumb_mb: number
+  image_bytes: number
+  image_mb: number
+  archive_bytes: number
+  archive_mb: number
+  known: boolean
+  measured_at: string | null
+}
+
 const testing = ref(false)
 const ffmpegResult = ref<FfmpegResult | null>(null)
-const cache = ref({
+const cache = ref<CacheInfo>({
   thumb_bytes: 0,
   thumb_mb: 0,
   image_bytes: 0,
   image_mb: 0,
   archive_bytes: 0,
-  archive_mb: 0
+  archive_mb: 0,
+  known: false,
+  measured_at: null
 })
+// 点击清理时才统计，确认弹窗展示预计释放空间。
+const measuringImages = ref(false)
+const measuringArchive = ref(false)
+const measuringOrphans = ref(false)
+const imageMeasureMb = ref(0)
+const archiveMeasureMb = ref(0)
+const orphanMeasure = ref({ total_mb: 0, thumb_mb: 0, archive_mb: 0, media: 0, archives: 0 })
 const server = ref<ServerInfo | null>(null)
 const serverLoading = ref(true)
 const serverError = ref(false)
@@ -835,7 +855,8 @@ async function load() {
 
 async function loadCache() {
   try {
-    cache.value = await api('/api/cache')
+    const data = await api<CacheInfo>('/api/cache')
+    cache.value = { ...cache.value, ...data }
   } catch {
     // 缓存信息不是关键路径
   }
@@ -1310,9 +1331,43 @@ async function confirmRestartClient() {
   }
 }
 
-function requestClearImageCache() {
-  if (!ensureCacheCanClear()) return
-  confirmImageCacheOpen.value = true
+function formatMb(value: number) {
+  const n = Number(value) || 0
+  return (Math.round(n * 10) / 10).toFixed(1)
+}
+
+const imageCacheMessage = computed(
+  () =>
+    `images（图片）和 videos（视频封面）两个子目录会被删除；本次预计释放 ${formatMb(imageMeasureMb.value)} MB。原图、索引和压缩包缓存不受影响，下次浏览或扫描时会重新生成。`
+)
+
+const archiveCacheMessage = computed(
+  () =>
+    `所有已打开压缩包的解压原图和压缩包封面缓存都会被删除；本次预计释放 ${formatMb(archiveMeasureMb.value)} MB。图片与视频缩略图不受影响，下次打开压缩包时会重新生成。`
+)
+
+const orphanCacheMessage = computed(
+  () =>
+    `只删除数据库中源文件已不存在的图片/视频缩略图、压缩包解压缓存和封面；本次预计释放 ${formatMb(orphanMeasure.value.total_mb)} MB（缩略图 ${formatMb(orphanMeasure.value.thumb_mb)} MB，压缩包 ${formatMb(orphanMeasure.value.archive_mb)} MB，涉及 ${orphanMeasure.value.media} 条媒体记录、${orphanMeasure.value.archives} 个压缩包）。源文件还在的缓存不会被删除，索引记录也不会被删除。`
+)
+
+async function requestClearImageCache() {
+  if (!ensureCacheCanClear() || measuringImages.value) return
+  measuringImages.value = true
+  error.value = ''
+  try {
+    const result = await api<{ image_mb: number }>('/api/cache/measure', {
+      method: 'POST',
+      body: { target: 'images' }
+    })
+    imageMeasureMb.value = Number(result?.image_mb) || 0
+    await loadCache()
+    confirmImageCacheOpen.value = true
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '统计缩略图缓存大小失败'
+  } finally {
+    measuringImages.value = false
+  }
 }
 
 async function confirmClearImageCache() {
@@ -1334,9 +1389,23 @@ async function confirmClearImageCache() {
   }
 }
 
-function requestClearArchiveCache() {
-  if (!ensureCacheCanClear()) return
-  confirmArchiveCacheOpen.value = true
+async function requestClearArchiveCache() {
+  if (!ensureCacheCanClear() || measuringArchive.value) return
+  measuringArchive.value = true
+  error.value = ''
+  try {
+    const result = await api<{ archive_mb: number }>('/api/cache/measure', {
+      method: 'POST',
+      body: { target: 'archives' }
+    })
+    archiveMeasureMb.value = Number(result?.archive_mb) || 0
+    await loadCache()
+    confirmArchiveCacheOpen.value = true
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '统计压缩包缓存大小失败'
+  } finally {
+    measuringArchive.value = false
+  }
 }
 
 async function confirmClearArchiveCache() {
@@ -1358,9 +1427,31 @@ async function confirmClearArchiveCache() {
   }
 }
 
-function requestClearOrphanCache() {
-  if (!ensureCacheCanClear()) return
-  confirmOrphanCacheOpen.value = true
+async function requestClearOrphanCache() {
+  if (!ensureCacheCanClear() || measuringOrphans.value) return
+  measuringOrphans.value = true
+  error.value = ''
+  try {
+    const result = await api<{
+      freed_bytes: number
+      thumb_bytes: number
+      archive_bytes: number
+      media_cleaned: number
+      archives_cleaned: number
+    }>('/api/cache/measure', { method: 'POST', body: { target: 'orphans' } })
+    orphanMeasure.value = {
+      total_mb: Number(result?.freed_bytes || 0) / 1024 / 1024,
+      thumb_mb: Number(result?.thumb_bytes || 0) / 1024 / 1024,
+      archive_mb: Number(result?.archive_bytes || 0) / 1024 / 1024,
+      media: Number(result?.media_cleaned || 0),
+      archives: Number(result?.archives_cleaned || 0)
+    }
+    confirmOrphanCacheOpen.value = true
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '统计失效缓存大小失败'
+  } finally {
+    measuringOrphans.value = false
+  }
 }
 
 async function confirmClearOrphanCache() {
@@ -2088,31 +2179,33 @@ onBeforeUnmount(() => {
           <div class="settings-row">
             <div class="settings-label">
               <strong>图片与视频缩略图缓存</strong>
-              <span>当前占用 {{ cache.image_mb }} MB，包含 images（图片）和 videos（视频封面）两个子目录。</span>
+              <span v-if="cache.known">上次统计 {{ cache.image_mb }} MB<template v-if="cache.measured_at">（{{ cache.measured_at }}）</template>，包含 images（图片）和 videos（视频封面）两个子目录。</span>
+              <span v-else>尚未统计占用。点击“清空缩略图缓存”时会先统计大小，确认后再清理。</span>
             </div>
-            <button type="button" class="ghost-btn is-danger" :disabled="clearingImages || scanBusy" @click="requestClearImageCache">
-              <UIcon :name="clearingImages ? 'i-lucide-loader-circle' : 'i-lucide-image-x'" :class="{ 'animate-spin': clearingImages }" />
-              清空缩略图缓存
+            <button type="button" class="ghost-btn is-danger" :disabled="clearingImages || measuringImages || scanBusy" @click="requestClearImageCache">
+              <UIcon :name="clearingImages || measuringImages ? 'i-lucide-loader-circle' : 'i-lucide-image-x'" :class="{ 'animate-spin': clearingImages || measuringImages }" />
+              {{ measuringImages ? '正在统计…' : '清空缩略图缓存' }}
             </button>
           </div>
           <div class="settings-row">
             <div class="settings-label">
               <strong>失效缓存（源文件已删除）</strong>
-              <span>只清理数据库中源文件已不存在的缩略图、压缩包解压缓存和封面；源文件还在的缓存保留。</span>
+              <span>只清理数据库中源文件已不存在的缩略图、压缩包解压缓存和封面；源文件还在的缓存保留。点击后会先统计可释放空间。</span>
             </div>
-            <button type="button" class="ghost-btn is-danger" :disabled="clearingOrphans || scanBusy" @click="requestClearOrphanCache">
-              <UIcon :name="clearingOrphans ? 'i-lucide-loader-circle' : 'i-lucide-eraser'" :class="{ 'animate-spin': clearingOrphans }" />
-              清理失效缓存
+            <button type="button" class="ghost-btn is-danger" :disabled="clearingOrphans || measuringOrphans || scanBusy" @click="requestClearOrphanCache">
+              <UIcon :name="clearingOrphans || measuringOrphans ? 'i-lucide-loader-circle' : 'i-lucide-eraser'" :class="{ 'animate-spin': clearingOrphans || measuringOrphans }" />
+              {{ measuringOrphans ? '正在统计…' : '清理失效缓存' }}
             </button>
           </div>
           <div class="settings-row">
             <div class="settings-label">
               <strong>压缩包缓存</strong>
-              <span>当前占用 {{ cache.archive_mb }} MB，包含已打开压缩包的解压原图和旧版封面缩略图。</span>
+              <span v-if="cache.known">上次统计 {{ cache.archive_mb }} MB<template v-if="cache.measured_at">（{{ cache.measured_at }}）</template>，包含已打开压缩包的解压原图和旧版封面缩略图。</span>
+              <span v-else>尚未统计占用。点击“清空压缩包缓存”时会先统计大小，确认后再清理。</span>
             </div>
-            <button type="button" class="ghost-btn is-danger" :disabled="clearingArchive || scanBusy" @click="requestClearArchiveCache">
-              <UIcon :name="clearingArchive ? 'i-lucide-loader-circle' : 'i-lucide-archive-x'" :class="{ 'animate-spin': clearingArchive }" />
-              清空压缩包缓存
+            <button type="button" class="ghost-btn is-danger" :disabled="clearingArchive || measuringArchive || scanBusy" @click="requestClearArchiveCache">
+              <UIcon :name="clearingArchive || measuringArchive ? 'i-lucide-loader-circle' : 'i-lucide-archive-x'" :class="{ 'animate-spin': clearingArchive || measuringArchive }" />
+              {{ measuringArchive ? '正在统计…' : '清空压缩包缓存' }}
             </button>
           </div>
         </div>
@@ -2331,7 +2424,7 @@ onBeforeUnmount(() => {
       <ConfirmDialog
         :open="confirmImageCacheOpen"
         title="清空缩略图缓存？"
-        message="images（图片）和 videos（视频封面）两个子目录会被删除；原图、索引和压缩包缓存不受影响，下次浏览或扫描时会重新生成。"
+        :message="imageCacheMessage"
         confirm-label="清空缩略图缓存"
         danger
         :busy="clearingImages"
@@ -2342,7 +2435,7 @@ onBeforeUnmount(() => {
       <ConfirmDialog
         :open="confirmOrphanCacheOpen"
         title="清理失效缓存？"
-        message="只删除数据库中源文件已不存在的图片/视频缩略图、压缩包解压缓存和封面。源文件还在的缓存不会被删除，索引记录也不会被删除。"
+        :message="orphanCacheMessage"
         confirm-label="清理失效缓存"
         danger
         :busy="clearingOrphans"
@@ -2353,7 +2446,7 @@ onBeforeUnmount(() => {
       <ConfirmDialog
         :open="confirmArchiveCacheOpen"
         title="清空压缩包缓存？"
-        message="所有已打开压缩包的解压原图和压缩包封面缓存都会被删除；图片与视频缩略图不受影响，下次打开压缩包时会重新生成。"
+        :message="archiveCacheMessage"
         confirm-label="清空压缩包缓存"
         danger
         :busy="clearingArchive"

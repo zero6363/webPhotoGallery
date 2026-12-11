@@ -39,6 +39,8 @@ export interface ClientConfig {
   detail_show_original: boolean
   has_ffmpeg: boolean
   ffmpeg_path: string
+  /// 是否启用访问密码；只从配置读取，不需要额外探测认证接口。
+  password_enabled: boolean
   show_file_name: boolean
   show_file_size: boolean
   show_dimensions: boolean
@@ -86,6 +88,7 @@ const DEFAULT_CONFIG: ClientConfig = {
   detail_show_original: true,
   has_ffmpeg: false,
   ffmpeg_path: '',
+  password_enabled: false,
   show_file_name: true,
   show_file_size: true,
   show_dimensions: true,
