@@ -1163,6 +1163,16 @@ async fn recent() -> impl IntoResponse {
     Json(json!([]))
 }
 
+fn cached_archive_cover(state: &AppState, archive: &ArchiveFull) -> Option<PathBuf> {
+    let idx = archive.cover_entry.filter(|idx| *idx >= 0)?;
+    let path = thumbs::archive_cover_path(state, &archive.fingerprint, idx);
+    let ready = path.is_file()
+        && std::fs::metadata(&path)
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false);
+    ready.then_some(path)
+}
+
 fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &str) -> JsonValue {
     let cache_ready = archive_cache::is_cached(state, archive);
     let progress = state.db.progress_for(archive.id);
@@ -1176,6 +1186,8 @@ fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &st
         .cover_entry
         .and_then(|index| image_entries.iter().find(|entry| entry.index == index))
         .or_else(|| image_entries.first());
+    let cover_url = cached_archive_cover(state, archive)
+        .map(|_| format!("/api/archives/{}/cover?v={}", archive.id, cover_version));
     json!({
         "id": archive.id,
         "name": archive.name,
@@ -1187,7 +1199,7 @@ fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &st
         "image_count": archive.image_count,
         "indexed": archive.indexed,
         "fingerprint": archive.fingerprint,
-        "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", archive.id, cover_version)) } else { json!(null) },
+        "cover": cover_url,
         "cover_width": cover_meta.map(|entry| entry.width).unwrap_or(0),
         "cover_height": cover_meta.map(|entry| entry.height).unwrap_or(0),
         "preview_entries": preview_entries,
@@ -1425,6 +1437,8 @@ async fn archive_detail(
         let cfg = state.config();
         format!("{}-{}", cfg.thumb_size, cfg.thumb_quality)
     };
+    let cover_url = cached_archive_cover(&state, &archive)
+        .map(|_| format!("/api/archives/{}/cover?v={}", id, cover_version));
     Ok(Json(json!({
         "id": archive.id,
         "name": archive.name,
@@ -1436,7 +1450,7 @@ async fn archive_detail(
         "image_count": archive.image_count,
         "indexed": archive.indexed,
         "fingerprint": archive.fingerprint,
-        "cover": if archive.cover_entry.is_some() || archive.image_count > 0 { json!(format!("/api/archives/{}/cover?v={}", id, cover_version)) } else { json!(null) },
+        "cover": cover_url,
         "cache_ready": cache_json.get("ready").and_then(|v| v.as_bool()).unwrap_or(false),
         "entries": entries_json,
         "cache": cache_json,
@@ -1527,52 +1541,34 @@ async fn archive_cover(State(state): State<AppState>, AxumPath(id): AxumPath<i64
     let Some(archive) = state.db.archive_by_id(id) else {
         return (StatusCode::NOT_FOUND, "压缩包不存在").into_response();
     };
-    let cover = archive
-        .cover_entry
-        .or_else(|| state.db.archive_entries(id, true).first().map(|e| e.index))
-        .filter(|idx| *idx >= 0);
-    let Some(idx) = cover else {
-        return (StatusCode::NOT_FOUND, "没有封面图").into_response();
+
+    // 封面只从预扫描/索引阶段写好的缓存读取。缓存缺失时直接返回 404，
+    // 不在这里解压压缩包或重新生成封面，避免滚动书架时产生文件读取卡顿。
+    let Some(cached) = cached_archive_cover(&state, &archive) else {
+        let mut response = (StatusCode::NOT_FOUND, "封面缓存尚未生成").into_response();
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
     };
 
-    // 优先使用扫描阶段或预览阶段生成的封面缓存；没有缓存时只读这一张图，
-    // 不会为了封面重新遍历整个压缩包。
-    let cached = thumbs::archive_cover_path(&state, &archive.fingerprint, idx);
-    let cover_path = if cached.is_file() {
-        Ok(cached)
-    } else {
-        let state_for_cover = state.clone();
-        let archive_path = archive.path.clone();
-        let fingerprint = archive.fingerprint.clone();
-        match tokio::task::spawn_blocking(move || {
-            thumbs::ensure_archive_cover(&state_for_cover, &archive_path, &fingerprint, idx)
-        })
-        .await
-        {
-            Ok(result) => result,
-            Err(err) => Err(anyhow::anyhow!(err.to_string())),
-        }
-    };
-
-    if let Ok(path) = cover_path {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            let mut response = Response::new(Body::from(bytes));
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
-            response.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("private, max-age=86400"),
-            );
-            return response;
-        }
+    if let Ok(bytes) = tokio::fs::read(&cached).await {
+        let mut response = Response::new(Body::from(bytes));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400"),
+        );
+        return response;
     }
 
-    // 旧索引没有封面缓存时，回退到直接读取该条目原图；仍然只读一张。
-    if let Some(entry) = state.db.archive_entry(id, idx) {
-        return serve_archive_entry(&state, &archive, &entry, false, "private, max-age=86400").await;
-    }
-    (StatusCode::NOT_FOUND, "封面暂不可用，打开压缩包后重试").into_response()
+    let mut response = (StatusCode::NOT_FOUND, "封面缓存读取失败").into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn serve_archive_entry(

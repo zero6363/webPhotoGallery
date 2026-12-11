@@ -74,7 +74,7 @@ const DEFAULT_CONFIG: ClientConfig = {
   sort_key: 'mtime',
   sort_dir: 'desc',
   gallery_image_mode: 'thumb',
-  image_layout: 'masonry',
+  image_layout: 'justified',
   grid_gap: 8,
   grid_radius: 3,
   slideshow_interval_ms: 3000,

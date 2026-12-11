@@ -78,6 +78,7 @@ const meta = computed(() => {
     >
       <div
         class="archive-cover"
+        :class="{ 'is-cover-empty': !archive.cover || coverFailed }"
         :style="archive.cover && !coverFailed ? coverStyle : undefined"
       >
         <img
@@ -90,8 +91,13 @@ const meta = computed(() => {
           @error="emit('coverError')"
         />
         <div v-else class="archive-cover-empty">
-          <UIcon name="i-lucide-file-archive" class="archive-icon" />
-          <span>{{ archive.cache_ready ? '预览不可用' : '打开后生成预览' }}</span>
+          <img
+            class="archive-cover-empty-art"
+            src="/images/fallback-empty-frame-card-labeled.webp"
+            alt="加载失败"
+            width="1024"
+            height="1024"
+          />
         </div>
         <span class="archive-ext" :title="`${archiveExtension.toUpperCase()} · ${formatBytes(archive.size)}`">
           {{ archiveExtension.toUpperCase() }}<span v-if="archive.size > 0" class="archive-ext-size">{{ formatCompactBytes(archive.size) }}</span>

@@ -14,7 +14,7 @@ export function useImageLayout() {
     const value = gallery.clientConfig.value.image_layout
     return IMAGE_LAYOUTS.includes(value as ImageLayout)
       ? (value as ImageLayout)
-      : 'masonry'
+      : 'justified'
   })
   const layoutClass = computed(() => `is-layout-${imageLayout.value}`)
   const frameStyleFor = (ratio: number) => {

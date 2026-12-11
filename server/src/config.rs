@@ -117,7 +117,7 @@ fn default_gallery_image_mode() -> String {
 }
 
 fn default_image_layout() -> String {
-    "masonry".into()
+    "justified".into()
 }
 
 fn default_grid_gap() -> u32 {
@@ -393,9 +393,9 @@ mod tests {
     }
 
     #[test]
-    fn missing_image_layout_defaults_to_masonry() {
+    fn missing_image_layout_defaults_to_justified() {
         let cfg: Config = serde_json::from_str(r#"{"host":"127.0.0.1"}"#).unwrap();
-        assert_eq!(cfg.image_layout, "masonry");
+        assert_eq!(cfg.image_layout, "justified");
 
         let cfg: Config =
             serde_json::from_str(r#"{"host":"127.0.0.1","image_layout":"contain"}"#).unwrap();

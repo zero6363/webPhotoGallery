@@ -1171,6 +1171,17 @@ html.light .back-to-top:hover {
   background: linear-gradient(100deg, #12161d 25%, #1a2029 37%, #12161d 63%);
   background-size: 400% 100%;
   animation: shimmer 1.5s ease infinite;
+  overflow: hidden;
+}
+
+.photo-skeleton::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: url("/images/placeholder-mist.webp") center / cover no-repeat;
+  opacity: 0.46;
+  mix-blend-mode: soft-light;
+  pointer-events: none;
 }
 
 .photo-skeleton.is-card {
@@ -1186,13 +1197,24 @@ html.light .back-to-top:hover {
   position: absolute;
   inset: 0;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  background: #0f1319;
-  color: var(--faint);
-  font-size: 11px;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+.photo-frame.is-fallback {
+  background: transparent;
+}
+
+.photo-fallback-art {
+  width: auto;
+  height: 78%;
+  max-width: 66%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  opacity: 0.94;
 }
 
 .photo-fallback svg {
@@ -3561,6 +3583,26 @@ html.light .reader-cache-clear {
   font-size: 26px;
 }
 
+.lightbox-media:has(.lightbox-spinner),
+.archive-viewer-media:has(.lightbox-spinner) {
+  width: min(620px, 86vw);
+  min-height: min(430px, 56vh);
+}
+
+.lightbox-spinner::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: url("/images/placeholder-mist.webp") center / contain no-repeat;
+  opacity: 0.62;
+  pointer-events: none;
+}
+
+.lightbox-spinner > * {
+  position: relative;
+  z-index: 1;
+}
+
 .lightbox-error {
   position: absolute;
   inset: 0;
@@ -3578,6 +3620,13 @@ html.light .reader-cache-clear {
 .lightbox-error svg {
   color: var(--faint);
   font-size: 34px;
+}
+
+.lightbox-error-art {
+  width: clamp(96px, 20vh, 180px);
+  max-height: 20vh;
+  object-fit: contain;
+  opacity: 0.94;
 }
 
 .lightbox-download {
@@ -3905,6 +3954,65 @@ html.light .reader-cache-clear {
   border-radius: 16px;
   background: rgba(255, 255, 255, 0.022);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+/* 设置页同一章节内的卡片、分组之间留出稳定间距 */
+.settings-section > .settings-card + .settings-card,
+.settings-subgroup > .settings-card + .settings-card {
+  margin-top: 12px;
+}
+
+.settings-subgroup {
+  min-width: 0;
+}
+
+.settings-subgroup + .settings-subgroup {
+  margin-top: 18px;
+}
+
+.settings-subgroup-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0 2px 8px;
+}
+
+.settings-subgroup-head strong {
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+}
+
+.settings-subgroup-head span {
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.settings-card > .settings-grid + .settings-row {
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+/* 灯箱信息开关较多，窄内容区不再与说明文字争抢同一行 */
+.settings-row.settings-detail-switches {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.settings-detail-switches .settings-switches.is-inline {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 8px 18px;
+}
+
+.about-card .about-note {
+  max-width: 48ch;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .scan-progress-card {
@@ -6804,9 +6912,22 @@ html.light .photo-skeleton {
   background-size: 400% 100%;
 }
 
+html.light .photo-skeleton::before {
+  opacity: 0.38;
+  mix-blend-mode: multiply;
+}
+
+html.light .photo-fallback-art {
+  filter: brightness(0.72) saturate(1.08);
+}
+
 html.light .photo-fallback {
-  background: #edf1f7;
+  background: transparent;
   color: var(--muted);
+}
+
+html.light .photo-frame.is-fallback {
+  background: transparent;
 }
 
 html.light .timeline-day {
@@ -9538,21 +9659,18 @@ html.light .archive-feature-body {
 }
 
 /* 未缓存压缩包：不使用会失败的封面请求，改为可读的档案占位 */
+.archive-cover.is-cover-empty {
+  background: transparent;
+}
+
 .archive-cover-empty {
   width: 100%;
   height: 100%;
-  min-height: 100%;
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  background:
-    linear-gradient(145deg, color-mix(in srgb, var(--surface-2) 90%, transparent), var(--surface));
-  color: var(--faint);
-  font-family: var(--mono);
-  font-size: 8.5px;
-  letter-spacing: 0.02em;
+  background: transparent;
+  overflow: hidden;
 }
 
 .archive-cover-empty .archive-icon {
@@ -9560,6 +9678,19 @@ html.light .archive-feature-body {
   font-size: 30px;
   opacity: 0.8;
   filter: none;
+}
+
+.archive-cover-empty-art {
+  width: auto;
+  height: 84%;
+  max-width: 64%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  opacity: 0.9;
+}
+
+html.light .archive-cover-empty-art {
+  filter: brightness(0.72) saturate(1.08);
 }
 
 .drawer-foot {
@@ -11449,8 +11580,14 @@ html.dark .error-primary {
 
 .lightbox-media.has-error,
 .archive-viewer-media.has-error {
-  width: min(360px, 78vw);
-  min-height: 230px;
+  width: min(400px, 86vw);
+  min-height: min(300px, 64vh);
+  overflow: hidden;
+}
+
+.lightbox-media.has-error .lightbox-img,
+.archive-viewer-media.has-error .archive-viewer-img {
+  opacity: 0;
 }
 
 .lightbox-error p {
@@ -12545,6 +12682,7 @@ html.light .archive-feature-status {
 
 .settings-scope-tag {
   display: inline-flex;
+  flex: 0 0 auto;
   align-items: center;
   height: 18px;
   margin-left: 7px;
@@ -12558,6 +12696,7 @@ html.light .archive-feature-status {
   letter-spacing: 0.03em;
   line-height: 1;
   vertical-align: 2px;
+  white-space: nowrap;
 }
 
 .settings-scope-tag.is-client {
@@ -14889,4 +15028,214 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
 .photo-skeleton.is-card {
   border: 0 !important;
   box-shadow: none;
+}
+
+/* ============================================================
+   设置页收尾：单卡“版本与关于” + 320–1023 章节导航自适应
+   ============================================================ */
+
+.about-inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  margin-top: 14px;
+  padding: 16px 0 18px;
+  border-top: 1px solid var(--line);
+}
+
+.about-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.about-identity strong {
+  font-size: 14px;
+}
+
+.about-identity span {
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.about-identity .about-note {
+  max-width: 50ch;
+  line-height: 1.5;
+}
+
+.about-inline .about-links {
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .about-inline {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding-bottom: 16px;
+  }
+
+  .about-inline .about-links {
+    justify-content: flex-start;
+  }
+
+  .about-inline .about-links .ghost-btn {
+    min-height: 40px;
+  }
+
+  .update-note {
+    font-size: 10.5px;
+    line-height: 1.7;
+  }
+}
+
+/* 5 章（Web）在平板与手机上均分整行，所有章节始终可见。 */
+@media (max-width: 1023px) {
+  .settings-page .settings-toc.is-count-5,
+  .settings-page .settings-toc.is-count-3 {
+    display: grid;
+    width: 100%;
+    gap: 0;
+    padding: 0;
+    overflow: visible;
+    mask-image: none;
+    scroll-snap-type: none;
+  }
+
+  .settings-page .settings-toc.is-count-5 {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+
+  .settings-page .settings-toc.is-count-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .settings-page .settings-toc.is-count-5 a,
+  .settings-page .settings-toc.is-count-3 a {
+    width: 100%;
+    min-width: 0;
+    padding: 12px 2px 10px;
+    text-align: center;
+  }
+
+  .settings-toc-wrap.is-count-5::after,
+  .settings-toc-wrap.is-count-3::after {
+    display: none;
+  }
+}
+
+@media (max-width: 380px) {
+  .about-inline .about-links {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .about-inline .about-links > * {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .about-inline .about-links > :last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .settings-page .settings-toc.is-count-5 .settings-toc-full {
+    display: none;
+  }
+
+  .settings-page .settings-toc.is-count-5 a::after {
+    content: attr(data-short);
+    font-size: 11.5px;
+    letter-spacing: 0.04em;
+  }
+
+  .settings-page .settings-toc.is-count-5 a {
+    padding-inline: 0;
+    font-size: 11.5px;
+    letter-spacing: 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .settings-page .settings-section-head h2::after {
+    display: none;
+  }
+}
+
+@media (max-width: 720px) {
+  .settings-page.is-desktop-mode .settings-rail .settings-scope-tabs button {
+    min-height: 36px;
+  }
+}
+
+/* 客户端窄屏的导轨自带 28px 右内边距与 20px 间距，筛选后换成
+   3 章或 5 章时要把这些旧值清掉，否则均分列会被压窄。 */
+@media (max-width: 1023px) {
+  .settings-page.is-desktop-mode .settings-rail .settings-toc.is-count-5,
+  .settings-page.is-desktop-mode .settings-rail .settings-toc.is-count-3 {
+    width: 100%;
+    gap: 0;
+    padding: 0;
+  }
+
+  .settings-page.is-desktop-mode .settings-rail .settings-toc.is-count-5 a,
+  .settings-page.is-desktop-mode .settings-rail .settings-toc.is-count-3 a {
+    padding: 12px 2px 10px;
+    font-size: 11.5px;
+  }
+}
+
+/* 8 章（桌面客户端）在 768–1023 均分一行，窄于 768 时均分两行，
+   避免出现“7 项一行、最后 1 项孤零零换行”的断裂。 */
+@media (max-width: 1023px) {
+  .settings-page.is-desktop-mode .settings-toc.is-count-8 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+    gap: 0;
+    padding: 0;
+    overflow: visible;
+    mask-image: none;
+    scroll-snap-type: none;
+  }
+
+  .settings-page.is-desktop-mode .settings-toc.is-count-8 a {
+    width: 100%;
+    min-width: 0;
+    min-height: 36px;
+    padding: 10px 2px 8px;
+    font-size: 10.5px;
+    text-align: center;
+  }
+
+  .settings-toc-wrap.is-count-8::after {
+    display: none;
+  }
+}
+
+@media (max-width: 389px) {
+  .settings-page.is-desktop-mode .settings-toc.is-count-8 .settings-toc-full {
+    display: none;
+  }
+
+  .settings-page.is-desktop-mode .settings-toc.is-count-8 a::after {
+    content: attr(data-short);
+    font-size: 10.5px;
+    letter-spacing: 0.04em;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1023px) {
+  .settings-page.is-desktop-mode .settings-toc.is-count-8 {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+
+  .settings-page.is-desktop-mode .settings-toc.is-count-8 a {
+    min-height: 44px;
+    padding: 12px 2px 10px;
+  }
 }

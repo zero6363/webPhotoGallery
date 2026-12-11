@@ -685,7 +685,7 @@ onBeforeUnmount(() => {
               @error="onImageError"
             />
             <div v-else class="lightbox-error">
-              <UIcon name="i-lucide-file-warning" />
+              <img class="lightbox-error-art" src="/images/fallback-empty-frame.webp" alt="" aria-hidden="true" />
               <p>{{ previewErrorMessage }}</p>
               <a :href="downloadUrl" class="lightbox-download">下载原文件</a>
             </div>

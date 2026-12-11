@@ -301,15 +301,12 @@ type SettingsScopeFilter = 'all' | 'common' | 'client'
 // 以后把某个设置整体移到客户端时，改这里的 scope 即可；单项移动可用 client-only-setting。
 const SECTION_SCOPES: Record<string, SettingsScope> = {
   'settings-scan': 'common',
-  'settings-display': 'common',
-  'settings-sort': 'common',
-  'settings-info': 'common',
+  'settings-library': 'common',
   'settings-video': 'client',
   'settings-network': 'common',
   'settings-desktop': 'client',
   'settings-storage': 'common',
   'settings-migrate': 'client',
-  'settings-update': 'common',
   'settings-about': 'common'
 }
 
@@ -330,59 +327,92 @@ function sectionVisible(scope: SettingsScope) {
 }
 
 const allTocItems = computed(() => {
-  const items: Array<{ id: string, label: string }> = [
-    { id: 'settings-scan', label: '图库与扫描' },
-    { id: 'settings-display', label: '列表展示' },
-    { id: 'settings-sort', label: '列表默认排序' },
-    { id: 'settings-info', label: '列表卡片与详情' },
-    { id: 'settings-network', label: '访问与网络' },
-    { id: 'settings-storage', label: '存储与缓存' }
+  const items: Array<{ id: string, label: string, short: string }> = [
+    { id: 'settings-scan', label: '图库与扫描', short: '扫描' },
+    { id: 'settings-library', label: '列表与图片', short: '列表' },
+    { id: 'settings-network', label: '访问与网络', short: '网络' },
+    { id: 'settings-storage', label: '存储与缓存', short: '存储' }
   ]
   if (isDesktopMode.value) {
-    items.push({ id: 'settings-video', label: '视频与 ffmpeg' })
-    items.push({ id: 'settings-desktop', label: '桌面体验' })
-    items.push({ id: 'settings-migrate', label: '导入旧数据' })
+    items.push({ id: 'settings-video', label: '视频与 ffmpeg', short: '视频' })
+    items.push({ id: 'settings-desktop', label: '桌面体验', short: '桌面' })
+    items.push({ id: 'settings-migrate', label: '导入旧数据', short: '导入' })
   }
-  items.push({ id: 'settings-update', label: '版本更新' })
-  items.push({ id: 'settings-about', label: '关于' })
+  items.push({ id: 'settings-about', label: '版本与关于', short: '关于' })
   return items.map(item => ({ ...item, scope: scopeOf(item.id) }))
 })
 
 const tocItems = computed(() => allTocItems.value.filter(item => sectionVisible(item.scope)))
 
 let scrollRoot: HTMLElement | null = null
+let tocUsesWindow = false
 let tocFrame = 0
 let tocLockUntil = 0
-let tocUserScrolled = false
+let tocClickTarget = ''
+let tocClickStartedAt = 0
+let tocClickTimer: ReturnType<typeof setTimeout> | null = null
+
+function tocScrollMetrics() {
+  if (scrollRoot) {
+    return {
+      top: scrollRoot.getBoundingClientRect().top,
+      scrollTop: scrollRoot.scrollTop,
+      clientHeight: scrollRoot.clientHeight,
+      scrollHeight: scrollRoot.scrollHeight
+    }
+  }
+  const doc = document.documentElement
+  return {
+    top: 0,
+    scrollTop: window.scrollY || doc.scrollTop || 0,
+    clientHeight: window.innerHeight,
+    scrollHeight: Math.max(doc.scrollHeight, document.body.scrollHeight)
+  }
+}
+
+function tocActivationLine(rootTop: number) {
+  if (!import.meta.client) return rootTop + 84
+
+  // 窄屏下目录会变成吸顶横条；桌面客户端还会把“设置范围”一起吸顶。
+  // 激活线必须贴在这块遮挡物下方，否则点击后仍会高亮上一章。
+  if (window.innerWidth < 1024) {
+    const rail = document.querySelector<HTMLElement>('.settings-rail')
+    if (rail && getComputedStyle(rail).position === 'sticky') {
+      const rect = rail.getBoundingClientRect()
+      if (rect.height > 0 && rect.width > 0) return rect.bottom + 20
+    }
+
+    const wrap = document.querySelector<HTMLElement>('.settings-toc-wrap')
+    if (wrap && getComputedStyle(wrap).position === 'sticky') {
+      const rect = wrap.getBoundingClientRect()
+      if (rect.height > 0) return rect.bottom + 20
+    }
+  }
+
+  // 宽屏目录在左侧独立栏，不覆盖正文；章节标题的 scroll-margin 是 78px。
+  return rootTop + 84
+}
 
 function updateTocActive() {
   if (!import.meta.client) return
   if (Date.now() < tocLockUntil) return
   const ids = tocItems.value.map((item) => item.id)
-  const threshold = window.innerWidth <= 720 ? 64 : 44
-  const rootTop = scrollRoot?.getBoundingClientRect().top ?? 0
+  const metrics = tocScrollMetrics()
+  const activationLine = tocActivationLine(metrics.top)
   let current = ids[0]
 
   for (const id of ids) {
     const section = document.getElementById(id)
-    if (!section) continue
-    if (section.getBoundingClientRect().top - rootTop <= threshold) current = id
+    if (!section || section.getClientRects().length === 0) continue
+    if (section.getBoundingClientRect().top <= activationLine) current = id
   }
 
-  if (
-    tocUserScrolled &&
-    scrollRoot &&
-    scrollRoot.scrollTop + scrollRoot.clientHeight >= scrollRoot.scrollHeight - 6
-  ) {
+  if (metrics.scrollTop + metrics.clientHeight >= metrics.scrollHeight - 6) {
     const last = [...ids].reverse().find((id) => document.getElementById(id))
     if (last) current = last
   }
 
   tocActive.value = current
-}
-
-function markTocUserScroll() {
-  tocUserScrolled = true
 }
 
 function scheduleTocUpdate() {
@@ -393,27 +423,75 @@ function scheduleTocUpdate() {
   })
 }
 
+function releaseTocLock() {
+  if (!import.meta.client) return
+  if (tocClickTimer) {
+    clearTimeout(tocClickTimer)
+    tocClickTimer = null
+  }
+  tocClickTarget = ''
+  tocLockUntil = 0
+  scheduleTocUpdate()
+}
+
+function onTocScrollEnd() {
+  // 平滑滚动真正结束后再交给位置计算，避免长页面在锁定到期时短暂跳回上一章。
+  if (tocClickTarget) releaseTocLock()
+}
+
+function onTocUserScrollIntent() {
+  if (!tocClickTarget) return
+  if (Date.now() - tocClickStartedAt < 180) return
+  releaseTocLock()
+}
+
 function bindTocScroll() {
   if (!import.meta.client) return
   const root = document.querySelector<HTMLElement>('.main-panel')
-  if (root !== scrollRoot) {
+  const nextUsesWindow = !root
+
+  if (root !== scrollRoot || nextUsesWindow !== tocUsesWindow) {
     scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
-    scrollRoot?.removeEventListener('wheel', markTocUserScroll)
-    scrollRoot?.removeEventListener('touchmove', markTocUserScroll)
+    scrollRoot?.removeEventListener('scrollend', onTocScrollEnd)
+    window.removeEventListener('scroll', scheduleTocUpdate)
+    window.removeEventListener('scrollend', onTocScrollEnd)
     scrollRoot = root
-    scrollRoot?.addEventListener('scroll', scheduleTocUpdate, { passive: true })
-    scrollRoot?.addEventListener('wheel', markTocUserScroll, { passive: true })
-    scrollRoot?.addEventListener('touchmove', markTocUserScroll, { passive: true })
+    tocUsesWindow = nextUsesWindow
+    if (scrollRoot) scrollRoot.addEventListener('scroll', scheduleTocUpdate, { passive: true })
+    else window.addEventListener('scroll', scheduleTocUpdate, { passive: true })
   }
+
+  window.removeEventListener('resize', scheduleTocUpdate)
+  window.addEventListener('resize', scheduleTocUpdate, { passive: true })
+
+  scrollRoot?.removeEventListener('scrollend', onTocScrollEnd)
+  window.removeEventListener('scrollend', onTocScrollEnd)
+  window.removeEventListener('wheel', onTocUserScrollIntent)
+  window.removeEventListener('touchstart', onTocUserScrollIntent)
+  if (scrollRoot) scrollRoot.addEventListener('scrollend', onTocScrollEnd, { passive: true })
+  window.addEventListener('scrollend', onTocScrollEnd, { passive: true })
+  window.addEventListener('wheel', onTocUserScrollIntent, { passive: true })
+  window.addEventListener('touchstart', onTocUserScrollIntent, { passive: true })
   updateTocActive()
 }
 
 function unbindTocScroll() {
   if (!import.meta.client) return
   scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
-  scrollRoot?.removeEventListener('wheel', markTocUserScroll)
-  scrollRoot?.removeEventListener('touchmove', markTocUserScroll)
+  scrollRoot?.removeEventListener('scrollend', onTocScrollEnd)
+  window.removeEventListener('scroll', scheduleTocUpdate)
+  window.removeEventListener('scrollend', onTocScrollEnd)
+  window.removeEventListener('wheel', onTocUserScrollIntent)
+  window.removeEventListener('touchstart', onTocUserScrollIntent)
+  window.removeEventListener('resize', scheduleTocUpdate)
+  tocClickTarget = ''
+  tocLockUntil = 0
+  if (tocClickTimer) {
+    clearTimeout(tocClickTimer)
+    tocClickTimer = null
+  }
   scrollRoot = null
+  tocUsesWindow = false
   if (tocFrame) {
     window.cancelAnimationFrame(tocFrame)
     tocFrame = 0
@@ -516,8 +594,10 @@ function onSettingsContentKeydown(event: KeyboardEvent) {
 
 function selectToc(id: string) {
   tocActive.value = id
-  tocLockUntil = Date.now() + 1200
-  tocUserScrolled = false
+  tocClickTarget = id
+  tocClickStartedAt = Date.now()
+  tocLockUntil = tocClickStartedAt + 2400
+  if (tocClickTimer) clearTimeout(tocClickTimer)
   if (settingsMobile()) setSectionCollapsed(id, false)
   nextTick(() => {
     const section = document.getElementById(id)
@@ -526,10 +606,10 @@ function selectToc(id: string) {
   if (import.meta.client) {
     history.replaceState(null, '', `#${id}`)
   }
-  window.setTimeout(() => {
-    tocLockUntil = 0
-    scheduleTocUpdate()
-  }, 1220)
+  tocClickTimer = window.setTimeout(() => {
+    tocClickTimer = null
+    releaseTocLock()
+  }, 2420)
 }
 
 watch(tocActive, (id) => {
@@ -631,7 +711,7 @@ const form = reactive({
   sort_key: 'mtime',
   sort_dir: 'desc',
   gallery_image_mode: 'thumb',
-  image_layout: 'masonry',
+  image_layout: 'justified',
   grid_gap: 8,
   grid_radius: 3,
   slideshow_interval_ms: 3000,
@@ -706,7 +786,7 @@ async function load() {
       gallery_image_mode: data.gallery_image_mode === 'original' ? 'original' : 'thumb',
       image_layout: ['crop', 'contain', 'masonry', 'justified'].includes(data.image_layout)
         ? data.image_layout
-        : 'masonry',
+        : 'justified',
       grid_gap: Math.max(0, Math.min(200, Math.round(Number(data.grid_gap) ?? 8))),
       grid_radius: Math.max(0, Math.min(48, Math.round(Number(data.grid_radius) ?? 3))),
       slideshow_interval_ms: Math.max(300, Number(data.slideshow_interval_ms) || 3000),
@@ -1125,7 +1205,7 @@ async function save(): Promise<boolean> {
         result.settings.gallery_image_mode === 'original' ? 'original' : 'thumb',
       image_layout: ['crop', 'contain', 'masonry', 'justified'].includes(result.settings.image_layout)
         ? result.settings.image_layout
-        : 'masonry',
+        : 'justified',
       grid_gap: Math.max(0, Math.min(200, Math.round(Number(result.settings.grid_gap) ?? 8))),
       grid_radius: Math.max(0, Math.min(48, Math.round(Number(result.settings.grid_radius) ?? 3))),
       slideshow_interval_ms: Math.max(
@@ -1343,10 +1423,7 @@ watch(scopeFilter, async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', beforeUnload)
   if (copyTimer) clearTimeout(copyTimer)
-  scrollRoot?.removeEventListener('scroll', scheduleTocUpdate)
-  scrollRoot?.removeEventListener('wheel', markTocUserScroll)
-  scrollRoot?.removeEventListener('touchmove', markTocUserScroll)
-  if (tocFrame) window.cancelAnimationFrame(tocFrame)
+  unbindTocScroll()
 })
 </script>
 
@@ -1357,7 +1434,7 @@ onBeforeUnmount(() => {
         <p class="page-eyebrow"><UIcon name="i-lucide-settings-2" /> {{ isDesktopMode ? '客户端' : '通用' }}</p>
         <h1 class="page-title">{{ isDesktopMode ? '客户端设置' : '通用设置' }}</h1>
         <p class="page-sub">
-          {{ isDesktopMode ? '包含通用设置与客户端专属设置；客户端项只影响这台电脑。' : '管理扫描目录、显示、排序、访问与网络等通用配置。' }}
+          {{ isDesktopMode ? '包含通用设置与客户端专属设置；客户端项只影响这台电脑。' : '管理扫描、列表、访问与网络等通用配置。' }}
         </p>
         <p v-if="!isDesktopMode" class="settings-common-note">
           <UIcon name="i-lucide-info" /> 这里是通用设置；视频与 ffmpeg、桌面体验等客户端专属项请打开桌面客户端。
@@ -1424,16 +1501,18 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="settings-toc-wrap">
-            <nav ref="tocEl" class="settings-toc" aria-label="设置章节">
+          <div class="settings-toc-wrap" :class="`is-count-${tocItems.length}`">
+            <nav ref="tocEl" class="settings-toc" :class="`is-count-${tocItems.length}`" aria-label="设置章节">
               <a
                 v-for="item in tocItems"
                 :key="item.id"
                 :href="`#${item.id}`"
+                :data-short="item.short"
+                :aria-label="item.label"
                 :class="{ 'is-active': tocActive === item.id }"
                 :aria-current="tocActive === item.id ? 'true' : undefined"
                 @click.prevent="selectToc(item.id)"
-              >{{ item.label }}</a>
+              ><span class="settings-toc-full">{{ item.label }}</span></a>
             </nav>
           </div>
         </aside>
@@ -1617,228 +1696,258 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <section id="settings-display" class="settings-section" :class="sectionClass('settings-display')">
+      <section id="settings-library" class="settings-section" :class="sectionClass('settings-library')">
         <div class="settings-section-head">
-          <h2>显示与性能 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>缩略图尺寸影响加载速度和缓存占用；图片加载模式决定网格直接显示缩略图还是原图。</p>
+          <h2>列表与图片 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
+          <p>默认排序、布局、卡片信息、图片详情和加载性能集中在这里，按使用场景分组。</p>
         </div>
-        <div class="settings-card">
-          <div class="settings-grid">
-            <label class="field">
-              <span>图片加载模式</span>
-              <select
-                v-model="form.gallery_image_mode"
-                class="field-input"
-                aria-label="图片加载模式"
-              >
-                <option value="thumb">缩略图（默认，加载更快）</option>
-                <option value="original">原图（懒加载，细节更清晰）</option>
-              </select>
-              <small>原图模式下扫描跳过图片缩略图，但视频封面仍会生成；视频封面缺失时浏览也可补生成。</small>
-            </label>
-            <div class="field">
-              <span>图片详情页显示原图</span>
-              <div class="settings-inline">
-                <ToggleSwitch v-model="form.detail_show_original" label="图片详情页显示原图" />
-                <b>{{ form.detail_show_original ? '显示原图' : '使用预览图' }}</b>
-              </div>
-              <small>默认显示原图。关闭后详情页按下方“大图预览宽度”加载预览图，减少大图流量和解码压力。</small>
-            </div>
-            <label class="field">
-              <span>列表展示方式</span>
-              <select v-model="form.image_layout" class="field-input" aria-label="列表展示方式">
-                <option value="masonry">瀑布流（按原图比例）</option>
-                <option value="crop">固定宽高 · 裁剪填满</option>
-                <option value="contain">固定宽高 · 完整显示</option>
-                <option value="justified">等比网格</option>
-              </select>
-              <small>瀑布流保留每张图的原始比例；固定宽高会统一卡片高度，裁剪填满会截掉边缘，完整显示会补全空白；等比网格按行填满并保留原图比例，横竖混排时行高会略有变化。</small>
-            </label>
-            <label class="field">
-              <span>图片间距</span>
-              <input
-                v-model.number="form.grid_gap"
-                type="number"
-                min="0"
-                max="200"
-                step="1"
-                class="field-input"
-                aria-label="图片间距（像素）"
-                @blur="normalizeGridGap"
-              />
-              <small>同时控制图片卡片左右和上下的外边距，单位像素，范围 0-200。填 0 时卡片完全紧挨，不再保留描边。</small>
-            </label>
-            <label class="field">
-              <span>图片圆角</span>
-              <input
-                v-model.number="form.grid_radius"
-                type="number"
-                min="0"
-                max="48"
-                step="1"
-                class="field-input"
-                aria-label="图片圆角（像素）"
-                @blur="normalizeGridRadius"
-              />
-              <small>列表卡片圆角，单位像素，范围 0-48。填 0 时使用直角。</small>
-            </label>
-            <label class="field">
-              <span>幻灯片切换间隔</span>
-              <input
-                v-model.number="form.slideshow_interval_ms"
-                type="number"
-                min="300"
-                max="3600000"
-                step="100"
-                class="field-input"
-                aria-label="幻灯片切换间隔（毫秒）"
-                @blur="normalizeSlideshowInterval"
-              />
-              <small>单位毫秒，最低 300 ms；例如 3000 表示每 3 秒切换一张。</small>
-            </label>
-            <label class="field">
-              <span>幻灯片动画</span>
-              <select
-                v-model="form.slideshow_animation"
-                class="field-input"
-                aria-label="幻灯片切换动画"
-              >
-                <option value="none">无</option>
-                <option value="fade">渐隐</option>
-              </select>
-              <small>仅影响幻灯片自动切换；手动查看仍保留原有过渡。</small>
-            </label>
-            <label class="field">
-              <span>列表每页数量</span>
-              <input v-model.number="form.page_size" type="number" min="10" max="500" class="field-input" />
-              <small>一次请求返回的媒体数量，10–500。</small>
-            </label>
-            <label class="field">
-              <span>扫描线程数</span>
-              <input
-                v-model.number="form.scan_threads"
-                type="number"
-                min="1"
-                max="16"
-                step="1"
-                class="field-input"
-                aria-label="扫描线程数"
-              />
-              <small>默认 1 个线程。SSD 可尝试 2–4 个；机械盘、NAS 或视频较多时建议保持 1–2，避免 IO 和 ffmpeg 抢占。</small>
-            </label>
-            <label class="field" :class="{ 'is-disabled': originalImageMode }">
-              <span>网格缩略图宽度</span>
-              <input v-model.number="form.thumb_size" type="number" min="240" max="2048" class="field-input" :disabled="originalImageMode" />
-              <small>{{ originalImageMode ? '原图模式下图片网格直接读原图，视频封面仍使用此宽度。' : '图片缩略图按此宽度等比缩放，竖图和横图都保持原比例，240–2048 像素。' }}</small>            </label>
-            <label class="field" :class="{ 'is-disabled': form.detail_show_original }">
-              <span>大图预览宽度</span>
-              <input v-model.number="form.preview_size" type="number" min="640" max="4096" class="field-input" :disabled="form.detail_show_original" />
-              <small>{{ form.detail_show_original ? '详情页当前显示原图；关闭上方开关后按此宽度生成预览图。' : '详情页预览图按此宽度等比缩放，640–4096 像素。' }}</small>
-            </label>
-            <label class="field">
-              <span>JPEG 质量</span>
-              <div class="range-row">
-                <input v-model.number="form.thumb_quality" type="range" min="50" max="95" />
-                <b>{{ form.thumb_quality }}</b>
-              </div>
-              <small>影响网格缩略图、预览图、视频封面和压缩包封面；50–95，越高越清晰、文件越大。修改宽度或质量并保存后，会立即清理旧图片/视频缩略图缓存，打开图库时按新参数重新生成；下次整库扫描会补齐全部缩略图。</small>
-            </label>
-          </div>
-        </div>
-      </section>
 
-      <section id="settings-sort" class="settings-section" :class="sectionClass('settings-sort')">
-        <div class="settings-section-head">
-          <h2>列表默认排序 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>设置文件夹图库、收藏和压缩包图库的默认排序；工具栏里的排序只临时改变当前浏览。压缩包条目只有修改时间，选择创建时间时回退到修改时间或文件名。</p>
-        </div>
-        <div class="settings-card">
-          <div class="settings-grid">
-            <label class="field">
-              <span>排序依据</span>
-              <select v-model="form.sort_key" class="field-input" aria-label="默认排序依据">
-                <option value="mtime">修改时间</option>
-                <option value="created_at">创建时间</option>
-                <option value="name">文件名</option>
-                <option value="size">文件大小</option>
-              </select>
-              <small>文件名按不区分大小写的字母顺序；大小按字节数。拍摄时间已取消，时间类排序只有修改时间与创建时间。</small>
-            </label>
-            <label class="field">
-              <span>排序方向</span>
-              <select v-model="form.sort_dir" class="field-input" aria-label="默认排序方向">
-                <option value="desc">降序</option>
-                <option value="asc">升序</option>
-              </select>
-              <small>降序从大到小；升序从小到大。</small>
-            </label>
+        <div class="settings-subgroup">
+          <div class="settings-subgroup-head">
+            <strong>默认排序与分页</strong>
+            <span>决定文件夹图库、收藏和压缩包图库打开时的顺序，以及每次加载的媒体数量。</span>
+          </div>
+          <div class="settings-card">
+            <div class="settings-grid">
+              <label class="field">
+                <span>排序依据</span>
+                <select v-model="form.sort_key" class="field-input" aria-label="默认排序依据">
+                  <option value="mtime">修改时间</option>
+                  <option value="created_at">创建时间</option>
+                  <option value="name">文件名</option>
+                  <option value="size">文件大小</option>
+                </select>
+                <small>文件名按不区分大小写的字母顺序；大小按字节数。拍摄时间已取消，时间类排序只有修改时间与创建时间。</small>
+              </label>
+              <label class="field">
+                <span>排序方向</span>
+                <select v-model="form.sort_dir" class="field-input" aria-label="默认排序方向">
+                  <option value="desc">降序</option>
+                  <option value="asc">升序</option>
+                </select>
+                <small>降序从大到小；升序从小到大。压缩包条目只有修改时间，选择创建时间时会回退到修改时间或文件名。</small>
+              </label>
+              <label class="field">
+                <span>列表每页数量</span>
+                <input v-model.number="form.page_size" type="number" min="10" max="500" class="field-input" />
+                <small>一次请求返回的媒体数量，10–500。工具栏里的临时排序不会改动这里的默认值。</small>
+              </label>
+            </div>
           </div>
         </div>
-      </section>
 
-      <section id="settings-info" class="settings-section" :class="sectionClass('settings-info')">
-        <div class="settings-section-head">
-          <h2>列表卡片与图片详情 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>分别控制图库卡片和灯箱里的媒体信息。关闭只影响界面显示，不会修改文件、搜索或索引。</p>
-        </div>
-        <div class="settings-card is-info">
-          <div class="settings-row">
-            <div class="settings-label">
-              <strong>列表卡片信息</strong>
-              <span>文件名、大小和尺寸关闭后，相册与压缩包卡片会同步隐藏对应信息；条目数和日期仍保留。</span>
-            </div>
-            <div class="settings-switches is-inline">
-              <label class="switch-row">
-                <span>文件名</span>
-                <ToggleSwitch v-model="form.show_file_name" label="显示文件名" />
+        <div class="settings-subgroup">
+          <div class="settings-subgroup-head">
+            <strong>列表布局</strong>
+            <span>控制网格排布方式、卡片间距与圆角，适用于文件夹图库、收藏和压缩包列表。</span>
+          </div>
+          <div class="settings-card">
+            <div class="settings-grid">
+              <label class="field">
+                <span>列表展示方式</span>
+                <select v-model="form.image_layout" class="field-input" aria-label="列表展示方式">
+                  <option value="justified">等比网格</option>
+                  <option value="masonry">瀑布网格</option>
+                  <option value="crop">固定裁剪</option>
+                  <option value="contain">固定填充</option>
+                </select>
+                <small>等比网格按行填满并保留原图比例；瀑布网格按最短列排列并保留原图比例；固定裁剪统一卡片高度并截掉超出部分；固定填充统一卡片高度并补全空白。</small>
               </label>
-              <label class="switch-row">
-                <span>文件大小</span>
-                <ToggleSwitch v-model="form.show_file_size" label="显示文件大小" />
+              <label class="field">
+                <span>图片间距</span>
+                <input
+                  v-model.number="form.grid_gap"
+                  type="number"
+                  min="0"
+                  max="200"
+                  step="1"
+                  class="field-input"
+                  aria-label="图片间距（像素）"
+                  @blur="normalizeGridGap"
+                />
+                <small>同时控制图片卡片左右和上下的外边距，单位像素，范围 0-200。填 0 时卡片完全紧挨，不再保留描边。</small>
               </label>
-              <label class="switch-row">
-                <span>图片尺寸</span>
-                <ToggleSwitch v-model="form.show_dimensions" label="显示图片尺寸" />
-              </label>
-              <label class="switch-row">
-                <span>修改时间</span>
-                <ToggleSwitch v-model="form.show_taken_at" label="卡片显示修改时间" />
-              </label>
-              <label class="switch-row">
-                <span>所在文件夹</span>
-                <ToggleSwitch v-model="form.show_folder" label="卡片显示所在文件夹" />
+              <label class="field">
+                <span>图片圆角</span>
+                <input
+                  v-model.number="form.grid_radius"
+                  type="number"
+                  min="0"
+                  max="48"
+                  step="1"
+                  class="field-input"
+                  aria-label="图片圆角（像素）"
+                  @blur="normalizeGridRadius"
+                />
+                <small>列表卡片圆角，单位像素，范围 0-48。填 0 时使用直角。</small>
               </label>
             </div>
           </div>
-          <div class="settings-row">
-            <div class="settings-label">
-              <strong>灯箱信息</strong>
-              <span>默认显示文件名、大小和尺寸；修改时间、创建时间与所在文件夹可按需开启。</span>
+        </div>
+
+        <div class="settings-subgroup">
+          <div class="settings-subgroup-head">
+            <strong>列表卡片信息</strong>
+            <span>关闭后只影响卡片上的显示，不会修改文件、搜索或索引；条目数和日期仍会保留。</span>
+          </div>
+          <div class="settings-card is-info">
+            <div class="settings-row">
+              <div class="settings-label">
+                <strong>卡片显示项目</strong>
+                <span>文件名、大小和尺寸关闭后，相册与压缩包卡片会同步隐藏对应信息。</span>
+              </div>
+              <div class="settings-switches is-inline">
+                <label class="switch-row">
+                  <span>文件名</span>
+                  <ToggleSwitch v-model="form.show_file_name" label="显示文件名" />
+                </label>
+                <label class="switch-row">
+                  <span>文件大小</span>
+                  <ToggleSwitch v-model="form.show_file_size" label="显示文件大小" />
+                </label>
+                <label class="switch-row">
+                  <span>图片尺寸</span>
+                  <ToggleSwitch v-model="form.show_dimensions" label="显示图片尺寸" />
+                </label>
+                <label class="switch-row">
+                  <span>修改时间</span>
+                  <ToggleSwitch v-model="form.show_taken_at" label="卡片显示修改时间" />
+                </label>
+                <label class="switch-row">
+                  <span>所在文件夹</span>
+                  <ToggleSwitch v-model="form.show_folder" label="卡片显示所在文件夹" />
+                </label>
+              </div>
             </div>
-            <div class="settings-switches is-inline">
-              <label class="switch-row">
-                <span>文件名</span>
-                <ToggleSwitch v-model="form.lightbox_show_file_name" label="灯箱显示文件名" />
+          </div>
+        </div>
+
+        <div class="settings-subgroup">
+          <div class="settings-subgroup-head">
+            <strong>图片详情</strong>
+            <span>控制灯箱中的原图/预览图、幻灯片节奏和媒体信息，不改变原始文件。</span>
+          </div>
+          <div class="settings-card">
+            <div class="settings-grid">
+              <div class="field">
+                <span>图片详情页显示原图</span>
+                <div class="settings-inline">
+                  <ToggleSwitch v-model="form.detail_show_original" label="图片详情页显示原图" />
+                  <b>{{ form.detail_show_original ? '显示原图' : '使用预览图' }}</b>
+                </div>
+                <small>默认显示原图。关闭后详情页按下方“大图预览宽度”加载预览图，减少大图流量和解码压力。</small>
+              </div>
+              <label class="field" :class="{ 'is-disabled': form.detail_show_original }">
+                <span>大图预览宽度</span>
+                <input v-model.number="form.preview_size" type="number" min="640" max="4096" class="field-input" :disabled="form.detail_show_original" />
+                <small>{{ form.detail_show_original ? '详情页当前显示原图；关闭上方开关后按此宽度生成预览图。' : '详情页预览图按此宽度等比缩放，640–4096 像素。' }}</small>
               </label>
-              <label class="switch-row">
-                <span>文件大小</span>
-                <ToggleSwitch v-model="form.lightbox_show_file_size" label="灯箱显示文件大小" />
+              <label class="field">
+                <span>幻灯片切换间隔</span>
+                <input
+                  v-model.number="form.slideshow_interval_ms"
+                  type="number"
+                  min="300"
+                  max="3600000"
+                  step="100"
+                  class="field-input"
+                  aria-label="幻灯片切换间隔（毫秒）"
+                  @blur="normalizeSlideshowInterval"
+                />
+                <small>单位毫秒，最低 300 ms；例如 3000 表示每 3 秒切换一张。</small>
               </label>
-              <label class="switch-row">
-                <span>图片尺寸</span>
-                <ToggleSwitch v-model="form.lightbox_show_dimensions" label="灯箱显示图片尺寸" />
+              <label class="field">
+                <span>幻灯片动画</span>
+                <select
+                  v-model="form.slideshow_animation"
+                  class="field-input"
+                  aria-label="幻灯片切换动画"
+                >
+                  <option value="none">无</option>
+                  <option value="fade">渐隐</option>
+                </select>
+                <small>仅影响幻灯片自动切换；手动查看仍保留原有过渡。</small>
               </label>
-              <label class="switch-row">
-                <span>修改时间</span>
-                <ToggleSwitch v-model="form.lightbox_show_taken_at" label="灯箱显示修改时间" />
+            </div>
+            <div class="settings-row settings-detail-switches">
+              <div class="settings-label">
+                <strong>灯箱信息</strong>
+                <span>默认显示文件名、大小和尺寸；修改时间、创建时间与所在文件夹可按需开启。</span>
+              </div>
+              <div class="settings-switches is-inline">
+                <label class="switch-row">
+                  <span>文件名</span>
+                  <ToggleSwitch v-model="form.lightbox_show_file_name" label="灯箱显示文件名" />
+                </label>
+                <label class="switch-row">
+                  <span>文件大小</span>
+                  <ToggleSwitch v-model="form.lightbox_show_file_size" label="灯箱显示文件大小" />
+                </label>
+                <label class="switch-row">
+                  <span>图片尺寸</span>
+                  <ToggleSwitch v-model="form.lightbox_show_dimensions" label="灯箱显示图片尺寸" />
+                </label>
+                <label class="switch-row">
+                  <span>修改时间</span>
+                  <ToggleSwitch v-model="form.lightbox_show_taken_at" label="灯箱显示修改时间" />
+                </label>
+                <label class="switch-row">
+                  <span>创建时间</span>
+                  <ToggleSwitch v-model="form.lightbox_show_created_at" label="灯箱显示创建时间" />
+                </label>
+                <label class="switch-row">
+                  <span>所在文件夹</span>
+                  <ToggleSwitch v-model="form.lightbox_show_folder" label="灯箱显示所在文件夹" />
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-subgroup">
+          <div class="settings-subgroup-head">
+            <strong>加载与性能</strong>
+            <span>影响网格读取方式、缩略图生成和扫描速度；调整宽度或质量后保存会清理旧缩略图缓存。</span>
+          </div>
+          <div class="settings-card">
+            <div class="settings-grid">
+              <label class="field">
+                <span>图片加载模式</span>
+                <select
+                  v-model="form.gallery_image_mode"
+                  class="field-input"
+                  aria-label="图片加载模式"
+                >
+                  <option value="thumb">缩略图（默认，加载更快）</option>
+                  <option value="original">原图（懒加载，细节更清晰）</option>
+                </select>
+                <small>原图模式下扫描跳过图片缩略图，但视频封面仍会生成；视频封面缺失时浏览也可补生成。</small>
               </label>
-              <label class="switch-row">
-                <span>创建时间</span>
-                <ToggleSwitch v-model="form.lightbox_show_created_at" label="灯箱显示创建时间" />
+              <label class="field" :class="{ 'is-disabled': originalImageMode }">
+                <span>网格缩略图宽度</span>
+                <input v-model.number="form.thumb_size" type="number" min="240" max="2048" class="field-input" :disabled="originalImageMode" />
+                <small>{{ originalImageMode ? '原图模式下图片网格直接读原图，视频封面仍使用此宽度。' : '图片缩略图按此宽度等比缩放，竖图和横图都保持原比例，240–2048 像素。' }}</small>
               </label>
-              <label class="switch-row">
-                <span>所在文件夹</span>
-                <ToggleSwitch v-model="form.lightbox_show_folder" label="灯箱显示所在文件夹" />
+              <label class="field">
+                <span>JPEG 质量</span>
+                <div class="range-row">
+                  <input v-model.number="form.thumb_quality" type="range" min="50" max="95" />
+                  <b>{{ form.thumb_quality }}</b>
+                </div>
+                <small>影响网格缩略图、预览图、视频封面和压缩包封面；50–95，越高越清晰、文件越大。</small>
+              </label>
+              <label class="field">
+                <span>扫描线程数</span>
+                <input
+                  v-model.number="form.scan_threads"
+                  type="number"
+                  min="1"
+                  max="16"
+                  step="1"
+                  class="field-input"
+                  aria-label="扫描线程数"
+                />
+                <small>默认 1 个线程。SSD 可尝试 2–4 个；机械盘、NAS 或视频较多时建议保持 1–2，避免 IO 和 ffmpeg 抢占。</small>
               </label>
             </div>
           </div>
@@ -2098,10 +2207,10 @@ onBeforeUnmount(() => {
         scope-label="客户端"
       />
 
-      <section id="settings-update" class="settings-section" :class="sectionClass('settings-update')">
+      <section id="settings-about" class="settings-section" :class="sectionClass('settings-about')">
         <div class="settings-section-head">
-          <h2>版本更新 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>按设置的频率检查 GitHub Release 版本；自动检查只查询版本，下载和重启始终手动确认。</p>
+          <h2>版本与关于 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
+          <p>检查更新并查看版本信息；自动检查只查询版本，下载与重启始终手动确认。</p>
         </div>
         <div class="settings-card update-card">
           <div class="settings-row">
@@ -2182,31 +2291,26 @@ onBeforeUnmount(() => {
           <p class="update-note">
             自动检查只查询版本，不会下载、覆盖或重启；下载和重启始终需要点击并二次确认。更新成功后旧版会保留为 <code>相屿.exe.bak</code>；覆盖失败会尝试自动恢复。更新前会检查扫描、压缩包解压和旧数据导入任务；有任务进行中时不会退出或重启。自动覆盖仅支持正式版 <code>相屿.exe</code>。
           </p>
-        </div>
-      </section>
 
-      <section id="settings-about" class="settings-section" :class="sectionClass('settings-about')">
-        <div class="settings-section-head">
-          <h2>关于 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
-          <p>本地优先的相册与压缩包图库，所有索引和缩略图都留在本机。</p>
-        </div>
-        <div class="settings-card about-card">
-          <div>
-            <strong>相屿</strong>
-            <span>版本 {{ settings?.version }} · Rust + Nuxt UI</span>
-          </div>
-          <div class="about-links">
-            <NuxtLink v-if="!isDesktopMode" to="/" class="ghost-btn"><UIcon name="i-lucide-images" /> 文件夹图库</NuxtLink>
-            <NuxtLink v-if="!isDesktopMode" to="/archives" class="ghost-btn"><UIcon name="i-lucide-archive" /> 压缩包图库</NuxtLink>
-            <NuxtLink v-if="!isDesktopMode" to="/favorites" class="ghost-btn"><UIcon name="i-lucide-heart" /> 收藏目录</NuxtLink>
-            <button v-else type="button" class="ghost-btn" @click="openGallery">
-              <UIcon name="i-lucide-external-link" /> 在浏览器打开图库
-            </button>
+          <div class="about-inline">
+            <div class="about-identity">
+              <strong>相屿</strong>
+              <span>版本 {{ settings?.version }} · Rust + Nuxt UI</span>
+              <span class="about-note">本地优先，索引和缩略图都留在本机。</span>
+            </div>
+            <div class="about-links">
+              <NuxtLink v-if="!isDesktopMode" to="/" class="ghost-btn"><UIcon name="i-lucide-images" /> 文件夹图库</NuxtLink>
+              <NuxtLink v-if="!isDesktopMode" to="/archives" class="ghost-btn"><UIcon name="i-lucide-archive" /> 压缩包图库</NuxtLink>
+              <NuxtLink v-if="!isDesktopMode" to="/favorites" class="ghost-btn"><UIcon name="i-lucide-heart" /> 收藏目录</NuxtLink>
+              <button v-else type="button" class="ghost-btn" @click="openGallery">
+                <UIcon name="i-lucide-external-link" /> 在浏览器打开图库
+              </button>
+            </div>
           </div>
         </div>
       </section>
 
-      <div v-if="isDirty" class="settings-savebar is-dirty" aria-live="polite">
+            <div v-if="isDirty" class="settings-savebar is-dirty" aria-live="polite">
         <span>有未保存的修改</span>
         <UButton color="primary" variant="solid" :loading="saving" class="settings-save" @click="save">保存设置</UButton>
       </div>

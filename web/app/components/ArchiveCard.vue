@@ -75,7 +75,7 @@ const hasInfo = computed(
     :aria-label="`查看 ${displayName} 详情`"
     @click="$emit('open')"
   >
-    <div class="photo-frame" :style="frameStyle">
+    <div class="photo-frame" :class="{ 'is-fallback': failed }" :style="frameStyle">
       <div v-if="!loaded && !failed" class="photo-skeleton" />
       <img
         v-if="!failed"
@@ -89,8 +89,13 @@ const hasInfo = computed(
         @error="failed = true"
       />
       <div v-else class="photo-fallback">
-        <UIcon name="i-lucide-image-off" />
-        <span>无法预览</span>
+        <img
+          class="photo-fallback-art"
+          src="/images/fallback-empty-frame-card-labeled.webp"
+          alt="加载失败"
+          width="1024"
+          height="1024"
+        />
       </div>
     </div>
 
