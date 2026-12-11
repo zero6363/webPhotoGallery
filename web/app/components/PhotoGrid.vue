@@ -61,6 +61,24 @@ function itemAt(index: number) {
   return props.items[index] || props.items[0]
 }
 
+function photoMemo(item: PhotoItem | undefined, index: number) {
+  return [
+    item?.id,
+    index,
+    item?.kind,
+    item?.is_live,
+    item?.is_favorite,
+    item?.width,
+    item?.height,
+    item?.duration,
+    item?.thumb_key,
+    item?.name,
+    item?.folder,
+    item?.size,
+    item?.mtime
+  ]
+}
+
 function resetMasonryStyles() {
   const grid = gridRef.value
   if (!grid) return
@@ -248,6 +266,7 @@ onBeforeUnmount(() => {
         <template #default="{ index }">
           <PhotoCard
             :key="itemAt(index)?.id ?? index"
+            v-memo="photoMemo(itemAt(index), index)"
             :item="itemAt(index)"
             :priority="index < 6"
             :data-photo-id="itemAt(index)?.id"

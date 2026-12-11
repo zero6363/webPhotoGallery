@@ -1,10 +1,38 @@
 use crate::config::{Config, APP_VERSION};
 use crate::db::Db;
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+/// 时间线导航聚合要扫全库。切换时间线/跨度时短时间内会重复请求，
+/// 用几秒缓存避免同一份统计反复扫盘；扫描完成后 last_scan_at 会变化，键自然失效。
+#[derive(Default)]
+pub struct TimelineCache {
+    key: String,
+    at: Option<Instant>,
+    value: Option<JsonValue>,
+}
+
+impl TimelineCache {
+    pub fn get(&self, key: &str, ttl: Duration) -> Option<JsonValue> {
+        let at = self.at?;
+        if at.elapsed() > ttl || self.key != key {
+            return None;
+        }
+        self.value.clone()
+    }
+
+    pub fn set(&mut self, key: String, value: JsonValue) {
+        self.key = key;
+        self.at = Some(Instant::now());
+        self.value = Some(value);
+    }
+}
+
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ScanStatus {
@@ -159,6 +187,10 @@ pub struct AppState {
     /// ffmpeg 版本号只在启动、保存配置或手动测试时读取一次；
     /// 读取设置页只返回这里的缓存值，避免每次请求都启动子进程。
     pub ffmpeg_version: Arc<RwLock<Option<String>>>,
+    /// 时间线分组统计的短缓存，避免切换时间线时重复全库聚合。
+    pub timeline_cache: Arc<Mutex<TimelineCache>>,
+    /// 目录树偶尔会在路由切换时重复请求；按扫描版本短缓存，避免重复全库 GROUP BY。
+    pub tree_cache: Arc<Mutex<TimelineCache>>,
     pub migrate: Arc<Mutex<crate::migrate::Status>>,
     /// Desktop shell polls this flag and restarts the whole client when set.
     pub restart_requested: Arc<AtomicBool>,
@@ -195,6 +227,8 @@ impl AppState {
             thumb_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
             ffmpeg_version: Arc::new(RwLock::new(ffmpeg_version)),
+            timeline_cache: Arc::new(Mutex::new(TimelineCache::default())),
+            tree_cache: Arc::new(Mutex::new(TimelineCache::default())),
             migrate: Arc::new(Mutex::new(Default::default())),
             restart_requested: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),

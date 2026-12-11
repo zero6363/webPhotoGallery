@@ -160,7 +160,22 @@ export function useGallery() {
     pageSize,
     initialLoading: true,
     beforeLoad: () => ensureConfig(),
-    request: ({ offset, limit }) =>
+    cursor: (list) => {
+      // 时间线有独立的分页游标；这里只给网格/瀑布流的触底追加用。
+      if (displayMode.value === 'timeline') return undefined
+      const last = list[list.length - 1]
+      if (!last) return undefined
+      const value =
+        sort.value === 'name'
+          ? last.name
+          : sort.value === 'size'
+            ? last.size
+            : sort.value === 'created_at'
+              ? last.created_at
+              : last.mtime
+      return { value, id: last.id }
+    },
+    request: ({ offset, limit, cursor }) =>
       api<{ items: PhotoItem[]; total: number; has_more: boolean }>('/api/photos', {
         query: {
           view: view.value,
@@ -178,10 +193,12 @@ export function useGallery() {
             displayMode.value === 'timeline' && timelineWindowTo.value
               ? timelineWindowTo.value
               : undefined,
-          offset,
+          offset: cursor ? 0 : offset,
           limit,
+          cursor_value: cursor?.value,
+          cursor_id: cursor?.id,
           // 只有第一页需要精确总数；后续翻页用 limit+1 判断 has_more。
-          count: offset === 0 ? 1 : 0
+          count: cursor ? 0 : offset === 0 ? 1 : 0
         }
       })
   })
@@ -293,6 +310,37 @@ export function useGallery() {
     timelineExclude.value = []
     page.value = 1
     await load(true)
+  }
+
+  /**
+   * 时间线的局部切片：offset 仍然以“当前过滤条件下的完整序列”为基准，
+   * 但不会经过 usePagedList 的页码游标。折叠/展开一个分组时只替换
+   * 该分组之后的尾部，不再从第一张开始重拉整段。
+   */
+  async function fetchTimelineSlice(
+    offset: number,
+    limit: number,
+    cursor?: { mtime: number; id: number }
+  ) {
+    await ensureConfig()
+    return api<{ items: PhotoItem[]; total: number; has_more: boolean }>('/api/photos', {
+      query: {
+        view: view.value,
+        mode: 'timeline',
+        folder: folder.value || undefined,
+        tree: treeMode.value ? 1 : 0,
+        search: search.value.trim() || undefined,
+        sort: sort.value,
+        dir: dir.value,
+        exclude: timelineExclude.value.length ? timelineExclude.value.join('|') : undefined,
+        to: timelineWindowTo.value || undefined,
+        offset: cursor ? 0 : offset,
+        limit,
+        cursor_mtime: cursor?.mtime,
+        cursor_id: cursor?.id,
+        count: !cursor && offset === 0 ? 1 : 0
+      }
+    })
   }
 
   async function fetchTimelineBuckets(hourDetail: boolean) {
@@ -411,6 +459,7 @@ export function useGallery() {
     setTimelineExclude,
     countTimelineRange,
     loadTimelineWindow,
+    fetchTimelineSlice,
     fetchTimelineBuckets,
     timelineWindowTo,
     setView,

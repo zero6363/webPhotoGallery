@@ -31,16 +31,31 @@ export function useFavoriteGallery() {
       pageSize,
       initialLoading: true,
       beforeLoad: () => ensureConfig(),
-      request: ({ offset, limit }) =>
+      cursor: (list) => {
+        const last = list[list.length - 1]
+        if (!last) return undefined
+        const value =
+          sort.value === 'name'
+            ? last.name
+            : sort.value === 'size'
+              ? last.size
+              : sort.value === 'created_at'
+                ? last.created_at
+                : last.mtime
+        return { value, id: last.id }
+      },
+      request: ({ offset, limit, cursor }) =>
         api<{ items: PhotoItem[]; total: number; has_more: boolean }>('/api/photos', {
           query: {
             source: 'favorite',
             search: search.value.trim() || undefined,
             sort: sort.value,
             dir: dir.value,
-            offset,
+            offset: cursor ? 0 : offset,
             limit,
-            count: offset === 0 ? 1 : 0
+            cursor_value: cursor?.value,
+            cursor_id: cursor?.id,
+            count: cursor ? 0 : offset === 0 ? 1 : 0
           }
         })
     })

@@ -14,8 +14,16 @@ export interface PagedListOptions<T> {
   initialLoading?: boolean
   /** 每次请求前的准备（如 ensureConfig）。 */
   beforeLoad?: () => unknown | Promise<unknown>
+  /** 触底追加时，用当前列表最后一项生成 keyset 游标；首页/跳页不调用。 */
+  cursor?: (items: T[]) => Record<string, string | number> | undefined
   /** 构造请求。page/offset/limit 已按“跳页直接取目标页”的规则算好。 */
-  request: (ctx: { page: number; offset: number; limit: number; reset: boolean }) => Promise<PagedPayload<T>>
+  request: (ctx: {
+    page: number
+    offset: number
+    limit: number
+    reset: boolean
+    cursor?: Record<string, string | number>
+  }) => Promise<PagedPayload<T>>
   /** 请求成功且未被更新的请求取代时调用，用于处理接口里的额外字段。 */
   onData?: (data: PagedPayload<T>, ctx: { reset: boolean }) => void
   /**
@@ -63,7 +71,8 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
       const offset = reset
         ? (page.value - 1) * options.pageSize.value
         : page.value * options.pageSize.value
-      const data = await options.request({ page: page.value, offset, limit, reset })
+      const cursor = reset ? undefined : options.cursor?.(items.value)
+      const data = await options.request({ page: page.value, offset, limit, reset, cursor })
       // 请求期间又发起了新请求，丢弃这次结果，避免旧数据覆盖新页码。
       if (my !== seq) return
       if (reset) {

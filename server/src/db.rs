@@ -1,15 +1,47 @@
 use anyhow::{Context, Result};
 use rand::RngCore;
-use rusqlite::{params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension};
+use rusqlite::{
+    params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
+};
 use serde::Serialize;
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub struct Db {
     conn: Mutex<Connection>,
+    /// 独立只读连接：列表、时间线、原图查找不再和扫描写入抢同一把连接锁。
+    /// 查询期间一直持有这把锁，VACUUM 会等在途查询结束并临时关闭它。
+    read_conn: Mutex<Option<Connection>>,
+    path: PathBuf,
     /// 认证密钥在进程内缓存，避免每个图片/配置请求都去抢 SQLite 锁查 meta。
     secret: Mutex<Option<String>>,
 }
+
+/// 借用只读连接；Drop 时自动把连接还给 Db。
+pub struct DbReadGuard<'a> {
+    inner: std::sync::MutexGuard<'a, Option<Connection>>,
+}
+
+impl Deref for DbReadGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+            .as_ref()
+            .expect("SQLite read connection is temporarily closed")
+    }
+}
+
+fn open_read_conn(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("打开只读数据库失败: {}", path.display()))?;
+    conn.busy_timeout(Duration::from_secs(10))?;
+    conn.execute_batch("PRAGMA query_only=ON;")?;
+    Ok(conn)
+}
+
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DbStats {
@@ -124,9 +156,13 @@ impl Db {
         )?;
         let db = Self {
             conn: Mutex::new(conn),
+            read_conn: Mutex::new(None),
+            path: path.to_path_buf(),
             secret: Mutex::new(None),
         };
         db.init_schema()?;
+        let read = open_read_conn(path)?;
+        *db.read_conn.lock().unwrap() = Some(read);
         Ok(db)
     }
 
@@ -370,6 +406,13 @@ impl Db {
         self.conn.lock().unwrap()
     }
 
+    /// 借用只读连接。查询期间持有 read_conn 锁，避免 VACUUM 时还有读者。
+    pub fn read(&self) -> DbReadGuard<'_> {
+        DbReadGuard {
+            inner: self.read_conn.lock().unwrap(),
+        }
+    }
+
     /// 数据库文件与空闲页统计，用于设置页展示可回收空间。
     pub fn stats(&self, path: &Path) -> Result<DbStats> {
         let conn = self.conn.lock().unwrap();
@@ -393,11 +436,29 @@ impl Db {
     /// SQLite 删除记录后只会复用空闲页，不会缩小文件；
     /// VACUUM 重建数据库并回收这些页，ANALYZE 让新索引的统计信息生效。
     pub fn optimize(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")?;
-        // 有读者时 checkpoint 可能返回 busy；优化本身已经完成，失败不影响结果。
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        Ok(())
+        // 先取得只读连接锁并临时关闭它：VACUUM 需要没有其他连接持有读事务。
+        let mut read_slot = self.read_conn.lock().unwrap();
+        let _ = read_slot.take();
+        let result = (|| -> Result<()> {
+            let conn = self.conn.lock().unwrap();
+            conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")?;
+            // 有读者时 checkpoint 可能返回 busy；优化本身已经完成，失败不影响结果。
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Ok(())
+        })();
+        let reopen = open_read_conn(&self.path);
+        match reopen {
+            Ok(conn) => {
+                *read_slot = Some(conn);
+                drop(read_slot);
+                result
+            }
+            Err(err) => {
+                drop(read_slot);
+                result?;
+                Err(err)
+            }
+        }
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -424,7 +485,7 @@ impl Db {
     }
 
     pub fn media_by_id(&self, id: i64) -> Option<MediaFull> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime, COALESCE(mtime_ns, 0)
              FROM media WHERE id = ?1",
@@ -971,6 +1032,50 @@ impl Db {
         }
     }
 
+    /// 压缩包列表卡片只需要前几张图片做预览，避免每个卡片都把整包条目读一遍。
+    pub fn archive_preview_entries(&self, archive_id: i64, limit: i64) -> Vec<ArchiveEntryView> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT idx, name, size, is_image, width, height, mtime
+             FROM archive_entries WHERE archive_id = ?1 AND is_image = 1
+             ORDER BY idx ASC LIMIT ?2",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![archive_id, limit.clamp(1, 32)], |r| {
+            Ok(ArchiveEntryView {
+                index: r.get(0)?,
+                name: r.get(1)?,
+                size: r.get(2)?,
+                is_image: r.get::<_, i64>(3)? != 0,
+                width: r.get(4)?,
+                height: r.get(5)?,
+                mtime: r.get(6)?,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.flatten().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// 只取封面条目的尺寸，列表卡片不必加载完整条目列表。
+    pub fn archive_entry_dimensions(&self, archive_id: i64, idx: i64) -> Option<(u32, u32)> {
+        let conn = self.conn.lock().ok()?;
+        conn.query_row(
+            "SELECT width, height FROM archive_entries
+             WHERE archive_id = ?1 AND idx = ?2 AND is_image = 1",
+            params![archive_id, idx],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
     /// 压缩包阅读页使用的后端分页。只返回图片条目，搜索和排序全部在 SQL 层
     /// 完成，避免前端只拿到当前页后无法做全包搜索。
     pub fn archive_entries_page(
@@ -1145,9 +1250,7 @@ impl Db {
     }
 
     pub fn counts(&self) -> (i64, i64, i64) {
-        let Ok(conn) = self.conn.lock() else {
-            return (0, 0, 0);
-        };
+        let conn = self.read();
         let photos: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM media WHERE source='library' AND kind='image' AND is_live=0",
@@ -1169,9 +1272,7 @@ impl Db {
     }
 
     pub fn favorite_count(&self) -> i64 {
-        let Ok(conn) = self.conn.lock() else {
-            return 0;
-        };
+        let conn = self.read();
         conn.query_row(
             "SELECT COUNT(*) FROM (
                SELECT 1 FROM media

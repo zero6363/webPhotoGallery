@@ -31,6 +31,7 @@ const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 const bootError = ref('')
 const mainEl = ref<HTMLElement | null>(null)
+let mainScrollBoundEl: HTMLElement | null = null
 const lightboxNavBusy = ref(false)
 const resumeAt = ref<number | null>(null)
 const pageInput = ref('1')
@@ -416,17 +417,74 @@ function isTimelineGroupCollapsed(key: string) {
 
 const timelineToggleBusy = ref(false)
 
-async function loadTimelineTarget(target: number) {
-  const desired = Math.max(pageSize.value, target)
-  await gallery.load(true, Math.min(500, desired))
-  while (items.value.length < desired && hasMore.value) {
-    await gallery.load(false, Math.min(500, desired - items.value.length))
+/**
+ * 当前 items 是过滤后完整序列的前缀。找到某个分组在其中的起始位置：
+ * 之前的分组时间都 >= 该分组的结束时间，之后的分组时间都 < 开始时间。
+ * 折叠/展开时保留这段前缀，只重新请求它后面的尾部。
+ */
+function timelineGroupBefore(group: { start: number; key: string }) {
+  const startMs = group.start
+  const endMs = new Date(timelineGroupRange(group).to).getTime()
+  let before = 0
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return before
+  while (before < items.value.length) {
+    const item = items.value[before]
+    if (!item || timelineItemDate(item).getTime() < endMs) break
+    before += 1
+  }
+  return before
+}
+
+async function replaceTimelineTail(before: number, target: number) {
+  const offset = Math.max(0, Math.min(Math.trunc(before), items.value.length))
+  const head = items.value.slice(0, offset)
+  const collected: PhotoItem[] = []
+  const headTail = offset > 0 ? head[head.length - 1] : undefined
+  let cursor = headTail ? { mtime: headTail.mtime, id: headTail.id } : undefined
+  let remaining = Math.max(0, target - offset)
+  let last: { items: PhotoItem[]; total: number; has_more: boolean } | null = null
+  let responseTotal = -1
+  loading.value = true
+  try {
+    while (remaining > 0) {
+      const limit = Math.min(500, remaining)
+      // 用上一段末尾作为游标，折叠/展开很深的分组时也不再让 SQLite
+      // 从第一行扫到 offset；只有 offset=0 时才需要正常的首页请求。
+      const data = await gallery.fetchTimelineSlice(cursor ? 0 : offset, limit, cursor)
+      last = data
+      if (data.total >= 0) responseTotal = data.total
+      if (!data.items.length) break
+      collected.push(...data.items)
+      remaining -= data.items.length
+      const tail = data.items[data.items.length - 1]
+      if (tail) cursor = { mtime: tail.mtime, id: tail.id }
+      if (!data.has_more) break
+    }
+    items.value = [...head, ...collected]
+    if (responseTotal >= 0) total.value = responseTotal
+    else if (items.value.length > total.value) total.value = items.value.length
+    return last ?? { items: [], total: -1, has_more: false }
+  } finally {
+    loading.value = false
   }
 }
 
 async function loadTimelineMore() {
   if (loading.value || !hasMore.value) return
-  await gallery.loadMore()
+  loading.value = true
+  try {
+    const last = items.value[items.value.length - 1]
+    const data = await gallery.fetchTimelineSlice(
+      items.value.length,
+      pageSize.value,
+      last ? { mtime: last.mtime, id: last.id } : undefined
+    )
+    if (data.items.length) items.value.push(...data.items)
+    if (data.total >= 0) total.value = data.total
+    hasMore.value = data.items.length > 0 && data.has_more
+  } finally {
+    loading.value = false
+  }
   await nextTick()
   scheduleTimelineActiveUpdate()
 }
@@ -434,6 +492,7 @@ async function loadTimelineMore() {
 const timelineBottomSentinel = ref<HTMLElement | null>(null)
 const timelineAutoLoading = ref(false)
 let timelineBottomObserver: IntersectionObserver | null = null
+let timelineBottomCheckAt = 0
 
 /**
  * 时间线每次触底只补一页。加载完成后哨兵会随内容下移，
@@ -460,6 +519,24 @@ async function autoLoadTimelinePage() {
 function disconnectTimelineBottomObserver() {
   timelineBottomObserver?.disconnect()
   timelineBottomObserver = null
+  timelineBottomCheckAt = 0
+}
+
+/**
+ * IntersectionObserver 在部分内嵌浏览器/离屏环境不会派发回调，
+ * 这里再用主滚动容器的 scroll 事件做一道路程兜底。
+ */
+function scheduleTimelineBottomCheck() {
+  if (!import.meta.client) return
+  const now = Date.now()
+  if (now - timelineBottomCheckAt < 180) return
+  timelineBottomCheckAt = now
+  if (displayMode.value !== 'timeline') return
+  const el = mainEl.value ?? document.querySelector<HTMLElement>('.main-panel')
+  if (!el) return
+  if (el.scrollHeight - el.scrollTop - el.clientHeight <= 240) {
+    void autoLoadTimelinePage()
+  }
 }
 
 function bindTimelineBottomObserver() {
@@ -498,26 +575,37 @@ async function toggleTimelineGroup(key: string) {
   if (!group) return
   timelineToggleBusy.value = true
   const collapsed = isTimelineGroupCollapsed(key)
+  const prefixBefore = timelineGroupBefore(group)
   const next = new Map(collapsedTimelineGroups.value)
   try {
     if (collapsed) {
       next.delete(key)
     } else {
-      let count = group.count
-      try {
-        const range = timelineGroupRange(group)
-        count = await gallery.countTimelineRange(range.from, range.to)
-      } catch {
-        // 计数失败时保留当前已知数量，不影响折叠过滤
+      // 优先用时间线导航接口已经返回的完整计数，避免每次折叠都多打一次
+      // /api/photos?limit=1。导航数据尚未就绪时才回退到服务端计数。
+      let count = timelineGroupCount(group)
+      if (!timelineNavCounts.value.has(group.key)) {
+        try {
+          const range = timelineGroupRange(group)
+          count = await gallery.countTimelineRange(range.from, range.to)
+        } catch {
+          // 计数失败时保留当前已知数量，不影响折叠过滤
+        }
       }
       next.set(key, { key, start: group.start, label: group.label, count })
     }
     collapsedTimelineGroups.value = next
     gallery.setTimelineExclude(timelineExcludeRanges())
-    // 展开时最多补一页，避免一次把整组大量照片全部拉回内存。
-    const extra = Math.min(group.count, pageSize.value)
-    const target = collapsed ? items.value.length + extra : items.value.length
-    await loadTimelineTarget(target)
+
+    const count = next.get(key)?.count ?? timelineGroupCount(group)
+    // 展开时最多补一页；折叠时保持当前已加载数量不变。
+    const target = collapsed
+      ? items.value.length + Math.min(count, pageSize.value)
+      : items.value.length
+    const data = await replaceTimelineTail(prefixBefore, target)
+    // total 仍保留“当前查询的完整总数”；折叠/展开只改变可见窗口，
+    // 是否还有更早内容由接口的 has_more 判断，避免在时间窗口边界算错。
+    hasMore.value = data.items.length > 0 && data.has_more
     await nextTick()
     scheduleTimelineActiveUpdate()
   } finally {
@@ -1036,7 +1124,8 @@ async function revealPhotoCard(id: number) {
     let guard = 0
     while (items.value.length <= index && hasMore.value && guard < 80) {
       const before = items.value.length
-      await gallery.loadMore()
+      if (displayMode.value === 'timeline') await loadTimelineMore()
+      else await gallery.loadMore()
       await nextTick()
       guard += 1
       if (items.value.length === before) break
@@ -1095,7 +1184,8 @@ async function navigateLightbox(delta: number) {
   if (delta > 0 && hasMore.value) {
     lightboxNavBusy.value = true
     try {
-      await gallery.loadMore()
+      if (displayMode.value === 'timeline') await loadTimelineMore()
+      else await gallery.loadMore()
       await nextTick()
     } catch {
       // 加载失败时保留当前图片，用户可以再次尝试
@@ -1128,6 +1218,33 @@ async function onDeleted() {
   await gallery.refreshCurrentPage()
 }
 
+/**
+ * 主内容区可能由外层 AppShell 后插入，页面 onMounted 时还不一定拿得到。
+ * 绑定做成幂等，拿到元素后补一次即可，避免滚动监听丢失。
+ */
+function bindMainScrollListeners() {
+  const el = document.querySelector<HTMLElement>('.main-panel')
+  if (!el || el === mainScrollBoundEl) {
+    if (el && !mainEl.value) mainEl.value = el
+    return
+  }
+  unbindMainScrollListeners()
+  mainEl.value = el
+  mainScrollBoundEl = el
+  el.addEventListener('scroll', scheduleListPositionSave, { passive: true })
+  el.addEventListener('scroll', scheduleTimelineActiveUpdate, { passive: true })
+  el.addEventListener('scroll', scheduleTimelineBottomCheck, { passive: true })
+}
+
+function unbindMainScrollListeners() {
+  const el = mainScrollBoundEl
+  if (!el) return
+  el.removeEventListener('scroll', scheduleListPositionSave)
+  el.removeEventListener('scroll', scheduleTimelineActiveUpdate)
+  el.removeEventListener('scroll', scheduleTimelineBottomCheck)
+  mainScrollBoundEl = null
+}
+
 onMounted(async () => {
   try {
     const savedSpan = localStorage.getItem('gallery.timeline.span') as TimelineSpan | null
@@ -1139,14 +1256,15 @@ onMounted(async () => {
     // 本地偏好不可用时使用默认值
   }
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
-  mainEl.value?.addEventListener('scroll', scheduleListPositionSave, { passive: true })
-  mainEl.value?.addEventListener('scroll', scheduleTimelineActiveUpdate, { passive: true })
+  bindMainScrollListeners()
   mainEl.value?.scrollTo({ top: 0 })
   try {
     await gallery.ensureConfig(true)
     await gallery.reload()
     if (displayMode.value === 'timeline') await refreshTimelineBuckets()
     await nextTick()
+    // 外层布局此时一定已插入，补绑一次，避免首帧查询不到 .main-panel。
+    bindMainScrollListeners()
     bindTimelineBottomObserver()
     syncResumePoint()
     primeListTracking(700)
@@ -1166,8 +1284,7 @@ onBeforeUnmount(() => {
   }
   clearTimelineNavPress()
   disconnectTimelineBottomObserver()
-  mainEl.value?.removeEventListener('scroll', scheduleListPositionSave)
-  mainEl.value?.removeEventListener('scroll', scheduleTimelineActiveUpdate)
+  unbindMainScrollListeners()
   if (listSavingEnabled.value) captureListPosition()
 })
 </script>
@@ -1397,6 +1514,7 @@ onBeforeUnmount(() => {
       </span>
       <span v-else-if="hasMore">
         继续下滑，自动加载更早内容 · 已加载 {{ items.length }} / {{ timelineDisplayTotal }} 项
+        <button type="button" class="infinite-more" @click="loadTimelineMore()">立即加载</button>
       </span>
       <span v-else-if="timelineWindowTo">当前时间段已加载完 · {{ items.length }} 项</span>
       <span v-else-if="collapsedTimelineGroups.size">

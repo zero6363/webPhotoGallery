@@ -16,6 +16,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
 use rusqlite::params_from_iter;
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value as SqlValue;
@@ -24,7 +25,7 @@ use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
@@ -96,6 +97,11 @@ struct PhotosQuery {
     dir: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
+    /// 时间线继续下拉时使用 keyset 游标，避免深 offset 扫描前面所有行。
+    cursor_mtime: Option<i64>,
+    /// 网格/收藏等列表的通用 keyset 游标值（按当前排序字段）。
+    cursor_value: Option<String>,
+    cursor_id: Option<i64>,
     /// 1=返回精确 total；0=不 count，total 返回 -1。翻页时只需要 has_more。
     count: Option<i64>,
 }
@@ -590,7 +596,7 @@ async fn logout() -> Response {
 async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -> impl IntoResponse {
     let (photos, videos, archives) = state.db.counts();
     let live = {
-        let conn = state.db.conn();
+        let conn = state.db.read();
         conn.query_row(
             "SELECT COUNT(*) FROM media WHERE source='library' AND is_live = 1 AND missing = 0",
             [],
@@ -606,7 +612,7 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
         .and_then(|folder| {
             let folder = folder.trim_end_matches(['\\', '/']).to_string();
             let like = format!("{}\\\\%", util::escape_like(&folder));
-            let conn = state.db.conn();
+            let conn = state.db.read();
             let tree = q.tree.unwrap_or(1) == 1;
             let sql = if tree {
                 "SELECT
@@ -714,6 +720,51 @@ fn timeline_timestamp_expr() -> &'static str {
     "replace(datetime(mtime, 'unixepoch', 'localtime'), ' ', 'T')"
 }
 
+fn local_unix(naive: NaiveDateTime) -> Option<i64> {
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp())
+}
+
+/// 解析前端传来的本地时间字符串，并转成 Unix 秒。
+/// 这样时间过滤可以直接比较 mtime，命中 (source, missing, mtime, id) 索引，
+/// 不再对每一行做 datetime(...) 后再比较字符串。
+fn parse_local_unix(raw: &str) -> Option<i64> {
+    let raw = raw.trim();
+    if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        return local_unix(naive);
+    }
+    if let Ok(naive) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+        return local_unix(naive);
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .and_then(local_unix)
+}
+
+fn local_day_bounds(date: NaiveDate) -> Option<(i64, i64)> {
+    let start = date.and_hms_opt(0, 0, 0)?;
+    let end = date.succ_opt()?.and_hms_opt(0, 0, 0)?;
+    Some((local_unix(start)?, local_unix(end)?))
+}
+
+fn local_month_bounds(raw: &str) -> Option<(i64, i64)> {
+    let (year, month) = raw.trim().split_once('-')?;
+    let year: i32 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    let start = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let next = if month == 12 {
+        NaiveDate::from_ymd_opt(year + 1, 1, 1)?
+    } else {
+        NaiveDate::from_ymd_opt(year, month + 1, 1)?
+    };
+    let start = start.and_hms_opt(0, 0, 0)?;
+    let end = next.and_hms_opt(0, 0, 0)?;
+    Some((local_unix(start)?, local_unix(end)?))
+}
+
 fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
@@ -769,20 +820,47 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
         params.push(SqlValue::Text(format!("%{}%", util::escape_like(search))));
     }
     if let Some(ym) = q.ym.as_deref().filter(|s| !s.is_empty()) {
-        clauses.push(format!("substr({timeline_ts}, 1, 7) = ?"));
-        params.push(SqlValue::Text(ym.to_string()));
+        if let Some((start, end)) = local_month_bounds(ym) {
+            clauses.push("mtime >= ? AND mtime < ?".into());
+            params.push(SqlValue::Integer(start));
+            params.push(SqlValue::Integer(end));
+        } else {
+            clauses.push(format!("substr({timeline_ts}, 1, 7) = ?"));
+            params.push(SqlValue::Text(ym.to_string()));
+        }
     }
     if let Some(date) = q.date.as_deref().filter(|s| !s.is_empty()) {
-        clauses.push(format!("substr({timeline_ts}, 1, 10) = ?"));
-        params.push(SqlValue::Text(date.to_string()));
+        if let Ok(day) = NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+            if let Some((start, end)) = local_day_bounds(day) {
+                clauses.push("mtime >= ? AND mtime < ?".into());
+                params.push(SqlValue::Integer(start));
+                params.push(SqlValue::Integer(end));
+            } else {
+                clauses.push(format!("substr({timeline_ts}, 1, 10) = ?"));
+                params.push(SqlValue::Text(date.to_string()));
+            }
+        } else {
+            clauses.push(format!("substr({timeline_ts}, 1, 10) = ?"));
+            params.push(SqlValue::Text(date.to_string()));
+        }
     }
     if let Some(from) = q.from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push(format!("{timeline_ts} >= ?"));
-        params.push(SqlValue::Text(from.to_string()));
+        if let Some(start) = parse_local_unix(from) {
+            clauses.push("mtime >= ?".into());
+            params.push(SqlValue::Integer(start));
+        } else {
+            clauses.push(format!("{timeline_ts} >= ?"));
+            params.push(SqlValue::Text(from.to_string()));
+        }
     }
     if let Some(to) = q.to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push(format!("{timeline_ts} < ?"));
-        params.push(SqlValue::Text(to.to_string()));
+        if let Some(end) = parse_local_unix(to) {
+            clauses.push("mtime < ?".into());
+            params.push(SqlValue::Integer(end));
+        } else {
+            clauses.push(format!("{timeline_ts} < ?"));
+            params.push(SqlValue::Text(to.to_string()));
+        }
     }
     if let Some(raw) = q.exclude.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         // 时间线折叠：客户端传入“开始,结束|开始,结束”的排除区间。
@@ -797,11 +875,56 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
             if start.is_empty() || end.is_empty() {
                 continue;
             }
+            match (parse_local_unix(start), parse_local_unix(end)) {
+                (Some(start), Some(end)) if start < end => {
+                    // 用可命中索引的区间外条件，替代 datetime() 字符串比较。
+                    clauses.push("(mtime < ? OR mtime >= ?)".into());
+                    params.push(SqlValue::Integer(start));
+                    params.push(SqlValue::Integer(end));
+                }
+                _ => {
+                    clauses.push(format!(
+                        "NOT ({timeline_ts} >= ? AND {timeline_ts} < ?)"
+                    ));
+                    params.push(SqlValue::Text(start.to_string()));
+                    params.push(SqlValue::Text(end.to_string()));
+                }
+            }
+        }
+    }
+    if is_timeline_query(q) {
+        if let (Some(mtime), Some(id)) = (q.cursor_mtime, q.cursor_id) {
+            // 行值比较等价于 (mtime < ? OR (mtime = ? AND id < ?))，
+            // 但 SQLite 能把 (mtime, id) < (?, ?) 直接下推成 mtime 索引范围；
+            // 用 OR 写法时参数化查询可能退化成扫描整段 source/missing。
+            clauses.push("(mtime, id) < (?, ?)".into());
+            params.push(SqlValue::Integer(mtime));
+            params.push(SqlValue::Integer(id));
+        }
+    } else if let (Some(value), Some(id)) = (q.cursor_value.as_deref(), q.cursor_id) {
+        // 网格列表的通用 keyset：按当前排序字段和同一方向追加，不再深 offset。
+        let col = photo_sort_column(q);
+        let op = if q.dir.as_deref() == Some("asc") {
+            ">"
+        } else {
+            "<"
+        };
+        let numeric = q.sort.as_deref() != Some("name");
+        if numeric {
+            if let Ok(value) = value.parse::<i64>() {
+                clauses.push(format!("({col}, id) {op} (?, ?)"));
+                params.push(SqlValue::Integer(value));
+                params.push(SqlValue::Integer(id));
+            }
+        } else {
+            // 文件名带 COLLATE NOCASE，行值比较不会下推到索引范围；
+            // 这里用等价的 OR 条件，SQLite 才能用 (source, missing, name) 索引。
             clauses.push(format!(
-                "NOT ({timeline_ts} >= ? AND {timeline_ts} < ?)"
+                "({col} {op} ? OR ({col} = ? AND id {op} ?))"
             ));
-            params.push(SqlValue::Text(start.to_string()));
-            params.push(SqlValue::Text(end.to_string()));
+            params.push(SqlValue::Text(value.to_string()));
+            params.push(SqlValue::Text(value.to_string()));
+            params.push(SqlValue::Integer(id));
         }
     }
     (clauses.join(" AND "), params)
@@ -809,6 +932,30 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
 
 fn is_timeline_query(q: &PhotosQuery) -> bool {
     q.mode.as_deref() == Some("timeline") || q.view.as_deref() == Some("timeline")
+}
+
+fn has_keyset_cursor(q: &PhotosQuery) -> bool {
+    if q.cursor_id.is_none() {
+        return false;
+    }
+    if is_timeline_query(q) {
+        return q.cursor_mtime.is_some();
+    }
+    match q.cursor_value.as_deref() {
+        Some(value) => q.sort.as_deref() == Some("name") || value.parse::<i64>().is_ok(),
+        None => false,
+    }
+}
+
+fn photo_sort_column(q: &PhotosQuery) -> &'static str {
+    match q.sort.as_deref().unwrap_or("mtime") {
+        "name" => "name COLLATE NOCASE",
+        "size" => "size",
+        "created_at" => "created_at",
+        // 旧前端仍可能传 taken_at，统一回落到修改时间。
+        "taken_at" => "mtime",
+        _ => "mtime",
+    }
 }
 
 fn photo_order(q: &PhotosQuery) -> String {
@@ -822,15 +969,7 @@ fn photo_order(q: &PhotosQuery) -> String {
     } else {
         "DESC"
     };
-    let col = match q.sort.as_deref().unwrap_or("mtime") {
-        "name" => "name COLLATE NOCASE",
-        "size" => "size",
-        "created_at" => "created_at",
-        // 旧前端仍可能传 taken_at，统一回落到修改时间。
-        "taken_at" => "mtime",
-        _ => "mtime",
-    };
-    format!("{} {}, id {}", col, dir, dir)
+    format!("{} {}, id {}", photo_sort_column(q), dir, dir)
 }
 
 async fn photos(
@@ -855,12 +994,16 @@ fn photos_blocking(
     state: &AppState,
     q: &PhotosQuery,
     limit: i64,
-    offset: i64,
+    mut offset: i64,
     want_count: bool,
 ) -> ApiResult<JsonValue> {
+    if has_keyset_cursor(q) {
+        // keyset 游标已经定位到上一页末尾，不能再叠加 offset。
+        offset = 0;
+    }
     let (where_sql, params) = photo_where(q);
     let order = photo_order(q);
-    let conn = state.db.conn();
+    let conn = state.db.read();
     let total: i64 = if want_count {
         conn.query_row(
             &format!("SELECT COUNT(*) FROM media WHERE {}", where_sql),
@@ -924,12 +1067,35 @@ async fn timeline_buckets(
     State(state): State<AppState>,
     Query(q): Query<TimelineQuery>,
 ) -> ApiResult<Json<JsonValue>> {
+    // 聚合要扫描整段时间线；放进 blocking 池，避免大图库刷新导航时
+    // 占用 async worker，拖慢同一时刻的列表和原图请求。
+    let data = tokio::task::spawn_blocking(move || timeline_buckets_blocking(&state, &q))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(data))
+}
+
+fn timeline_buckets_blocking(state: &AppState, q: &TimelineQuery) -> ApiResult<JsonValue> {
     let hour_detail = q.hour.unwrap_or(0) == 1;
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}|{}",
+        q.view.as_deref().unwrap_or(""),
+        q.folder.as_deref().unwrap_or(""),
+        q.tree.unwrap_or(1),
+        q.search.as_deref().unwrap_or(""),
+        hour_detail,
+        state.db.last_scan_at().unwrap_or_default(),
+    );
+    if let Ok(cache) = state.timeline_cache.lock() {
+        if let Some(data) = cache.get(&cache_key, Duration::from_secs(5)) {
+            return Ok(data);
+        }
+    }
     let pq = PhotosQuery {
-        view: q.view,
-        folder: q.folder,
+        view: q.view.clone(),
+        folder: q.folder.clone(),
         tree: q.tree,
-        search: q.search,
+        search: q.search.clone(),
         ..Default::default()
     };
     let (where_sql, params) = photo_where(&pq);
@@ -944,7 +1110,7 @@ async fn timeline_buckets(
     } else {
         format!("substr({ts}, 1, 10)")
     };
-    let conn = state.db.conn();
+    let conn = state.db.read();
     let sql = format!(
         "SELECT {bucket_expr} AS bucket, COUNT(*) AS count
          FROM media WHERE {where_sql}
@@ -972,12 +1138,16 @@ async fn timeline_buckets(
         .and_then(|item| item.get("key"))
         .cloned()
         .unwrap_or(JsonValue::Null);
-    Ok(Json(json!({
+    let data = json!({
         "items": items,
         "total": total,
         "oldest": oldest,
         "newest": newest,
-    })))
+    });
+    if let Ok(mut cache) = state.timeline_cache.lock() {
+        cache.set(cache_key, data.clone());
+    }
+    Ok(data)
 }
 
 async fn tree(
@@ -992,9 +1162,20 @@ async fn tree(
 
 fn tree_blocking(state: &AppState, q: &TreeQuery) -> ApiResult<JsonValue> {
     let cfg = state.config();
+    let cache_key = format!(
+        "{}|{}|{}",
+        q.library.as_deref().unwrap_or("photos"),
+        q.view.as_deref().unwrap_or("all"),
+        state.db.last_scan_at().unwrap_or_default(),
+    );
+    if let Ok(cache) = state.tree_cache.lock()
+        && let Some(data) = cache.get(&cache_key, Duration::from_secs(10))
+    {
+        return Ok(data);
+    }
     let roots: Vec<String> = cfg.scan_roots.clone();
     let (folders, total) = if q.library.as_deref() == Some("archives") {
-        let conn = state.db.conn();
+        let conn = state.db.read();
         let mut stmt = conn.prepare("SELECT path FROM archives WHERE missing = 0")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut map: HashMap<String, i64> = HashMap::new();
@@ -1015,7 +1196,7 @@ fn tree_blocking(state: &AppState, q: &TreeQuery) -> ApiResult<JsonValue> {
             ..Default::default()
         };
         let (where_sql, params) = photo_where(&pq);
-        let conn = state.db.conn();
+        let conn = state.db.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT folder, COUNT(*) FROM media WHERE {} GROUP BY folder",
             where_sql
@@ -1028,7 +1209,11 @@ fn tree_blocking(state: &AppState, q: &TreeQuery) -> ApiResult<JsonValue> {
         (folders, total)
     };
     let tree = build_tree(folders, &roots);
-    Ok(json!({ "tree": tree, "total": total }))
+    let data = json!({ "tree": tree, "total": total });
+    if let Ok(mut cache) = state.tree_cache.lock() {
+        cache.set(cache_key, data.clone());
+    }
+    Ok(data)
 }
 
 fn build_tree(folders: Vec<(String, i64)>, roots: &[String]) -> Vec<TreeNode> {
@@ -1230,16 +1415,13 @@ fn cached_archive_cover(state: &AppState, archive: &ArchiveFull) -> Option<PathB
 fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &str) -> JsonValue {
     let cache_ready = archive_cache::is_cached(state, archive);
     let progress = state.db.progress_for(archive.id);
-    let image_entries = state.db.archive_entries(archive.id, true);
-    let preview_entries: Vec<i64> = image_entries
-        .iter()
-        .take(8)
-        .map(|entry| entry.index)
-        .collect();
+    // 卡片只需要最多 8 个预览条目；不要再把整包条目读出来。
+    let preview = state.db.archive_preview_entries(archive.id, 8);
+    let preview_entries: Vec<i64> = preview.iter().map(|entry| entry.index).collect();
     let cover_meta = archive
         .cover_entry
-        .and_then(|index| image_entries.iter().find(|entry| entry.index == index))
-        .or_else(|| image_entries.first());
+        .and_then(|index| state.db.archive_entry_dimensions(archive.id, index))
+        .or_else(|| preview.first().map(|entry| (entry.width, entry.height)));
     let cover_url = cached_archive_cover(state, archive)
         .map(|_| format!("/api/archives/{}/cover?v={}", archive.id, cover_version));
     json!({
@@ -1254,8 +1436,8 @@ fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &st
         "indexed": archive.indexed,
         "fingerprint": archive.fingerprint,
         "cover": cover_url,
-        "cover_width": cover_meta.map(|entry| entry.width).unwrap_or(0),
-        "cover_height": cover_meta.map(|entry| entry.height).unwrap_or(0),
+        "cover_width": cover_meta.map(|entry| entry.0).unwrap_or(0),
+        "cover_height": cover_meta.map(|entry| entry.1).unwrap_or(0),
         "preview_entries": preview_entries,
         "cache_ready": cache_ready,
         "progress": progress.map(|(last_index, updated_at)| json!({
