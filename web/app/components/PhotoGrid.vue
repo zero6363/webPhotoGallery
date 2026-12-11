@@ -12,6 +12,13 @@ const props = defineProps<{
 defineEmits<{ open: [index: number] }>()
 
 const { imageLayout, layoutClass } = useImageLayout()
+const { clientConfig } = useGallery()
+const gridRef = ref<HTMLElement | null>(null)
+let masonryObserver: ResizeObserver | null = null
+let masonryFrame = 0
+const isJsMasonry = computed(
+  () => imageLayout.value === 'masonry' && !(props.flow && Math.max(1, Math.floor(props.columns || 5)) === 1)
+)
 const photoRatioOverrides = ref<Record<number, number>>({})
 const justifiedRatios = computed(() => {
   const overrides = photoRatioOverrides.value
@@ -32,17 +39,124 @@ function setPhotoRatio(item: PhotoItem | undefined, ratio: number) {
 function itemAt(index: number) {
   return props.items[index] || props.items[0]
 }
+
+function resetMasonryStyles() {
+  const grid = gridRef.value
+  if (!grid) return
+  grid.style.height = ''
+  grid.classList.remove('is-masonry-ready')
+  grid.querySelectorAll<HTMLElement>(':scope > .photo-card').forEach((card) => {
+    card.style.position = ''
+    card.style.width = ''
+    card.style.left = ''
+    card.style.top = ''
+  })
+}
+
+function layoutMasonry() {
+  masonryFrame = 0
+  const grid = gridRef.value
+  if (!grid || !isJsMasonry.value) return
+
+  const cards = [...grid.querySelectorAll<HTMLElement>(':scope > .photo-card')]
+  if (!cards.length) {
+    grid.style.height = ''
+    return
+  }
+
+  const columnCount = Math.max(1, Math.floor(props.columns || 5))
+  const gap = Math.max(0, Number(clientConfig.value.grid_gap ?? 8))
+  const width = grid.clientWidth
+  if (width <= 0) return
+
+  const columnWidth = Math.max(0, (width - gap * (columnCount - 1)) / columnCount)
+  // 先统一宽度，再读取高度，避免逐张写宽造成反复布局。
+  cards.forEach((card) => {
+    const nextWidth = `${columnWidth}px`
+    if (card.style.width !== nextWidth) card.style.width = nextWidth
+  })
+
+  const heights = Array<number>(columnCount).fill(0)
+  let maxHeight = 0
+  cards.forEach((card) => {
+    let column = 0
+    for (let i = 1; i < columnCount; i += 1) {
+      if (heights[i] < heights[column]) column = i
+    }
+    const height = card.getBoundingClientRect().height
+    const left = column * (columnWidth + gap)
+    const top = heights[column]
+    const nextLeft = `${left}px`
+    const nextTop = `${top}px`
+    if (card.style.left !== nextLeft) card.style.left = nextLeft
+    if (card.style.top !== nextTop) card.style.top = nextTop
+    heights[column] = top + height + gap
+    if (heights[column] > maxHeight) maxHeight = heights[column]
+  })
+
+  const nextHeight = `${Math.max(0, maxHeight - gap)}px`
+  if (grid.style.height !== nextHeight) grid.style.height = nextHeight
+  grid.classList.add('is-masonry-ready')
+}
+
+function scheduleMasonryLayout() {
+  if (masonryFrame) return
+  masonryFrame = window.requestAnimationFrame(() => {
+    if (isJsMasonry.value) layoutMasonry()
+    else resetMasonryStyles()
+  })
+}
+
+function observeMasonryCards() {
+  masonryObserver?.disconnect()
+  masonryObserver = null
+  const grid = gridRef.value
+  if (!grid || !isJsMasonry.value) return
+
+  masonryObserver = new ResizeObserver(scheduleMasonryLayout)
+  masonryObserver.observe(grid)
+  grid.querySelectorAll<HTMLElement>(':scope > .photo-card').forEach((card) => {
+    masonryObserver?.observe(card)
+  })
+}
+
+onMounted(() => {
+  nextTick(() => {
+    observeMasonryCards()
+    scheduleMasonryLayout()
+  })
+})
+
+watch(
+  () => [props.items, props.items.length, props.columns, props.flow, imageLayout.value, clientConfig.value.grid_gap],
+  async () => {
+    await nextTick()
+    observeMasonryCards()
+    scheduleMasonryLayout()
+  }
+)
+
+onBeforeUnmount(() => {
+  if (masonryFrame) {
+    window.cancelAnimationFrame(masonryFrame)
+    masonryFrame = 0
+  }
+  masonryObserver?.disconnect()
+  masonryObserver = null
+})
 </script>
 
 <template>
   <div>
     <div
       v-if="items.length"
+      ref="gridRef"
       class="photo-grid"
       :class="[
         {
           'is-compact': (columns || 5) >= 4,
-          'is-flow': flow && imageLayout === 'masonry'
+          'is-flow': flow && imageLayout === 'masonry',
+          'is-js-masonry': isJsMasonry
         },
         layoutClass
       ]"

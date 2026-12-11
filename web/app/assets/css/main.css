@@ -14842,3 +14842,30 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
     grid-column: auto;
   }
 }
+
+/* ---------- 通用瀑布流：按最短列放置，保留 DOM 顺序 ---------- */
+
+.photo-grid.is-js-masonry {
+  position: relative;
+  display: block;
+  width: 100%;
+  column-count: unset;
+  column-gap: 0;
+}
+
+.favorites-grid.is-sparse .photo-grid.is-js-masonry,
+.archive-photo-grid.is-sparse .photo-grid.is-js-masonry {
+  display: block;
+}
+
+.photo-grid.is-js-masonry > .photo-card {
+  position: absolute;
+  width: auto;
+  max-width: none;
+  margin: 0;
+  break-inside: auto;
+}
+
+.photo-grid.is-js-masonry:not(.is-masonry-ready) > .photo-card {
+  visibility: hidden;
+}
