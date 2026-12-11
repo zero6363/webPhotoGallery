@@ -1298,7 +1298,7 @@ html.light .photo-favorite {
   }
 }
 
-/* 时长/实况角标在窄卡片上收成轻量文字，避免深色底板遮住缩略图。 */
+/* 时长/实况角标在窄卡片上收成轻量文字，视频角标保留淡底以保证亮图可读。 */
 @container (max-width: 110px) {
   .photo-top .photo-chip {
     height: auto;
@@ -1310,6 +1310,15 @@ html.light .photo-favorite {
     gap: 0;
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
     backdrop-filter: none;
+  }
+
+  .photo-top .photo-chip:not(.is-live) {
+    padding: 1px 3px;
+    border-color: rgba(255, 255, 255, 0.1);
+    border-radius: 3px;
+    background: rgba(5, 8, 13, 0.38);
+    text-shadow: 0 1px 1px rgba(0, 0, 0, 0.75);
+    backdrop-filter: blur(4px);
   }
 
   .photo-top .photo-chip.is-live {
@@ -8618,6 +8627,7 @@ html.light .pager-jump-btn {
 .archive-cover {
   aspect-ratio: 16 / 10;
   background: var(--surface-2);
+  container-type: inline-size;
 }
 
 .archive-ext {
@@ -13351,6 +13361,86 @@ html.light .client-service-card {
 .archive-count svg { font-size: 10px; }
 .archive-date { margin-left: auto; }
 .archive-count { color: var(--muted); }
+
+/* 压缩包卡片角标随封面宽度缩放；窄卡片只保留必要信息，避免盖住封面。 */
+.archive-ext,
+.archive-status {
+  max-width: calc(50% - 6px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.archive-ext {
+  top: clamp(2px, 2.9cqi, 8px);
+  left: clamp(2px, 2.9cqi, 8px);
+  padding: clamp(1px, 1.4cqi, 2px) clamp(2px, 2.2cqi, 5px);
+  font-size: clamp(6.5px, 4.8cqi, 8.5px);
+}
+
+.archive-ext-size {
+  margin-left: 0.35em;
+}
+
+.archive-status {
+  top: clamp(2px, 2.9cqi, 8px);
+  right: clamp(2px, 2.9cqi, 8px);
+  gap: clamp(1px, 1.4cqi, 4px);
+  padding: clamp(1px, 1.4cqi, 3px) clamp(2px, 2.2cqi, 6px);
+  border-radius: clamp(3px, 1.6cqi, 4px);
+  font-size: clamp(6.5px, 4.8cqi, 8.5px);
+  white-space: nowrap;
+}
+
+.archive-cover-badges {
+  left: clamp(2px, 2.9cqi, 8px);
+  right: clamp(2px, 2.9cqi, 8px);
+  bottom: clamp(2px, 2.9cqi, 8px);
+  gap: clamp(2px, 1.4cqi, 5px);
+}
+
+.archive-cache,
+.archive-count,
+.archive-date {
+  gap: clamp(1px, 1.4cqi, 4px);
+  padding: clamp(1px, 1.4cqi, 3px) clamp(2px, 2.2cqi, 6px);
+  border-radius: clamp(3px, 1.6cqi, 4px);
+  font-size: clamp(6.5px, 4.8cqi, 8.5px);
+  white-space: nowrap;
+}
+
+.archive-status svg,
+.archive-cache svg,
+.archive-count svg {
+  font-size: 1em;
+}
+
+@container (max-width: 150px) {
+  .archive-date {
+    display: none;
+  }
+}
+
+@container (max-width: 110px) {
+  .archive-status svg,
+  .archive-cache svg,
+  .archive-count svg {
+    display: none;
+  }
+}
+
+@container (max-width: 82px) {
+  .archive-ext-size {
+    display: none;
+  }
+}
+
+@container (max-width: 58px) {
+  .archive-ext,
+  .archive-status,
+  .archive-cover-badges {
+    display: none;
+  }
+}
 
 /* ============================================================
    2026-12-10 视觉统一：页面节奏、控件尺寸与弹窗层次
