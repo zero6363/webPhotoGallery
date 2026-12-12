@@ -67,6 +67,7 @@ interface Settings {
   thumb_quality: number
   detail_show_original: boolean
   scan_threads: number
+  scan_prewarm_thumbs: boolean
   thumb_cache_dir: string
   zip_cache_dir: string
   trash_dir: string
@@ -834,6 +835,7 @@ const form = reactive({
   thumb_quality: 85,
   detail_show_original: true,
   scan_threads: 1,
+  scan_prewarm_thumbs: false,
   thumb_cache_dir: 'cache/thumbs',
   zip_cache_dir: 'cache/archives',
   trash_dir: 'trash',
@@ -885,7 +887,7 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const data = await api<Settings>('/api/settings')
+    const data = await api<Settings>('/api/settings', { timeout: 8000 })
     settings.value = data
     Object.assign(form, {
       host: data.host,
@@ -911,6 +913,7 @@ async function load() {
       thumb_quality: data.thumb_quality,
       detail_show_original: data.detail_show_original !== false,
       scan_threads: Math.min(16, Math.max(1, Number(data.scan_threads) || 1)),
+      scan_prewarm_thumbs: data.scan_prewarm_thumbs === true,
       thumb_cache_dir: data.thumb_cache_dir,
       zip_cache_dir: data.zip_cache_dir,
       trash_dir: data.trash_dir,
@@ -948,7 +951,7 @@ async function load() {
 
 async function loadCache() {
   try {
-    const data = await api<CacheInfo>('/api/cache')
+    const data = await api<CacheInfo>('/api/cache', { timeout: 10000 })
     cache.value = { ...cache.value, ...data }
   } catch {
     // 缓存信息不是关键路径
@@ -1102,11 +1105,10 @@ async function refreshConfig(force = false) {
   try {
     const loaded = await load()
     if (!loaded) return
-    await Promise.all([
-      gallery.ensureConfig(true),
-      loadCache(),
-      loadServerInfo()
-    ])
+    // 缓存统计和服务器信息不是设置表单的关键路径；慢的时候不能拖住首屏。
+    void loadCache()
+    void loadServerInfo()
+    await gallery.ensureConfig(true)
     message.value = '配置已刷新。'
   } catch (e: any) {
     error.value = e?.data?.message || e?.message || '刷新配置失败'
@@ -1264,6 +1266,7 @@ async function save(): Promise<boolean> {
     thumb_quality: Number(form.thumb_quality),
     detail_show_original: form.detail_show_original,
     scan_threads: Math.min(16, Math.max(1, Math.round(Number(form.scan_threads) || 1))),
+    scan_prewarm_thumbs: form.scan_prewarm_thumbs,
     thumb_cache_dir: form.thumb_cache_dir.trim(),
     zip_cache_dir: form.zip_cache_dir.trim(),
     trash_dir: form.trash_dir.trim(),
@@ -1333,6 +1336,7 @@ async function save(): Promise<boolean> {
       thumb_quality: result.settings.thumb_quality,
       detail_show_original: result.settings.detail_show_original !== false,
       scan_threads: Math.min(16, Math.max(1, Number(result.settings.scan_threads) || 1)),
+      scan_prewarm_thumbs: result.settings.scan_prewarm_thumbs === true,
       thumb_cache_dir: result.settings.thumb_cache_dir,
       zip_cache_dir: result.settings.zip_cache_dir,
       trash_dir: result.settings.trash_dir,
@@ -1640,7 +1644,10 @@ async function confirmClearOrphanCache() {
 
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
-  await Promise.all([load(), loadCache(), loadServerInfo()])
+  // 先让设置表单显示出来；缓存大小和服务器信息在后台补上。
+  await load()
+  void loadCache()
+  void loadServerInfo()
   void maybeAutoCheck()
   autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
   await nextTick()
@@ -2205,6 +2212,17 @@ onBeforeUnmount(() => {
                   aria-label="扫描线程数"
                 />
                 <small>默认 1 个线程。SSD 可尝试 2–4 个；机械盘、NAS 或视频较多时建议保持 1–2，避免 IO 和 ffmpeg 抢占。</small>
+              </label>
+              <label class="field">
+                <span>扫描时预生成缩略图</span>
+                <div class="switch-row">
+                  <span>预生成</span>
+                  <ToggleSwitch v-model="form.scan_prewarm_thumbs" label="扫描时预生成缩略图" />
+                </div>
+                <small>
+                  关闭（默认）：扫描只建立索引，文件扫完即可浏览，缩略图和视频封面在滚动时按需生成，低配机首扫快很多。
+                  开启：扫描期间一次性生成全部缩略图，扫完浏览最流畅，但首扫耗时长、CPU 与磁盘占用高。
+                </small>
               </label>
             </div>
           </div>

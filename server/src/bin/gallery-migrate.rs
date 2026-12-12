@@ -331,8 +331,11 @@ fn insert_media(
 ) -> Result<()> {
     conn.execute(
         "INSERT INTO media(path, name, folder, kind, is_live, live_kind, live_path, live_offset,
-                           size, mtime, taken_at, width, height, duration, thumb_key, missing, indexed_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,?15,?16)
+                           size, mtime, taken_at, width, height, duration, thumb_key,
+                           local_day, local_hour, missing, indexed_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,
+                date(?10, 'unixepoch', 'localtime'),
+                strftime('%Y-%m-%dT%H', ?10, 'unixepoch', 'localtime'), ?15,?16)
          ON CONFLICT(path) DO NOTHING",
         params![
             path,
@@ -402,8 +405,8 @@ fn migrate_gally(
                 gallery_server::util::sha256_hex(&path)
             );
             conn.execute(
-                "INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, indexed_at, missing)
-                 VALUES(?1,?2,?3,?4,?5,-1,0,NULL,?6)
+                "INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, indexed_at, missing, cache_ready, cover_ready)
+                 VALUES(?1,?2,?3,?4,?5,-1,0,NULL,?6,-1,-1)
                  ON CONFLICT(path) DO NOTHING",
                 params![
                     path,

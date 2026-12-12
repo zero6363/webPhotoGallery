@@ -9,7 +9,7 @@ use crate::scan;
 use crate::state::{detect_ffmpeg, ffmpeg_cached_version, AppState};
 use crate::thumbs;
 use crate::util;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::middleware::{self, Next};
@@ -27,6 +27,7 @@ use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tower::ServiceExt;
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Debug)]
@@ -73,6 +74,24 @@ impl From<std::io::Error> for ApiError {
 }
 
 type ApiResult<T> = Result<T, ApiError>;
+
+/// 把同步的 DB/FS 操作从 tokio 的 async worker 挪到 blocking 池。
+/// 低配机器上这些调用会在写锁或读池上等待，直接放在 async handler 里
+/// 会把整个 runtime 的少数几个 worker 卡住，连静态资源请求都排队。
+async fn run_db_blocking<T, F>(state: AppState, f: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> ApiResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(&state))
+        .await
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("数据库任务失败：{}", err),
+            )
+        })?
+}
 
 #[derive(Debug, Deserialize, Default)]
 struct TreeQuery {
@@ -129,12 +148,20 @@ struct ArchiveQuery {
 }
 
 #[derive(Debug, Deserialize, Default)]
+struct ArchiveDetailQuery {
+    sort: Option<String>,
+    dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
 struct ArchiveEntriesQuery {
     search: Option<String>,
     sort: Option<String>,
     dir: Option<String>,
     offset: Option<i64>,
     limit: Option<i64>,
+    /// 首页需要总数，后续翻页传 0 可跳过 COUNT(*)，由前端保留首页 total。
+    count: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -238,6 +265,7 @@ struct SettingsView {
     thumb_quality: u8,
     detail_show_original: bool,
     scan_threads: u32,
+    scan_prewarm_thumbs: bool,
     thumb_cache_dir: String,
     zip_cache_dir: String,
     trash_dir: String,
@@ -287,6 +315,7 @@ struct SettingsUpdate {
     thumb_quality: Option<u8>,
     detail_show_original: Option<bool>,
     scan_threads: Option<u32>,
+    scan_prewarm_thumbs: Option<bool>,
     thumb_cache_dir: Option<String>,
     zip_cache_dir: Option<String>,
     trash_dir: Option<String>,
@@ -393,7 +422,7 @@ pub fn router(state: AppState) -> Router {
         ));
 
     let app = Router::new().merge(public).merge(protected).with_state(state.clone());
-    match pick_static_dir(state.base.as_ref()) {
+    let app = match pick_static_dir(state.base.as_ref()) {
         Some(dir) => {
             let index = dir.join("index.html");
             let service = ServeDir::new(dir).fallback(tower::service_fn(move |req: Request| {
@@ -403,7 +432,10 @@ pub fn router(state: AppState) -> Router {
             app.fallback_service(service)
         }
         None => app.fallback(embedded_static),
-    }
+    };
+    // 列表/时间线/设置等 JSON 在局域网和移动端会明显受益；图片本身
+    // 已是压缩格式，CompressionLayer 的默认谓词不会重复压缩。
+    app.layer(CompressionLayer::new())
 }
 
 fn is_spa_route(path: &str) -> bool {
@@ -465,7 +497,13 @@ async fn embedded_static(uri: Uri) -> Response {
             let mime = mime_guess::from_path(&candidate)
                 .first_or_octet_stream()
                 .to_string();
-            let mut response = Response::new(Body::from(file.data.into_owned()));
+            // rust-embed 对内嵌资源返回 Cow::Borrowed；直接转成静态 Bytes，
+            // 避免每个请求都把整块 JS/CSS 复制到堆上。
+            let body = match file.data {
+                std::borrow::Cow::Borrowed(bytes) => Body::from(Bytes::from_static(bytes)),
+                std::borrow::Cow::Owned(bytes) => Body::from(bytes),
+            };
+            let mut response = Response::new(body);
             if let Ok(value) = HeaderValue::from_str(&mime) {
                 response.headers_mut().insert(header::CONTENT_TYPE, value);
             }
@@ -599,48 +637,47 @@ async fn logout() -> Response {
     response
 }
 
-async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -> impl IntoResponse {
-    let (photos, videos, archives) = state.db.counts();
-    let live = {
-        let conn = state.db.read();
-        conn.query_row(
-            "SELECT COUNT(*) FROM media WHERE source='library' AND is_live = 1 AND missing = 0",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-    };
+async fn summary(
+    State(state): State<AppState>,
+    Query(q): Query<SummaryQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    // 计数缓存未命中时会扫 media 索引；低配机上不能让它占用 async worker。
+    let data = tokio::task::spawn_blocking(move || summary_blocking(&state, &q))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    Ok(Json(data))
+}
+
+fn summary_blocking(state: &AppState, q: &SummaryQuery) -> JsonValue {
+    let counts = state.library_counts(std::time::Duration::from_secs(2));
+    let (photos, videos, archives) = (counts.photos, counts.videos, counts.archives);
+    let live = counts.live;
     let folder_counts = q
         .folder
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .and_then(|folder| {
-            let folder = folder.trim_end_matches(['\\', '/']).to_string();
-            let like = format!("{}\\\\%", util::escape_like(&folder));
+            let folder = normalize_folder_path(folder);
             let conn = state.db.read();
             let tree = q.tree.unwrap_or(1) == 1;
-            let sql = if tree {
-                "SELECT
-                    SUM(CASE WHEN kind='image' AND is_live=0 THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN kind='video' THEN 1 ELSE 0 END),
-                    SUM(CASE WHEN is_live=1 THEN 1 ELSE 0 END),
-                    COUNT(*)
-                 FROM media
-                 WHERE source='library' AND missing=0
-                   AND (folder = ?1 OR folder LIKE ?2 ESCAPE '\\')"
+            let (filter, filter_params) = if tree {
+                folder_tree_filter(&folder)
             } else {
+                ("folder = ?1".to_string(), vec![SqlValue::Text(folder)])
+            };
+            let sql = format!(
                 "SELECT
                     SUM(CASE WHEN kind='image' AND is_live=0 THEN 1 ELSE 0 END),
                     SUM(CASE WHEN kind='video' THEN 1 ELSE 0 END),
                     SUM(CASE WHEN is_live=1 THEN 1 ELSE 0 END),
                     COUNT(*)
                  FROM media
-                 WHERE source='library' AND missing=0 AND folder = ?1"
-            };
-            let mut stmt = conn.prepare(sql).ok()?;
-            let row = if tree {
-                stmt.query_row(rusqlite::params![folder, like], |row| {
+                 WHERE source='library' AND missing=0 AND {filter}"
+            );
+            let mut stmt = conn.prepare(&sql).ok()?;
+            let row = stmt
+                .query_row(params_from_iter(filter_params), |row| {
                     Ok((
                         row.get::<_, Option<i64>>(0)?.unwrap_or(0),
                         row.get::<_, Option<i64>>(1)?.unwrap_or(0),
@@ -648,18 +685,7 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
                         row.get::<_, i64>(3)?,
                     ))
                 })
-                .ok()?
-            } else {
-                stmt.query_row(rusqlite::params![folder], |row| {
-                    Ok((
-                        row.get::<_, Option<i64>>(0)?.unwrap_or(0),
-                        row.get::<_, Option<i64>>(1)?.unwrap_or(0),
-                        row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                        row.get::<_, i64>(3)?,
-                    ))
-                })
-                .ok()?
-            };
+                .ok()?;
             Some(json!({
                 "photos": row.0,
                 "videos": row.1,
@@ -667,9 +693,9 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
                 "total": row.3
             }))
         });
-    let favorites = state.db.favorite_count();
-    let status = scan::status(&state);
-    Json(json!({
+    let favorites = counts.favorites;
+    let status = scan::status(state);
+    json!({
         "photos": photos,
         "videos": videos,
         "live": live,
@@ -680,7 +706,7 @@ async fn summary(State(state): State<AppState>, Query(q): Query<SummaryQuery>) -
         "scanning": status.running,
         "last_scan_at": state.db.last_scan_at(),
         "version": state.version,
-    }))
+    })
 }
 
 async fn public_config(State(state): State<AppState>) -> impl IntoResponse {
@@ -771,6 +797,48 @@ fn local_month_bounds(raw: &str) -> Option<(i64, i64)> {
     Some((local_unix(start)?, local_unix(end)?))
 }
 
+fn normalize_folder_path(raw: &str) -> String {
+    let mut folder = raw.trim().to_string();
+    while let Some(last) = folder.chars().last() {
+        if last != '\\' && last != '/' {
+            break;
+        }
+        // 保留盘符根目录（D:\）和 Unix 根目录（/），其余尾部斜杠去掉。
+        let drive_root = folder.len() == 3
+            && folder.as_bytes().get(1) == Some(&b':')
+            && folder.as_bytes().get(2) == Some(&(last as u8));
+        if drive_root || folder.len() <= 1 {
+            break;
+        }
+        folder.pop();
+    }
+    folder
+}
+
+/// 目录树筛选既包含目录本身，也包含其所有子目录。
+/// 单独写 `(folder = ? OR folder LIKE ?)` 会让 SQLite 放弃 folder 索引范围，
+/// 退化成扫描整个 source 后逐行过滤；这里先用可由索引下推的前缀范围
+/// 缩小候选，再用等值/LIKE 做残差过滤，保证不会误收 `Photos2` 这类兄弟目录。
+fn folder_tree_filter(folder: &str) -> (String, Vec<SqlValue>) {
+    let sep = if folder.contains('\\') { '\\' } else { '/' };
+    let prefix = if folder.ends_with(sep) {
+        folder.to_string()
+    } else {
+        format!("{folder}{sep}")
+    };
+    let upper = format!("{prefix}\u{10ffff}");
+    let like = format!("{}%", util::escape_like(&prefix));
+    (
+        "(folder >= ? AND folder < ? AND (folder = ? OR folder LIKE ? ESCAPE '\\'))".into(),
+        vec![
+            SqlValue::Text(folder.to_string()),
+            SqlValue::Text(upper),
+            SqlValue::Text(folder.to_string()),
+            SqlValue::Text(like),
+        ],
+    )
+}
+
 fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
@@ -809,13 +877,11 @@ fn photo_where(q: &PhotosQuery) -> (String, Vec<SqlValue>) {
         _ => {}
     }
     if let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let folder = folder.trim_end_matches(['\\', '/']).to_string();
+        let folder = normalize_folder_path(folder);
         if q.tree.unwrap_or(0) == 1 {
-            clauses.push("(folder = ? OR folder LIKE ? ESCAPE '\\')".into());
-            params.push(SqlValue::Text(folder.clone()));
-            // A literal path separator must be doubled for ESCAPE '\',
-            // while the trailing percent stays an unescaped wildcard.
-            params.push(SqlValue::Text(format!("{}\\\\%", util::escape_like(&folder))));
+            let (clause, mut folder_params) = folder_tree_filter(&folder);
+            clauses.push(clause);
+            params.append(&mut folder_params);
         } else {
             clauses.push("folder = ?".into());
             params.push(SqlValue::Text(folder));
@@ -953,6 +1019,38 @@ fn has_keyset_cursor(q: &PhotosQuery) -> bool {
     }
 }
 
+/// 收藏副本视图在没有任何筛选时，去重后的总数就是 `favorite_count()` 的
+/// 分组数。此时没必要对全部收藏行执行逐行去重子查询；只有带目录、搜索、
+/// 时间范围或媒体类型筛选时才回退到通用 COUNT。
+/// 主图库的「收藏」筛选视图在没有任何附加筛选时，可以用收藏键反向统计，
+/// 不必对全库逐行跑 EXISTS。带目录、搜索、时间范围或游标时仍走通用 COUNT。
+fn is_plain_favorite_view(q: &PhotosQuery) -> bool {
+    let empty = |value: Option<&str>| value.map(str::trim).unwrap_or("").is_empty();
+    q.source.as_deref() != Some("favorite")
+        && matches!(q.view.as_deref(), Some("favorite"))
+        && !has_keyset_cursor(q)
+        && empty(q.folder.as_deref())
+        && empty(q.search.as_deref())
+        && empty(q.ym.as_deref())
+        && empty(q.date.as_deref())
+        && empty(q.from.as_deref())
+        && empty(q.to.as_deref())
+        && empty(q.exclude.as_deref())
+}
+
+fn is_plain_favorite_query(q: &PhotosQuery) -> bool {
+    let empty = |value: Option<&str>| value.map(str::trim).unwrap_or("").is_empty();
+    q.source.as_deref() == Some("favorite")
+        && matches!(q.view.as_deref().unwrap_or("all"), "all")
+        && empty(q.folder.as_deref())
+        && empty(q.search.as_deref())
+        && empty(q.ym.as_deref())
+        && empty(q.date.as_deref())
+        && empty(q.from.as_deref())
+        && empty(q.to.as_deref())
+        && empty(q.exclude.as_deref())
+}
+
 fn photo_sort_column(q: &PhotosQuery) -> &'static str {
     match q.sort.as_deref().unwrap_or("mtime") {
         "name" => "name COLLATE NOCASE",
@@ -1009,16 +1107,26 @@ fn photos_blocking(
     }
     let (where_sql, params) = photo_where(q);
     let order = photo_order(q);
-    let conn = state.db.read();
-    let total: i64 = if want_count {
+    // 先算总数，避免持有列表连接时再向池里申请第二条连接（并发高时会
+    // 出现所有请求各占一条、又都在等第二条的死锁）。
+    let total: i64 = if !want_count {
+        -1
+    } else if is_plain_favorite_query(q) {
+        // 与列表的去重口径一致：每个 size/width/height/mtime 分组只算一条。
+        // favorite_count 走覆盖索引，避免逐行相关子查询。
+        state.db.favorite_count()
+    } else if is_plain_favorite_view(q) {
+        // 与 EXISTS 口径一致：命中的 media 行数（同一路径只算一次）。
+        state.favorite_view_count()
+    } else {
+        let conn = state.db.read();
         conn.query_row(
             &format!("SELECT COUNT(*) FROM media WHERE {}", where_sql),
             params_from_iter(params.clone()),
             |r| r.get(0),
         )?
-    } else {
-        -1
     };
+    let conn = state.db.read();
     // 多取一条只用于判断 has_more，避免每次翻页都执行 COUNT(*)。
     let fetch_limit = limit.saturating_add(1);
     let sql = format!(
@@ -1092,7 +1200,7 @@ fn timeline_buckets_blocking(state: &AppState, q: &TimelineQuery) -> ApiResult<J
         hour_detail,
         state.db.last_scan_at().unwrap_or_default(),
     );
-    if let Ok(cache) = state.timeline_cache.lock() {
+    if let Ok(mut cache) = state.timeline_cache.lock() {
         if let Some(data) = cache.get(&cache_key, Duration::from_secs(5)) {
             return Ok(data);
         }
@@ -1105,45 +1213,79 @@ fn timeline_buckets_blocking(state: &AppState, q: &TimelineQuery) -> ApiResult<J
         ..Default::default()
     };
     let (where_sql, params) = photo_where(&pq);
-    let ts = timeline_timestamp_expr();
-    let where_sql = format!("{where_sql} AND {ts} IS NOT NULL");
-    // 当天按小时分组时只拆今天；更早的数据仍按天返回，避免一次生成大量小时桶。
-    let bucket_expr = if hour_detail {
-        format!(
-            "CASE WHEN substr({ts}, 1, 10) = date('now', 'localtime') \
-             THEN substr({ts}, 1, 13) ELSE substr({ts}, 1, 10) END"
-        )
-    } else {
-        format!("substr({ts}, 1, 10)")
-    };
+    // 本地日期已经由写入阶段维护在 local_day/local_hour 中。直接分组这两列，
+    // 避免对每行执行 datetime(...)，也能走 (source, missing, local_day) 覆盖索引。
     let conn = state.db.read();
-    let sql = format!(
-        "SELECT {bucket_expr} AS bucket, COUNT(*) AS count
-         FROM media WHERE {where_sql}
-         GROUP BY bucket ORDER BY bucket DESC"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params_from_iter(params), |r| {
-        Ok(json!({
-            "key": r.get::<_, String>(0)?,
-            "count": r.get::<_, i64>(1)?,
-        }))
-    })?;
-    let items: Vec<JsonValue> = rows.collect::<Result<Vec<_>, _>>()?;
-    let total: i64 = items
-        .iter()
-        .filter_map(|item| item.get("count").and_then(JsonValue::as_i64))
-        .sum();
-    let oldest = items
+    let mut buckets: HashMap<String, i64> = HashMap::new();
+    if hour_detail {
+        let today: String =
+            conn.query_row("SELECT date('now', 'localtime')", [], |r| r.get(0))?;
+        // 今天按小时，历史仍按天。拆成两个窄查询：历史只扫 local_day 索引，
+        // 今天只扫当天行；不再用 CASE 让 SQLite 全表算一遍再分组。
+        {
+            let sql = format!(
+                "SELECT local_day AS bucket, COUNT(*) AS count
+                 FROM media WHERE {where_sql} AND local_day <> '' AND local_day <> ?
+                 GROUP BY local_day"
+            );
+            let mut day_params = params.clone();
+            day_params.push(SqlValue::Text(today.clone()));
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(day_params), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (key, count) = row?;
+                *buckets.entry(key).or_insert(0) += count;
+            }
+        }
+        {
+            let sql = format!(
+                "SELECT substr(local_hour, 1, 13) AS bucket, COUNT(*) AS count
+                 FROM media WHERE {where_sql} AND local_day = ?
+                 GROUP BY local_hour"
+            );
+            let mut hour_params = params;
+            hour_params.push(SqlValue::Text(today));
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(hour_params), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (key, count) = row?;
+                *buckets.entry(key).or_insert(0) += count;
+            }
+        }
+    } else {
+        let sql = format!(
+            "SELECT local_day AS bucket, COUNT(*) AS count
+             FROM media WHERE {where_sql} AND local_day <> ''
+             GROUP BY local_day"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (key, count) = row?;
+            *buckets.entry(key).or_insert(0) += count;
+        }
+    }
+    let mut buckets: Vec<(String, i64)> = buckets.into_iter().collect();
+    buckets.sort_by(|a, b| b.0.cmp(&a.0));
+    let total: i64 = buckets.iter().map(|(_, count)| *count).sum();
+    let oldest = buckets
         .last()
-        .and_then(|item| item.get("key"))
-        .cloned()
+        .map(|(key, _)| JsonValue::String(key.clone()))
         .unwrap_or(JsonValue::Null);
-    let newest = items
+    let newest = buckets
         .first()
-        .and_then(|item| item.get("key"))
-        .cloned()
+        .map(|(key, _)| JsonValue::String(key.clone()))
         .unwrap_or(JsonValue::Null);
+    let items: Vec<JsonValue> = buckets
+        .into_iter()
+        .map(|(key, count)| json!({ "key": key, "count": count }))
+        .collect();
     let data = json!({
         "items": items,
         "total": total,
@@ -1174,7 +1316,7 @@ fn tree_blocking(state: &AppState, q: &TreeQuery) -> ApiResult<JsonValue> {
         q.view.as_deref().unwrap_or("all"),
         state.db.last_scan_at().unwrap_or_default(),
     );
-    if let Ok(cache) = state.tree_cache.lock()
+    if let Ok(mut cache) = state.tree_cache.lock()
         && let Some(data) = cache.get(&cache_key, Duration::from_secs(10))
     {
         return Ok(data);
@@ -1385,19 +1527,40 @@ fn is_child_or_same(child: &str, parent: &str) -> bool {
 }
 
 async fn months(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
-    let conn = state.db.conn();
+    let data = tokio::task::spawn_blocking(move || months_blocking(&state))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(data))
+}
+
+fn months_blocking(state: &AppState) -> ApiResult<JsonValue> {
+    let conn = state.db.read();
+    // 先按 local_day 分组：索引本身按 (source, missing, local_day) 有序，
+    // 不需要为 substr(local_day,1,7) 建临时 B-Tree；再在 Rust 里合并成月。
     let mut stmt = conn.prepare(
-        "SELECT substr(replace(datetime(mtime, 'unixepoch', 'localtime'), ' ', 'T'), 1, 7) AS ym,
-                COUNT(*)
+        "SELECT local_day, COUNT(*)
          FROM media
-         WHERE source='library' AND missing = 0 AND mtime > 0
-         GROUP BY ym ORDER BY ym DESC",
+         WHERE source='library' AND missing = 0 AND local_day <> ''
+         GROUP BY local_day",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok(json!({"ym": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
     })?;
-    let items: Vec<JsonValue> = rows.collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(json!({"items": items})))
+    let mut buckets: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    for row in rows {
+        let (day, count) = row?;
+        // local_day 正常是 SQLite date() 生成的 ASCII；用 get 防止历史脏数据
+        // 命中非字符边界导致 panic。
+        if let Some(ym) = day.get(..7) {
+            *buckets.entry(ym.to_string()).or_insert(0) += count;
+        }
+    }
+    let items: Vec<JsonValue> = buckets
+        .iter()
+        .rev()
+        .map(|(ym, count)| json!({"ym": ym, "count": count}))
+        .collect();
+    Ok(json!({"items": items}))
 }
 
 async fn groups() -> impl IntoResponse {
@@ -1411,24 +1574,139 @@ async fn recent() -> impl IntoResponse {
 fn cached_archive_cover(state: &AppState, archive: &ArchiveFull) -> Option<PathBuf> {
     let idx = archive.cover_entry.filter(|idx| *idx >= 0)?;
     let path = thumbs::archive_cover_path(state, &archive.fingerprint, idx);
-    let ready = path.is_file()
-        && std::fs::metadata(&path)
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false);
-    ready.then_some(path)
+    // metadata 一次调用同时判断存在、类型和大小；不要先 is_file 再 metadata。
+    std::fs::metadata(&path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+        .then_some(path)
 }
 
-fn archive_item_json(state: &AppState, archive: &ArchiveFull, cover_version: &str) -> JsonValue {
-    let cache_ready = archive_cache::is_cached(state, archive);
-    let progress = state.db.progress_for(archive.id);
+fn cached_archive_cover_at(
+    zip_root: &Path,
+    render_spec: &str,
+    archive: &ArchiveFull,
+) -> Option<PathBuf> {
+    let idx = archive.cover_entry.filter(|idx| *idx >= 0)?;
+    let path = thumbs::archive_cover_path_at(zip_root, render_spec, &archive.fingerprint, idx);
+    std::fs::metadata(&path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+        .then_some(path)
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveCardStatus {
+    cache_ready: bool,
+    cover_ready: bool,
+}
+
+/// 书架卡片的缓存/封面状态优先读数据库。旧库第一次访问时每张卡只校准
+/// 一次，并批量写回；之后翻页不再对每个压缩包做 `.ready` 读取和封面 stat。
+fn archive_card_statuses(
+    state: &AppState,
+    archives: &[&ArchiveFull],
+    zip_root: &Path,
+    render_spec: &str,
+) -> HashMap<i64, ArchiveCardStatus> {
+    let mut out = HashMap::with_capacity(archives.len());
+    let mut pending: Vec<&&ArchiveFull> = Vec::new();
+    for archive in archives {
+        if archive.cache_ready >= 0 && archive.cover_ready >= 0 {
+            out.insert(
+                archive.id,
+                ArchiveCardStatus {
+                    cache_ready: archive.cache_ready > 0,
+                    cover_ready: archive.cover_ready > 0,
+                },
+            );
+        } else {
+            pending.push(archive);
+        }
+    }
+    if pending.is_empty() {
+        return out;
+    }
+
+    // 整个缓存根只列一次。没有对应目录的压缩包直接判定未缓存，
+    // 不再为它打开一个必然不存在的 .ready 文件。
+    let existing_dirs: HashSet<std::ffi::OsString> = std::fs::read_dir(zip_root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+                .map(|entry| entry.file_name())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut updates = Vec::with_capacity(pending.len());
+    for archive in pending {
+        let dir = archive_cache::cache_dir_at(zip_root, archive);
+        let dir_exists = dir
+            .file_name()
+            .map(|name| existing_dirs.contains(name))
+            .unwrap_or(false);
+        let cache_ready = if archive.cache_ready >= 0 {
+            archive.cache_ready > 0
+        } else if dir_exists {
+            archive_cache::is_ready(&dir)
+        } else {
+            false
+        };
+        let cover_ready = if archive.cover_ready >= 0 {
+            archive.cover_ready > 0
+        } else {
+            cached_archive_cover_at(zip_root, render_spec, archive).is_some()
+        };
+        out.insert(
+            archive.id,
+            ArchiveCardStatus {
+                cache_ready,
+                cover_ready,
+            },
+        );
+        updates.push((
+            archive.id,
+            (archive.cache_ready < 0).then_some(cache_ready),
+            (archive.cover_ready < 0).then_some(cover_ready),
+        ));
+    }
+    state.db.update_archive_card_flags(&updates);
+    out
+}
+
+fn archive_item_json(
+    state: &AppState,
+    archive: &ArchiveFull,
+    status: ArchiveCardStatus,
+    cover_version: &str,
+    extras: Option<&crate::db::ArchiveCardExtras>,
+) -> JsonValue {
+    let cache_ready = status.cache_ready;
+    // extras 已经是整页批量查询的结果。若里面没有进度/封面尺寸，就表示
+    // 该压缩包确实没有这些信息，不能再逐卡回查数据库，否则 50 张卡又会
+    // 退化成几十次单条查询。
+    let progress = match extras {
+        Some(extras) => extras.progress.clone(),
+        None => state.db.progress_for(archive.id),
+    };
     // 卡片只需要最多 8 个预览条目；不要再把整包条目读出来。
-    let preview = state.db.archive_preview_entries(archive.id, 8);
+    let preview = extras
+        .map(|extras| extras.preview.clone())
+        .unwrap_or_else(|| state.db.archive_preview_entries(archive.id, 8));
     let preview_entries: Vec<i64> = preview.iter().map(|entry| entry.index).collect();
-    let cover_meta = archive
+    let cover_meta = match extras {
+        Some(extras) => extras
+            .cover_size
+            .or_else(|| preview.first().map(|entry| (entry.width, entry.height))),
+        None => archive
+            .cover_entry
+            .and_then(|index| state.db.archive_entry_dimensions(archive.id, index))
+            .or_else(|| preview.first().map(|entry| (entry.width, entry.height))),
+    };
+    let cover_url = archive
         .cover_entry
-        .and_then(|index| state.db.archive_entry_dimensions(archive.id, index))
-        .or_else(|| preview.first().map(|entry| (entry.width, entry.height)));
-    let cover_url = cached_archive_cover(state, archive)
+        .filter(|idx| *idx >= 0)
+        .filter(|_| status.cover_ready)
         .map(|_| format!("/api/archives/{}/cover?v={}", archive.id, cover_version));
     json!({
         "id": archive.id,
@@ -1482,23 +1760,30 @@ async fn archives(
     let want_count = q.count.unwrap_or(1) != 0;
     let recent_archive_id = state.db.most_recent_archive_id();
 
-    // 特殊卡片只在无搜索、第 1 页、未选择目录时展示。它对应的压缩包
-    // 始终从普通网格和 total 中排除，保证翻到第 2 页时计数不跳变。
+    // 特殊卡片只在第 1 页展示，但它对应的压缩包必须始终从普通网格和
+    // total 中排除，否则翻到第 2 页会重复出现。缓存校准的写库只在
+    // 第 1 页做，后续页只读探测。
+    let first_page = requested_offset == 0 && !has_cursor;
     let list_scope = q.search.as_deref().map(str::trim).unwrap_or("").is_empty()
         && q.folder.as_deref().map(str::trim).unwrap_or("").is_empty();
     let featured_id = list_scope
         .then(|| {
             recent_archive_id
                 .and_then(|id| state.db.archive_by_id_read(id))
-                .filter(|archive| archive_cache::is_cached(&state, archive))
+                .filter(|archive| {
+                    if archive.cache_ready >= 0 {
+                        return archive.cache_ready > 0;
+                    }
+                    let ready = archive_cache::is_cached(&state, archive);
+                    if first_page {
+                        let _ = state.db.set_archive_cache_ready(archive.id, ready);
+                    }
+                    ready
+                })
                 .map(|archive| archive.id)
         })
         .flatten();
-    let featured = if requested_offset == 0 && !has_cursor {
-        featured_id
-    } else {
-        None
-    };
+    let featured = if first_page { featured_id } else { None };
 
     let mut clauses = vec!["missing = 0".to_string()];
     let mut params: Vec<SqlValue> = Vec::new();
@@ -1572,7 +1857,7 @@ async fn archives(
         };
         let sql = format!(
             "SELECT id, name, path, size, mtime, entry_count, image_count, fingerprint, cover_entry, cover_checked_at,
-                    indexed_at IS NOT NULL
+                    indexed_at IS NOT NULL, cache_ready, cover_ready
              FROM archives WHERE {} ORDER BY {} LIMIT ? OFFSET ?",
             where_sql, order
         );
@@ -1593,6 +1878,8 @@ async fn archives(
                 cover_entry: r.get(8)?,
                 cover_checked_at: r.get(9)?,
                 indexed: r.get(10)?,
+                cache_ready: r.get(11)?,
+                cover_ready: r.get(12)?,
             })
         })?;
         let archives = rows.collect::<Result<Vec<_>, _>>()?;
@@ -1605,17 +1892,53 @@ async fn archives(
     if want_count {
         has_more = has_more || (offset + archives.len() as i64) < regular_total;
     }
-    let cover_version = {
-        let cfg = state.config();
-        format!("{}-{}", cfg.thumb_size, cfg.thumb_quality)
-    };
+    let cfg = state.config();
+    let cover_version = format!("{}-{}", cfg.thumb_size, cfg.thumb_quality);
+    let zip_root = cfg.zip_cache_root(&state.base);
+    let render_spec = thumbs::render_spec(&cfg);
+    let featured_archive = featured.and_then(|id| state.db.archive_by_id_read(id));
+    let mut card_specs: Vec<(i64, Option<i64>)> = archives
+        .iter()
+        .map(|archive| (archive.id, archive.cover_entry))
+        .collect();
+    if let Some(archive) = featured_archive.as_ref() {
+        card_specs.push((archive.id, archive.cover_entry));
+    }
+    let card_extras = state.db.archive_card_extras(&card_specs);
+    let mut all_archives: Vec<&ArchiveFull> = archives.iter().collect();
+    if let Some(archive) = featured_archive.as_ref() {
+        all_archives.push(archive);
+    }
+    let statuses = archive_card_statuses(&state, &all_archives, &zip_root, &render_spec);
     let items: Vec<JsonValue> = archives
         .iter()
-        .map(|archive| archive_item_json(&state, archive, &cover_version))
+        .map(|archive| {
+            let status = statuses.get(&archive.id).copied().unwrap_or(ArchiveCardStatus {
+                cache_ready: archive.cache_ready > 0,
+                cover_ready: archive.cover_ready > 0,
+            });
+            archive_item_json(
+                &state,
+                archive,
+                status,
+                &cover_version,
+                card_extras.get(&archive.id),
+            )
+        })
         .collect();
-    let featured_json = featured
-        .and_then(|id| state.db.archive_by_id_read(id))
-        .map(|archive| archive_item_json(&state, &archive, &cover_version));
+    let featured_json = featured_archive.as_ref().map(|archive| {
+        let status = statuses.get(&archive.id).copied().unwrap_or(ArchiveCardStatus {
+            cache_ready: archive.cache_ready > 0,
+            cover_ready: archive.cover_ready > 0,
+        });
+        archive_item_json(
+            &state,
+            archive,
+            status,
+            &cover_version,
+            card_extras.get(&archive.id),
+        )
+    });
     Ok(Json(json!({
         "featured": featured_json,
         "items": items,
@@ -1631,52 +1954,61 @@ async fn archives(
 async fn archive_detail(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
+    Query(q): Query<ArchiveDetailQuery>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(mut archive) = state.db.archive_by_id_read(id) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
-    };
+    let sort = q.sort.clone();
+    let dir = q.dir.clone();
+    let st = state.clone();
+    // 详情页的读库、首次索引、进度与续读位置一次放进 blocking 池：扫描
+    // 占用写锁时，同步等待会卡住 tokio 的 async worker，连静态资源都排队。
+    let (archive, progress, resume_position) = run_db_blocking(st, move |state| {
+        let Some(mut archive) = state.db.archive_by_id_read(id) else {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+        };
 
-    let ext = Path::new(&archive.name)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let supported = matches!(ext.as_str(), "zip" | "cbz");
-
-    // 扫描阶段不读取压缩包完整条目，只尝试靠前的第一张图做封面，并从中央
-    // 目录记录总条目数。用户真正打开预览时才在这里建立完整条目索引；完成后
-    // 后续请求直接复用。不能用 entry_count < 0 判断，因为扫描已经填过条目数。
-    if supported && !archive.indexed {
-        let state_for_index = state.clone();
-        let path = PathBuf::from(&archive.path);
-        let archive_id = archive.id;
-        let result = tokio::task::spawn_blocking(move || {
-            crate::scan::index_zip(&state_for_index, archive_id, &path)
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
+        // 扫描阶段不读取压缩包完整条目，只尝试靠前的第一张图做封面，并从中央
+        // 目录记录总条目数。用户真正打开预览时才在这里建立完整条目索引；完成后
+        // 后续请求直接复用。不能用 entry_count < 0 判断，因为扫描已经填过条目数。
+        let ext = Path::new(&archive.name)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "zip" | "cbz") && !archive.indexed {
+            let path = PathBuf::from(&archive.path);
+            if let Err(err) = crate::scan::index_zip(state, archive.id, &path) {
                 let detail = crate::scan::describe_zip_error(Path::new(&archive.path), &err);
                 return Err(ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     format!("压缩包索引失败：{}", detail),
                 ));
             }
-            Err(err) => {
-                return Err(ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("压缩包索引任务失败：{}", err),
-                ));
-            }
+            let Some(fresh) = state.db.archive_by_id_read(id) else {
+                return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+            };
+            archive = fresh;
         }
-        let Some(fresh) = state.db.archive_by_id_read(id) else {
-            return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
-        };
-        archive = fresh;
-    }
 
-    let entries = state.db.archive_entries(id, true);
-    let progress = state.db.progress_for(id);
+        let progress = state.db.progress_for(id);
+        let resume_position = progress
+            .as_ref()
+            .filter(|(last_index, _)| *last_index > 0)
+            .and_then(|(last_index, _)| {
+                state.db.archive_resume_position(
+                    id,
+                    *last_index,
+                    sort.as_deref(),
+                    dir.as_deref(),
+                )
+            });
+        Ok((archive, progress, resume_position))
+    })
+    .await?;
+
+    let ext = Path::new(&archive.name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let supported = matches!(ext.as_str(), "zip" | "cbz");
     // 最近打开属于旁路信息；不要因为扫描正在写库而把详情页响应卡在写锁上。
     let recent_state = state.clone();
     let recent_key = format!("archive:{}", id);
@@ -1684,7 +2016,7 @@ async fn archive_detail(
 
     // 完整索引已建立，但图片仍未解压。打开详情时先把页面数据返回，
     // 解压加入全局串行队列，前端轮询 /cache/status 显示排队或解压进度。
-    if supported && !entries.is_empty() && !archive_cache::is_cached(&state, &archive) {
+    if supported && archive.image_count > 0 && !archive_cache::is_cached(&state, &archive) {
         archive_cache::enqueue_archive_cache(&state, &archive);
     }
 
@@ -1702,32 +2034,11 @@ async fn archive_detail(
 
     let message = if !supported {
         "当前版本先支持 zip / cbz；rar / 7z 需要额外后端"
-    } else if entries.is_empty() {
+    } else if archive.image_count == 0 {
         "这个压缩包里没有发现可浏览的图片"
     } else {
         ""
     };
-
-    let favorite_indices: HashSet<i64> = state
-        .db
-        .favorite_archive_entry_indices(id)
-        .into_iter()
-        .collect();
-    let entries_json: Vec<JsonValue> = entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "index": entry.index,
-                "name": entry.name,
-                "size": entry.size,
-                "is_image": entry.is_image,
-                "width": entry.width,
-                "height": entry.height,
-                "mtime": entry.mtime,
-                "is_favorite": favorite_indices.contains(&entry.index),
-            })
-        })
-        .collect();
 
     let cover_version = {
         let cfg = state.config();
@@ -1748,7 +2059,10 @@ async fn archive_detail(
         "fingerprint": archive.fingerprint,
         "cover": cover_url,
         "cache_ready": cache_json.get("ready").and_then(|v| v.as_bool()).unwrap_or(false),
-        "entries": entries_json,
+        // 条目列表由 /entries 分页加载；详情只返回小体积元信息，
+        // 避免几万条压缩包条目阻塞打开详情。
+        "entries": Vec::<JsonValue>::new(),
+        "resume_position": resume_position,
         "cache": cache_json,
         "cache_progress": cache_progress,
         "cache_error": cache_error,
@@ -1765,23 +2079,38 @@ async fn archive_entries_page(
     AxumPath(id): AxumPath<i64>,
     Query(q): Query<ArchiveEntriesQuery>,
 ) -> ApiResult<Json<JsonValue>> {
+    // 排序/COUNT 可能涉及数万条目；放到 blocking 池，避免低配机卡住 async worker。
+    let data = tokio::task::spawn_blocking(move || archive_entries_page_blocking(&state, id, &q))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(data))
+}
+
+fn archive_entries_page_blocking(
+    state: &AppState,
+    id: i64,
+    q: &ArchiveEntriesQuery,
+) -> ApiResult<JsonValue> {
     if state.db.archive_by_id_read(id).is_none() {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     }
     let cfg = state.config();
     let limit = q.limit.unwrap_or(cfg.page_size as i64).clamp(1, 500);
     let offset = q.offset.unwrap_or(0).max(0);
-    let (entries, total) = state.db.archive_entries_page(
+    let want_count = q.count.unwrap_or(1) != 0;
+    let (entries, total, has_more) = state.db.archive_entries_page(
         id,
         q.search.as_deref(),
         q.sort.as_deref(),
         q.dir.as_deref(),
         offset,
         limit,
+        want_count,
     );
+    let indices: Vec<i64> = entries.iter().map(|entry| entry.index).collect();
     let favorite_indices: HashSet<i64> = state
         .db
-        .favorite_archive_entry_indices(id)
+        .favorite_archive_entry_indices_subset(id, &indices)
         .into_iter()
         .collect();
     let items: Vec<JsonValue> = entries
@@ -1799,28 +2128,36 @@ async fn archive_entries_page(
             })
         })
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "items": items,
         "total": total,
         "offset": offset,
         "limit": limit,
-        "has_more": (offset + items.len() as i64) < total,
-    })))
+        "has_more": has_more,
+    }))
 }
 
 async fn archive_cache_status(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
+    // 缓存状态要读 .ready/.stats，旧缓存还可能遍历目录；放到 blocking 池。
+    let data = tokio::task::spawn_blocking(move || archive_cache_status_blocking(&state, id))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(data))
+}
+
+fn archive_cache_status_blocking(state: &AppState, id: i64) -> ApiResult<JsonValue> {
     let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
-    let info = archive_cache::cache_info(&state, &archive);
+    let info = archive_cache::cache_info(state, &archive);
     let progress = state.archive_progress_for(id);
     let error = progress
         .as_ref()
         .and_then(|progress| progress.error.clone());
-    Ok(Json(json!({
+    Ok(json!({
         "ready": info.ready,
         "cache": {
             "ready": info.ready,
@@ -1830,7 +2167,7 @@ async fn archive_cache_status(
         },
         "progress": progress,
         "error": error,
-    })))
+    }))
 }
 
 async fn archive_cover(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
@@ -1841,6 +2178,11 @@ async fn archive_cover(State(state): State<AppState>, AxumPath(id): AxumPath<i64
     // 封面只从预扫描/索引阶段写好的缓存读取。缓存缺失时直接返回 404，
     // 不在这里解压压缩包或重新生成封面，避免滚动书架时产生文件读取卡顿。
     let Some(cached) = cached_archive_cover(&state, &archive) else {
+        // 只在状态可能为“已就绪/未知”时回写；已经是 0 就不必让每个
+        // 缺失封面的 GET 都去抢写锁。
+        if archive.cover_ready != 0 {
+            let _ = state.db.set_archive_cover_ready(id, false);
+        }
         let mut response = (StatusCode::NOT_FOUND, "封面缓存尚未生成").into_response();
         response
             .headers_mut()
@@ -1975,26 +2317,40 @@ async fn set_archive_entry_favorite(
     AxumPath((id, idx)): AxumPath<(i64, i64)>,
     Json(payload): Json<FavoritePayload>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(archive) = state.db.archive_by_id_read(id) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
-    };
-    let Some(entry) = state.db.archive_entry(id, idx) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "条目不存在"));
-    };
+    let st = state.clone();
+    let (archive, entry, already_favorite) = run_db_blocking(st, move |state| {
+        let Some(archive) = state.db.archive_by_id_read(id) else {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+        };
+        let Some(entry) = state.db.archive_entry(id, idx) else {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "条目不存在"));
+        };
+        Ok((
+            archive,
+            entry,
+            state.db.is_favorite(&archive_item_key(id, idx)),
+        ))
+    })
+    .await?;
     if !entry.is_image {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "只有图片可以收藏"));
     }
 
     let key = archive_item_key(id, idx);
     if !payload.favorite {
-        state.db.set_favorite(&key, false)?;
-        for copy_path in state.db.favorite_paths_for_original(&key) {
-            remove_archive_favorite_copy(&state, &copy_path);
-        }
-        state.refresh_scan_counts();
+        let key_for_remove = key.clone();
+        run_db_blocking(state.clone(), move |state| {
+            state.db.set_favorite(&key_for_remove, false)?;
+            for copy_path in state.db.favorite_paths_for_original(&key_for_remove) {
+                remove_archive_favorite_copy(state, &copy_path);
+            }
+            state.refresh_scan_counts();
+            Ok(())
+        })
+        .await?;
         return Ok(Json(json!({"ok": true, "favorite": false})));
     }
-    if state.db.is_favorite(&key) {
+    if already_favorite {
         return Ok(Json(json!({"ok": true, "favorite": true})));
     }
 
@@ -2055,16 +2411,22 @@ async fn set_archive_entry_favorite(
     .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
 
     let copy_path = util::path_string(&copy);
-    if let Err(err) = state.db.set_favorite(&key, true) {
-        remove_archive_favorite_copy(&state, &copy_path);
-        return Err(err.into());
-    }
-    if let Err(err) = state.db.set_favorite_original(&copy_path, &key) {
-        let _ = state.db.set_favorite(&key, false);
-        remove_archive_favorite_copy(&state, &copy_path);
-        return Err(err.into());
-    }
-    state.refresh_scan_counts();
+    let key_for_db = key.clone();
+    let copy_for_db = copy_path.clone();
+    run_db_blocking(state, move |state| {
+        if let Err(err) = state.db.set_favorite(&key_for_db, true) {
+            remove_archive_favorite_copy(state, &copy_for_db);
+            return Err(err.into());
+        }
+        if let Err(err) = state.db.set_favorite_original(&copy_for_db, &key_for_db) {
+            let _ = state.db.set_favorite(&key_for_db, false);
+            remove_archive_favorite_copy(state, &copy_for_db);
+            return Err(err.into());
+        }
+        state.refresh_scan_counts();
+        Ok(())
+    })
+    .await?;
 
     Ok(Json(json!({
         "ok": true,
@@ -2118,11 +2480,14 @@ async fn delete_archive_item(
         trash = Some(util::path_string(&moved));
     }
 
-    state.db.delete_archive(id)?;
-    state
-        .db
-        .remove_collection_items_prefix(&format!("archive:{}:", id))?;
-    state.refresh_scan_counts();
+    let prefix = format!("archive:{}:", id);
+    run_db_blocking(state, move |state| {
+        state.db.delete_archive(id)?;
+        state.db.remove_collection_items_prefix(&prefix)?;
+        state.refresh_scan_counts();
+        Ok(())
+    })
+    .await?;
     Ok(Json(json!({"ok": true, "trash": trash, "cache_bytes": cache_bytes})))
 }
 
@@ -2131,12 +2496,17 @@ async fn set_archive_progress(
     AxumPath(id): AxumPath<i64>,
     Json(payload): Json<ProgressPayload>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(_archive) = state.db.archive_by_id_read(id) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
-    };
-    state.db.set_progress(id, payload.index.max(0))?;
-    state.db.touch_recent(&format!("archive:{}", id));
-    Ok(Json(json!({"ok": true, "last_index": payload.index.max(0)})))
+    let index = payload.index.max(0);
+    run_db_blocking(state, move |state| {
+        if state.db.archive_by_id_read(id).is_none() {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+        }
+        state.db.set_progress(id, index)?;
+        state.db.touch_recent(&format!("archive:{}", id));
+        Ok(())
+    })
+    .await?;
+    Ok(Json(json!({"ok": true, "last_index": index})))
 }
 
 fn ensure_cache_idle(state: &AppState) -> Result<(), ApiError> {
@@ -2336,7 +2706,8 @@ async fn serve_thumb(
     };
     // 缓存键只包含源文件信息；渲染参数必须单独进入 ETag，否则改了缩略图
     // 宽度/预览宽度/JPEG 质量后，浏览器会继续用旧 ETag 命中旧图。
-    let render_spec = thumbs::render_spec(&state.config());
+    let cfg = state.config();
+    let render_spec = thumbs::render_spec(&cfg);
     let etag = format!("\"{}-{}-{}\"", item.thumb_key, kind, render_spec);
     // 前端 URL 已带 thumb_key + render_spec；内容变化一定会换 URL，
     // 因此可以 immutable 长缓存，避免每次滚动都发条件请求。
@@ -2355,27 +2726,33 @@ async fn serve_thumb(
         return response;
     }
 
-    let st = state.clone();
-    let mut item2 = item.clone();
-    item2.path = util::path_string(&resolve_media_path(&state, &item.path));
-    // 缩略图生成是 CPU + 磁盘密集操作；限制同时在跑的数量，避免首屏
-    // 几十张图一起解码把机械盘打到持续随机读。
-    let _permit = match state.thumb_gate.acquire().await {
-        Ok(permit) => permit,
-        Err(_) => {
-            return (StatusCode::SERVICE_UNAVAILABLE, "缩略图队列不可用").into_response();
-        }
-    };
-    let result =
-        tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, base_kind, width))
-            .await;
-    let path = match result {
-        Ok(Ok(path)) => path,
-        Ok(Err(err)) => {
-            return (StatusCode::NOT_FOUND, err.to_string()).into_response();
-        }
-        Err(err) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    // 缓存命中时无需占用缩略图生成许可；只有真正要解码/写文件才排队。
+    let path = if let Some(path) = thumbs::cached_thumb_path(&cfg, &state.base, &item, base_kind, width)
+    {
+        path
+    } else {
+        let st = state.clone();
+        let mut item2 = item.clone();
+        item2.path = util::path_string(&resolve_media_path(&state, &item.path));
+        // 缩略图生成是 CPU + 磁盘密集操作；限制同时在跑的数量，避免首屏
+        // 几十张图一起解码把机械盘打到持续随机读。
+        let _permit = match state.thumb_gate.acquire().await {
+            Ok(permit) => permit,
+            Err(_) => {
+                return (StatusCode::SERVICE_UNAVAILABLE, "缩略图队列不可用").into_response();
+            }
+        };
+        let result =
+            tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, base_kind, width))
+                .await;
+        match result {
+            Ok(Ok(path)) => path,
+            Ok(Err(err)) => {
+                return (StatusCode::NOT_FOUND, err.to_string()).into_response();
+            }
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+            }
         }
     };
     match tokio::fs::read(&path).await {
@@ -2445,7 +2822,7 @@ fn favorite_original_key_for_copy(state: &AppState, item: &MediaFull) -> Option<
     if let Some(key) = state.db.favorite_original_key(&item.path) {
         return Some(key);
     }
-    let conn = state.db.conn();
+    let conn = state.db.read();
     conn.query_row(
         "SELECT 'media:' || path FROM media
          WHERE source != 'favorite' AND name = ?1
@@ -2510,37 +2887,57 @@ async fn set_media_favorite(
     AxumPath(id): AxumPath<i64>,
     Json(payload): Json<FavoritePayload>,
 ) -> ApiResult<Json<JsonValue>> {
-    let Some(item) = state.db.media_by_id(id) else {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"));
-    };
+    let st = state.clone();
+    let item = run_db_blocking(st, move |state| {
+        state
+            .db
+            .media_by_id(id)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"))
+    })
+    .await?;
     if item.source == "favorite" {
         if payload.favorite {
             return Ok(Json(json!({"ok": true, "favorite": true})));
         }
-        if let Some(original_key) = favorite_original_key_for_copy(&state, &item) {
-            state.db.set_favorite(&original_key, false)?;
-        }
-        thumbs::drop_cache_for_key(&state, &item.thumb_key);
-        let _ = state.db.remove_favorite_original(&item.path);
-        let _ = state.db.remove_media_name_alias(&item.path);
-        let _ = state.db.remove_media_by_path(&item.path);
-        let _ = std::fs::remove_file(&item.path);
-        state.refresh_scan_counts();
+        let item_for_remove = item.clone();
+        run_db_blocking(state.clone(), move |state| {
+            if let Some(original_key) = favorite_original_key_for_copy(state, &item_for_remove) {
+                state.db.set_favorite(&original_key, false)?;
+            }
+            thumbs::drop_cache_for_key(state, &item_for_remove.thumb_key);
+            let _ = state.db.remove_favorite_original(&item_for_remove.path);
+            let _ = state.db.remove_media_name_alias(&item_for_remove.path);
+            let _ = state.db.remove_media_by_path(&item_for_remove.path);
+            let _ = std::fs::remove_file(&item_for_remove.path);
+            state.refresh_scan_counts();
+            Ok(())
+        })
+        .await?;
         return Ok(Json(json!({"ok": true, "favorite": false})));
     }
     let key = media_item_key(&item.path);
     if !payload.favorite {
-        state.db.set_favorite(&key, false)?;
-        for copy_path in state.db.favorite_paths_for_original(&key) {
-            let _ = state.db.remove_media_name_alias(&copy_path);
-            let _ = state.db.remove_media_by_path(&copy_path);
-            let _ = state.db.remove_favorite_original(&copy_path);
-            let _ = std::fs::remove_file(&copy_path);
-        }
-        state.refresh_scan_counts();
+        let key_for_remove = key.clone();
+        run_db_blocking(state.clone(), move |state| {
+            state.db.set_favorite(&key_for_remove, false)?;
+            for copy_path in state.db.favorite_paths_for_original(&key_for_remove) {
+                let _ = state.db.remove_media_name_alias(&copy_path);
+                let _ = state.db.remove_media_by_path(&copy_path);
+                let _ = state.db.remove_favorite_original(&copy_path);
+                let _ = std::fs::remove_file(&copy_path);
+            }
+            state.refresh_scan_counts();
+            Ok(())
+        })
+        .await?;
         return Ok(Json(json!({"ok": true, "favorite": false})));
     }
-    if state.db.is_favorite(&key) {
+    let key_for_check = key.clone();
+    let favorite_exists = run_db_blocking(state.clone(), move |state| {
+        Ok(state.db.is_favorite(&key_for_check))
+    })
+    .await?;
+    if favorite_exists {
         return Ok(Json(json!({"ok": true, "favorite": true, "copy": null})));
     }
     let src = PathBuf::from(&item.path);
@@ -2561,48 +2958,54 @@ async fn set_media_favorite(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let copy_path = util::path_string(&copy);
     let display_name = item.name.clone();
-    if let Err(err) = state
-        .db
-        .set_media_name_alias(&copy_path, &display_name)
-        .and_then(|_| state.db.update_media_name_by_path(&copy_path, &display_name))
-    {
-        if copy_path != item.path {
-            let _ = std::fs::remove_file(&copy);
+    let item_path = item.path.clone();
+    let item_kind = item.kind.clone();
+    let key_for_db = key.clone();
+    let copy_for_db = copy.clone();
+    let copy_path_for_db = copy_path.clone();
+    run_db_blocking(state, move |state| -> ApiResult<()> {
+        let cleanup_copy = |path: &str| {
+            if path != item_path {
+                let _ = std::fs::remove_file(&copy_for_db);
+            }
+        };
+        if let Err(err) = state
+            .db
+            .set_media_name_alias(&copy_path_for_db, &display_name)
+            .and_then(|_| state.db.update_media_name_by_path(&copy_path_for_db, &display_name))
+        {
+            cleanup_copy(&copy_path_for_db);
+            let _ = state.db.remove_media_name_alias(&copy_path_for_db);
+            return Err(err.into());
         }
-        let _ = state.db.remove_media_name_alias(&copy_path);
-        return Err(err.into());
-    }
-    // 文件夹收藏和压缩包收藏一样，复制后立即进入媒体索引，收藏目录无需等下一次扫描。
-    if let Err(err) = scan::index_media_file(&state, &copy, &item.kind, "favorite") {
-        if copy_path != item.path {
-            let _ = std::fs::remove_file(&copy);
+        // 文件夹收藏和压缩包收藏一样，复制后立即进入媒体索引，收藏目录无需等下一次扫描。
+        if let Err(err) = scan::index_media_file(state, &copy_for_db, &item_kind, "favorite") {
+            cleanup_copy(&copy_path_for_db);
+            let _ = state.db.remove_media_name_alias(&copy_path_for_db);
+            let _ = state.db.remove_media_by_path(&copy_path_for_db);
+            return Err(err.into());
         }
-        let _ = state.db.remove_media_name_alias(&copy_path);
-        let _ = state.db.remove_media_by_path(&copy_path);
-        return Err(err.into());
-    }
-    if let Err(err) = state.db.set_favorite(&key, true) {
-        if copy_path != item.path {
-            let _ = std::fs::remove_file(&copy);
+        if let Err(err) = state.db.set_favorite(&key_for_db, true) {
+            cleanup_copy(&copy_path_for_db);
+            let _ = state.db.remove_media_name_alias(&copy_path_for_db);
+            let _ = state.db.remove_media_by_path(&copy_path_for_db);
+            return Err(err.into());
         }
-        let _ = state.db.remove_media_name_alias(&copy_path);
-        let _ = state.db.remove_media_by_path(&copy_path);
-        return Err(err.into());
-    }
-    if let Err(err) = state.db.set_favorite_original(&copy_path, &key) {
-        let _ = state.db.set_favorite(&key, false);
-        if copy_path != item.path {
-            let _ = std::fs::remove_file(&copy);
+        if let Err(err) = state.db.set_favorite_original(&copy_path_for_db, &key_for_db) {
+            let _ = state.db.set_favorite(&key_for_db, false);
+            cleanup_copy(&copy_path_for_db);
+            let _ = state.db.remove_media_name_alias(&copy_path_for_db);
+            let _ = state.db.remove_media_by_path(&copy_path_for_db);
+            return Err(err.into());
         }
-        let _ = state.db.remove_media_name_alias(&copy_path);
-        let _ = state.db.remove_media_by_path(&copy_path);
-        return Err(err.into());
-    }
-    state.refresh_scan_counts();
+        state.refresh_scan_counts();
+        Ok(())
+    })
+    .await?;
     Ok(Json(json!({
         "ok": true,
         "favorite": true,
-        "copy": util::path_string(&copy),
+        "copy": copy_path,
     })))
 }
 
@@ -2630,10 +3033,15 @@ async fn delete_media_item(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let key = media_item_key(&item.path);
-    state.db.delete_media(id)?;
-    state.db.remove_collection_items(&key)?;
-    thumbs::drop_cache_for_key(&state, &item.thumb_key);
-    state.refresh_scan_counts();
+    let thumb_key = item.thumb_key.clone();
+    run_db_blocking(state, move |state| {
+        state.db.delete_media(id)?;
+        state.db.remove_collection_items(&key)?;
+        thumbs::drop_cache_for_key(state, &thumb_key);
+        state.refresh_scan_counts();
+        Ok(())
+    })
+    .await?;
     Ok(Json(json!({
         "ok": true,
         "trash": util::path_string(&moved),
@@ -2732,6 +3140,17 @@ async fn migrate_preview(
     State(state): State<AppState>,
     Json(payload): Json<MigratePreviewPayload>,
 ) -> ApiResult<Json<migrate::Preview>> {
+    // 旧数据可能在外接盘/网络盘，探测数据库和缩略图目录是同步 IO。
+    let preview = tokio::task::spawn_blocking(move || migrate_preview_blocking(state, payload))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))??;
+    Ok(Json(preview))
+}
+
+fn migrate_preview_blocking(
+    state: AppState,
+    payload: MigratePreviewPayload,
+) -> ApiResult<migrate::Preview> {
     let source = payload.source.trim();
     if source.is_empty() {
         return Err(ApiError::new(
@@ -2758,7 +3177,7 @@ async fn migrate_preview(
             format!("没有找到可识别的旧数据库{detail}"),
         ));
     }
-    Ok(Json(preview))
+    Ok(preview)
 }
 
 async fn migrate_start(
@@ -2947,6 +3366,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         thumb_quality: cfg.thumb_quality,
         detail_show_original: cfg.detail_show_original,
         scan_threads: cfg.scan_threads,
+        scan_prewarm_thumbs: cfg.scan_prewarm_thumbs,
         thumb_cache_dir,
         zip_cache_dir,
         trash_dir: cfg.trash_dir,
@@ -2981,6 +3401,14 @@ async fn fs_list(
     State(state): State<AppState>,
     Query(query): Query<FsListQuery>,
 ) -> ApiResult<Json<JsonValue>> {
+    // 目录可能位于网络盘或休眠磁盘，read_dir/is_dir 会同步阻塞；
+    // 放进 blocking 池，避免目录选择器把 tokio worker 卡住。
+    tokio::task::spawn_blocking(move || fs_list_blocking(state, query))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+}
+
+fn fs_list_blocking(state: AppState, query: FsListQuery) -> ApiResult<Json<JsonValue>> {
     let cfg = state.config();
     let raw = query.path.unwrap_or_default();
     let requested = if raw.trim().is_empty() {
@@ -3258,6 +3686,9 @@ async fn put_settings(
     if let Some(v) = payload.scan_threads {
         cfg.scan_threads = v.clamp(1, 16);
     }
+    if let Some(v) = payload.scan_prewarm_thumbs {
+        cfg.scan_prewarm_thumbs = v;
+    }
     if let Some(v) = payload.thumb_cache_dir {
         cfg.thumb_cache_dir = v.trim().to_string();
     }
@@ -3345,8 +3776,20 @@ async fn put_settings(
 
     // 逐目录扫描内容是“当前可见内容”的一部分：关闭照片/视频或压缩包扫描后，
     // 立即移除旧索引，避免设置页保存后图库仍显示已排除的文件。
-    let (scan_scope_pruned_media, scan_scope_pruned_archives) =
-        scan::purge_scope_changes(&state, &old_cfg, &cfg);
+    // 清理可能涉及大量文件和目录扫描，放进 blocking 池，避免卡住 async worker。
+    let (scan_scope_pruned_media, scan_scope_pruned_archives) = {
+        let st = state.clone();
+        let old = old_cfg.clone();
+        let new = cfg.clone();
+        match tokio::task::spawn_blocking(move || scan::purge_scope_changes(&st, &old, &new)).await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                eprintln!("警告: 清理失效索引失败: {err}");
+                (0, 0)
+            }
+        }
+    };
 
     let render_changed = old_render_spec != thumbs::render_spec(&cfg);
     let mut thumb_cache_cleared = false;
@@ -3394,6 +3837,13 @@ async fn ffmpeg_test(
     State(state): State<AppState>,
     Json(payload): Json<FfmpegPayload>,
 ) -> ApiResult<Json<JsonValue>> {
+    // 首次校验未缓存的 ffmpeg 会执行 -version 子进程；不能直接跑在 async worker。
+    tokio::task::spawn_blocking(move || ffmpeg_test_blocking(state, payload))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+}
+
+fn ffmpeg_test_blocking(state: AppState, payload: FfmpegPayload) -> ApiResult<Json<JsonValue>> {
     let cfg = state.config();
     let candidate = payload
         .path
@@ -3446,19 +3896,24 @@ const DB_STATS_FREELIST_COUNT_META: &str = "db_stats_freelist_count";
 const DB_STATS_MEDIA_COUNT_META: &str = "db_stats_media_count";
 const DB_STATS_MEASURED_AT_META: &str = "db_stats_measured_at";
 
+fn meta_u64(meta: &HashMap<String, String>, key: &str) -> u64 {
+    meta.get(key)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn meta_i64(meta: &HashMap<String, String>, key: &str) -> i64 {
+    meta.get(key)
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
 fn cached_cache_bytes(state: &AppState, key: &str) -> u64 {
     state
         .db
         .get_meta(key)
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(0)
-}
-
-fn cache_measured_at(state: &AppState) -> Option<String> {
-    state
-        .db
-        .get_meta(CACHE_MEASURED_AT_META)
-        .filter(|value| !value.trim().is_empty())
 }
 
 fn store_cache_sizes(state: &AppState, image: u64, archive: u64) {
@@ -3472,10 +3927,25 @@ fn store_cache_sizes(state: &AppState, image: u64, archive: u64) {
 }
 
 fn cache_info_json(state: &AppState) -> JsonValue {
-    let image = cached_cache_bytes(state, CACHE_IMAGE_BYTES_META);
-    let archive = cached_cache_bytes(state, CACHE_ARCHIVE_BYTES_META);
+    let meta = state.db.get_meta_many(&[
+        CACHE_IMAGE_BYTES_META,
+        CACHE_ARCHIVE_BYTES_META,
+        CACHE_MEASURED_AT_META,
+        DB_STATS_FILE_BYTES_META,
+        DB_STATS_FREE_BYTES_META,
+        DB_STATS_PAGE_SIZE_META,
+        DB_STATS_PAGE_COUNT_META,
+        DB_STATS_FREELIST_COUNT_META,
+        DB_STATS_MEDIA_COUNT_META,
+        DB_STATS_MEASURED_AT_META,
+    ]);
+    let image = meta_u64(&meta, CACHE_IMAGE_BYTES_META);
+    let archive = meta_u64(&meta, CACHE_ARCHIVE_BYTES_META);
     let total = image.saturating_add(archive);
-    let measured_at = cache_measured_at(state);
+    let measured_at = meta
+        .get(CACHE_MEASURED_AT_META)
+        .filter(|value| !value.trim().is_empty())
+        .cloned();
     json!({
         "thumb_bytes": total,
         "thumb_mb": mb(total),
@@ -3487,33 +3957,33 @@ fn cache_info_json(state: &AppState) -> JsonValue {
         "known": measured_at.is_some(),
         "measured_at": measured_at,
         // 数据库大小同样不在设置页请求时实时查询，只返回上次统计值。
-        "db": cached_db_stats_json(state),
+        "db": cached_db_stats_from_meta(&meta),
     })
 }
 
-fn cached_db_u64(state: &AppState, key: &str) -> u64 {
-    state
-        .db
-        .get_meta(key)
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
-fn cached_db_i64(state: &AppState, key: &str) -> i64 {
-    state
-        .db
-        .get_meta(key)
-        .and_then(|value| value.trim().parse::<i64>().ok())
-        .unwrap_or(0)
-}
-
-fn db_stats_measured_at(state: &AppState) -> Option<String> {
-    state
-        .db
-        .get_meta(DB_STATS_MEASURED_AT_META)
+fn cached_db_stats_from_meta(meta: &HashMap<String, String>) -> JsonValue {
+    let Some(measured_at) = meta
+        .get(DB_STATS_MEASURED_AT_META)
         .filter(|value| !value.trim().is_empty())
+        .cloned()
+    else {
+        return JsonValue::Null;
+    };
+    let file_bytes = meta_u64(meta, DB_STATS_FILE_BYTES_META);
+    let free_bytes = meta_u64(meta, DB_STATS_FREE_BYTES_META);
+    json!({
+        "file_bytes": file_bytes,
+        "file_mb": mb(file_bytes),
+        "free_bytes": free_bytes,
+        "free_mb": mb(free_bytes),
+        "page_size": meta_i64(meta, DB_STATS_PAGE_SIZE_META),
+        "page_count": meta_i64(meta, DB_STATS_PAGE_COUNT_META),
+        "freelist_count": meta_i64(meta, DB_STATS_FREELIST_COUNT_META),
+        "media_count": meta_i64(meta, DB_STATS_MEDIA_COUNT_META),
+        "known": true,
+        "measured_at": measured_at,
+    })
 }
-
 fn store_db_stats(state: &AppState, stats: &DbStats) {
     let _ = state
         .db
@@ -3540,23 +4010,16 @@ fn store_db_stats(state: &AppState, stats: &DbStats) {
 }
 
 fn cached_db_stats_json(state: &AppState) -> JsonValue {
-    let Some(measured_at) = db_stats_measured_at(state) else {
-        return JsonValue::Null;
-    };
-    let file_bytes = cached_db_u64(state, DB_STATS_FILE_BYTES_META);
-    let free_bytes = cached_db_u64(state, DB_STATS_FREE_BYTES_META);
-    json!({
-        "file_bytes": file_bytes,
-        "file_mb": mb(file_bytes),
-        "free_bytes": free_bytes,
-        "free_mb": mb(free_bytes),
-        "page_size": cached_db_i64(state, DB_STATS_PAGE_SIZE_META),
-        "page_count": cached_db_i64(state, DB_STATS_PAGE_COUNT_META),
-        "freelist_count": cached_db_i64(state, DB_STATS_FREELIST_COUNT_META),
-        "media_count": cached_db_i64(state, DB_STATS_MEDIA_COUNT_META),
-        "known": true,
-        "measured_at": measured_at,
-    })
+    let meta = state.db.get_meta_many(&[
+        DB_STATS_FILE_BYTES_META,
+        DB_STATS_FREE_BYTES_META,
+        DB_STATS_PAGE_SIZE_META,
+        DB_STATS_PAGE_COUNT_META,
+        DB_STATS_FREELIST_COUNT_META,
+        DB_STATS_MEDIA_COUNT_META,
+        DB_STATS_MEASURED_AT_META,
+    ]);
+    cached_db_stats_from_meta(&meta)
 }
 
 async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
@@ -3735,6 +4198,7 @@ async fn cache_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     let spec = thumbs::render_spec(&state.config());
     let _ = state.db.set_meta("thumb_render_spec", &spec);
+    state.db.clear_archive_card_flags();
     store_cache_sizes(&state, 0, 0);
     Ok(Json(json!({"ok": true, "freed_bytes": freed})))
 }

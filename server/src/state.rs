@@ -8,28 +8,35 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// 时间线导航聚合要扫全库。切换时间线/跨度时短时间内会重复请求，
-/// 用几秒缓存避免同一份统计反复扫盘；扫描完成后 last_scan_at 会变化，键自然失效。
-#[derive(Default)]
+/// 时间线/目录树聚合要扫全库。切换视角时短时间内会重复请求，
+/// 用小型 LRU 缓存同一份统计；扫描完成后 last_scan_at 会变化，键自然失效。
 pub struct TimelineCache {
-    key: String,
-    at: Option<Instant>,
-    value: Option<JsonValue>,
+    entries: Vec<(String, Instant, JsonValue)>,
+    max: usize,
 }
 
 impl TimelineCache {
-    pub fn get(&self, key: &str, ttl: Duration) -> Option<JsonValue> {
-        let at = self.at?;
-        if at.elapsed() > ttl || self.key != key {
-            return None;
+    pub fn new(max: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max: max.max(1),
         }
-        self.value.clone()
+    }
+
+    pub fn get(&mut self, key: &str, ttl: Duration) -> Option<JsonValue> {
+        self.entries.retain(|(_, at, _)| at.elapsed() <= ttl);
+        self.entries
+            .iter()
+            .find(|(cached, _, _)| cached == key)
+            .map(|(_, _, value)| value.clone())
     }
 
     pub fn set(&mut self, key: String, value: JsonValue) {
-        self.key = key;
-        self.at = Some(Instant::now());
-        self.value = Some(value);
+        self.entries.retain(|(cached, _, _)| cached != &key);
+        self.entries.push((key, Instant::now(), value));
+        if self.entries.len() > self.max {
+            self.entries.remove(0);
+        }
     }
 }
 
@@ -88,6 +95,8 @@ pub struct ScanStatus {
     pub thumb_errors: usize,
     /// 原图浏览模式下，本次扫描是否跳过了缩略图预生成。
     pub thumb_skipped: bool,
+    /// 关闭“扫描预生成缩略图”时，本次扫描只建索引，缩略图在浏览时按需生成。
+    pub thumb_lazy: bool,
     pub warning: String,
 }
 
@@ -135,6 +144,7 @@ impl Default for ScanStatus {
             thumb_done: 0,
             thumb_errors: 0,
             thumb_skipped: false,
+            thumb_lazy: false,
             warning: String::new(),
         }
     }
@@ -186,12 +196,28 @@ pub struct ServerAccess {
     pub bound_hosts: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LibraryCounts {
+    pub photos: i64,
+    pub videos: i64,
+    pub live: i64,
+    pub archives: i64,
+    pub favorites: i64,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub base: Arc<PathBuf>,
     pub config: Arc<RwLock<Config>>,
     pub server_access: Arc<RwLock<ServerAccess>>,
     pub db: Arc<Db>,
+    /// 首页计数缓存：扫描进度、收藏、删除会在短时间内反复刷新，
+    /// 但 COUNT(*) 没有必要每次同步扫索引；短 TTL 兼顾及时性和响应速度。
+    pub counts_cache: Arc<Mutex<Option<(LibraryCounts, Instant)>>>,
+    /// 主图库「收藏」筛选视图的总数。它只随收藏、删除、扫描变化，
+    /// 而进入/退出该视图会反复请求；缓存 30 秒并在 refresh_scan_counts
+    /// 里主动失效，避免每次都做一遍收藏键 join。
+    pub favorite_view_cache: Arc<Mutex<Option<(i64, Instant)>>>,
     pub scan: Arc<Mutex<ScanStatus>>,
     /// 扫描状态每次变更递增，前端可用它跳过没有变化的渲染。
     pub scan_revision: Arc<AtomicU64>,
@@ -234,11 +260,20 @@ impl AppState {
         let ffmpeg_version = ffmpeg
             .as_deref()
             .and_then(|path| ffmpeg_cached_version(&db, path));
+        // 缩略图生成是 CPU + 磁盘密集操作。默认单线程扫描面向低配机，
+        // 这里也把并发控制在 2-4：既能利用浏览器 6 连接中的一部分，
+        // 又不会让双核/机械盘同时解码太多图。
+        let thumb_permits = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(2)
+            .clamp(2, 4);
         let state = Self {
             base: Arc::new(base),
             config: Arc::new(RwLock::new(cfg)),
             server_access: Arc::new(RwLock::new(ServerAccess::default())),
             db: Arc::new(db),
+            counts_cache: Arc::new(Mutex::new(None)),
+            favorite_view_cache: Arc::new(Mutex::new(None)),
             scan: Arc::new(Mutex::new(ScanStatus::default())),
             scan_revision: Arc::new(AtomicU64::new(0)),
             scan_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -248,11 +283,11 @@ impl AppState {
             archive_cache_queue: Arc::new(Mutex::new(VecDeque::new())),
             archive_cache_worker_running: Arc::new(AtomicBool::new(false)),
             thumb_locks: Arc::new(Mutex::new(HashSet::new())),
-            thumb_gate: Arc::new(tokio::sync::Semaphore::new(2)),
+            thumb_gate: Arc::new(tokio::sync::Semaphore::new(thumb_permits)),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
             ffmpeg_version: Arc::new(RwLock::new(ffmpeg_version)),
-            timeline_cache: Arc::new(Mutex::new(TimelineCache::default())),
-            tree_cache: Arc::new(Mutex::new(TimelineCache::default())),
+            timeline_cache: Arc::new(Mutex::new(TimelineCache::new(8))),
+            tree_cache: Arc::new(Mutex::new(TimelineCache::new(8))),
             migrate: Arc::new(Mutex::new(Default::default())),
             restart_requested: Arc::new(AtomicBool::new(false)),
             update_running: Arc::new(AtomicBool::new(false)),
@@ -303,15 +338,68 @@ impl AppState {
         }
     }
 
-    pub fn refresh_scan_counts(&self) {
-        let (photos, videos, archives) = self.db.counts();
+    /// 读取首页计数；`ttl` 内的重复请求直接复用，避免扫描进度每几百毫秒
+    /// 就重跑一遍 COUNT(*) + 收藏分组。
+    pub fn library_counts(&self, ttl: Duration) -> LibraryCounts {
+        if let Ok(cache) = self.counts_cache.lock() {
+            if let Some((counts, at)) = cache.as_ref() {
+                if at.elapsed() <= ttl {
+                    return *counts;
+                }
+            }
+        }
+        let counts = self.compute_counts();
+        if let Ok(mut cache) = self.counts_cache.lock() {
+            *cache = Some((counts, Instant::now()));
+        }
+        counts
+    }
+
+    fn compute_counts(&self) -> LibraryCounts {
+        let (photos, videos, live, archives) = self.db.counts();
         let favorites = self.db.favorite_count();
+        LibraryCounts {
+            photos,
+            videos,
+            live,
+            archives,
+            favorites,
+        }
+    }
+
+    pub fn refresh_scan_counts(&self) {
+        // 收藏/删除/扫描结束后必须立即反映新计数；不能再用 TTL 读，
+        // 否则缓存年龄小于 TTL 时会返回变更前的旧值。
+        let counts = self.compute_counts();
+        if let Ok(mut cache) = self.counts_cache.lock() {
+            *cache = Some((counts, Instant::now()));
+        }
+        // 收藏键可能刚刚变化，同时让「收藏筛选」视图总数失效。
+        if let Ok(mut cache) = self.favorite_view_cache.lock() {
+            *cache = None;
+        }
         if let Ok(mut s) = self.scan.lock() {
-            s.media_count = photos + videos;
-            s.favorite_count = favorites;
-            s.archive_count = archives;
+            s.media_count = counts.photos + counts.videos;
+            s.favorite_count = counts.favorites;
+            s.archive_count = counts.archives;
         }
         self.scan_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 主图库「收藏」筛选视图的总数（带 30 秒缓存，收藏变更时立即失效）。
+    pub fn favorite_view_count(&self) -> i64 {
+        if let Ok(cache) = self.favorite_view_cache.lock() {
+            if let Some((value, at)) = cache.as_ref() {
+                if at.elapsed() <= Duration::from_secs(30) {
+                    return *value;
+                }
+            }
+        }
+        let value = self.db.favorite_library_count();
+        if let Ok(mut cache) = self.favorite_view_cache.lock() {
+            *cache = Some((value, Instant::now()));
+        }
+        value
     }
 
     pub fn set_scan_status(&self, f: impl FnOnce(&mut ScanStatus)) {

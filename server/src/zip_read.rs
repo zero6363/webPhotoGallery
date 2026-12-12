@@ -68,13 +68,27 @@ impl ZipFile {
 
     pub fn entry(&self, index: i64) -> Option<&ZipEntryMeta> {
         let index = usize::try_from(index).ok()?;
-        self.entries.iter().find(|entry| entry.index == index)
+        // 正常情况下中央目录条目索引就是它在 Vec 中的位置。只有目录损坏、
+        // 个别条目被跳过时索引才会不稠密，此时回退二分查找。
+        if let Some(entry) = self.entries.get(index) {
+            if entry.index == index {
+                return Some(entry);
+            }
+        }
+        self.entries
+            .binary_search_by_key(&index, |entry| entry.index)
+            .ok()
+            .map(|position| &self.entries[position])
     }
 
     /// 读取一个条目并解压到内存。`max_bytes` 是解压后的硬上限，防止
     /// 异常 ZIP64 尺寸把进程内存打满。
     pub fn read_entry(&mut self, index: i64, max_bytes: u64) -> Result<Vec<u8>> {
-        let (entry, data_offset) = self.prepare_entry_read(index, max_bytes)?;
+        let entry = self
+            .entry(index)
+            .cloned()
+            .ok_or_else(|| anyhow!("压缩包条目不存在: {}", index))?;
+        let data_offset = self.prepare_entry_meta(&entry, max_bytes)?;
         self.file.seek(SeekFrom::Start(data_offset))?;
         let reader = (&mut self.file).take(entry.compressed_size);
         let mut output = Vec::with_capacity(
@@ -101,7 +115,21 @@ impl ZipFile {
         dest: &Path,
         max_bytes: u64,
     ) -> Result<u64> {
-        let (entry, data_offset) = self.prepare_entry_read(index, max_bytes)?;
+        let entry = self
+            .entry(index)
+            .cloned()
+            .ok_or_else(|| anyhow!("压缩包条目不存在: {}", index))?;
+        self.extract_entry_meta_to_file(&entry, dest, max_bytes)
+    }
+
+    /// 已经持有条目元数据时直接解压，避免再次按索引查找。
+    pub fn extract_entry_meta_to_file(
+        &mut self,
+        entry: &ZipEntryMeta,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<u64> {
+        let data_offset = self.prepare_entry_meta(entry, max_bytes)?;
         self.file.seek(SeekFrom::Start(data_offset))?;
         let reader = (&mut self.file).take(entry.compressed_size);
         let mut writer = BufWriter::new(File::create(dest)?);
@@ -115,11 +143,7 @@ impl ZipFile {
     }
 
     /// 校验条目元数据并定位本地文件头之后的数据起点，供内存读取和流式读取共用。
-    fn prepare_entry_read(&mut self, index: i64, max_bytes: u64) -> Result<(ZipEntryMeta, u64)> {
-        let entry = self
-            .entry(index)
-            .cloned()
-            .ok_or_else(|| anyhow!("压缩包条目不存在: {}", index))?;
+    fn prepare_entry_meta(&mut self, entry: &ZipEntryMeta, max_bytes: u64) -> Result<u64> {
         if entry.is_dir {
             bail!("这是目录条目，不能读取: {}", entry.name);
         }
@@ -159,7 +183,7 @@ impl ZipFile {
         if data_offset > self.file_len || data_end > self.file_len {
             bail!("ZIP 条目数据超出文件范围: {}", entry.name);
         }
-        Ok((entry, data_offset))
+        Ok(data_offset)
     }
 }
 

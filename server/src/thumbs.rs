@@ -206,6 +206,20 @@ fn usable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 已有缩略图时直接返回路径，调用方可以绕过生成信号量。
+/// 滚动浏览绝大多数请求都会命中这里。
+pub fn cached_thumb_path(
+    cfg: &crate::config::Config,
+    base: &Path,
+    item: &MediaFull,
+    kind: &str,
+    width: Option<u32>,
+) -> Option<PathBuf> {
+    let ctx = ThumbContext::new(cfg, base);
+    let (path, _, _) = thumb_target(&ctx, item, kind, width);
+    usable_file(&path).then_some(path)
+}
+
 pub fn ensure_thumb(
     state: &AppState,
     item: &MediaFull,
@@ -216,6 +230,21 @@ pub fn ensure_thumb(
     let cfg = state.config();
     let ctx = ThumbContext::new(&cfg, &state.base);
     ensure_thumb_with_context(state, &ctx, item, kind, width)
+}
+
+/// 同一缩略图 key 的生成锁。使用 Drop guard，保证 `generate` panic 时
+/// 也会移除 key；否则该 key 会永久卡住，后续请求只能每 80ms 空转。
+struct ThumbLockGuard {
+    locks: std::sync::Arc<std::sync::Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for ThumbLockGuard {
+    fn drop(&mut self) {
+        if let Ok(mut locks) = self.locks.lock() {
+            locks.remove(&self.key);
+        }
+    }
 }
 
 pub fn ensure_thumb_with_context(
@@ -230,31 +259,27 @@ pub fn ensure_thumb_with_context(
         return Ok(dest);
     }
     let lock_key = format!("{}:{}", dest.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default(), storage_kind);
-    loop {
-        let acquired = {
-            let mut locks = state.thumb_locks.lock().unwrap();
-            if locks.contains(&lock_key) {
-                false
-            } else {
+    let _guard = loop {
+        {
+            let mut locks = state
+                .thumb_locks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !locks.contains(&lock_key) {
                 locks.insert(lock_key.clone());
-                true
+                break ThumbLockGuard {
+                    locks: state.thumb_locks.clone(),
+                    key: lock_key.clone(),
+                };
             }
-        };
-        if acquired {
-            break;
         }
         if usable_file(&dest) {
             return Ok(dest);
         }
         sleep(Duration::from_millis(80));
-        if !state.thumb_locks.lock().unwrap().contains(&lock_key) {
-            continue;
-        }
-    }
+    };
 
-    let result = generate(state, item, size, &dest, ctx.quality);
-    state.thumb_locks.lock().unwrap().remove(&lock_key);
-    result.map(|_| dest)
+    generate(state, item, size, &dest, ctx.quality).map(|_| dest)
 }
 
 pub fn ensure_thumb_indexed(
@@ -458,8 +483,22 @@ pub fn archive_cover_path_with_context(
 
 pub fn archive_cover_path(state: &AppState, fingerprint: &str, idx: i64) -> PathBuf {
     let cfg = state.config();
-    let ctx = ThumbContext::new(&cfg, &state.base);
-    archive_cover_path_with_context(&ctx, fingerprint, idx)
+    let render_spec = render_spec(&cfg);
+    archive_cover_path_at(&cfg.zip_cache_root(&state.base), &render_spec, fingerprint, idx)
+}
+
+pub fn archive_cover_path_at(
+    zip_root: &Path,
+    render_spec: &str,
+    fingerprint: &str,
+    idx: i64,
+) -> PathBuf {
+    let key = archive_cover_key(fingerprint, idx, render_spec);
+    let prefix = if key.len() >= 2 { &key[..2] } else { "00" };
+    zip_root
+        .join("covers")
+        .join(prefix)
+        .join(format!("{}_cover.jpg", key))
 }
 
 pub fn ensure_archive_cover(
@@ -597,6 +636,55 @@ pub fn extract_zip_entry(archive_path: &str, idx: i64, dest: &Path) -> Result<()
 
 pub fn drop_cache_for_key(state: &AppState, key: &str) {
     drop_cache_for_key_counted(state, key);
+}
+
+/// 批量清理一组 thumb_key 的缩略图。按 key 前两位分组后，每个前缀目录
+/// 只 read_dir 一次；范围清理上万条记录时，避免 N 个 key × 6 次目录扫描。
+pub fn drop_cache_for_keys(state: &AppState, keys: &HashSet<String>) -> u64 {
+    if keys.is_empty() {
+        return 0;
+    }
+    let root = state.config().thumb_root(&state.base);
+    let mut prefixes: HashSet<String> = HashSet::new();
+    for key in keys {
+        if let Some(prefix) = key.get(..2) {
+            prefixes.insert(prefix.to_string());
+        }
+    }
+    let mut freed = 0u64;
+    for folder in ["images", "videos"] {
+        for prefix in &prefixes {
+            freed += remove_files_for_keys(&root.join(folder).join(prefix), keys);
+        }
+    }
+    // 兼容旧版本混放在根目录的缓存。
+    for prefix in &prefixes {
+        freed += remove_files_for_keys(&root.join(prefix), keys);
+    }
+    freed
+}
+
+fn remove_files_for_keys(dir: &Path, keys: &HashSet<String>) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".jpg") {
+            continue;
+        }
+        // 缓存文件名是 "{key}_{kind}_{render_tag}.jpg"，key 本身是十六进制，
+        // 不会包含下划线。
+        let Some((key, _)) = name.split_once('_') else {
+            continue;
+        };
+        if keys.contains(key) {
+            freed += remove_file_counted(&entry.path());
+        }
+    }
+    freed
 }
 
 fn drop_cache_for_key_counted(state: &AppState, key: &str) -> u64 {

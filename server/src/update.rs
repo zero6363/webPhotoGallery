@@ -693,11 +693,19 @@ async fn fetch_latest() -> Result<ReleaseInfo> {
 }
 
 fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    // Client 内部有连接池和 TLS 配置，构建一次即可复用；检查更新可能被
+    // 连续点击，没必要每次都重新建连。
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .timeout(Duration::from_secs(20))
         .build()
-        .context("创建更新网络客户端失败")
+        .context("创建更新网络客户端失败")?;
+    let _ = CLIENT.set(client.clone());
+    Ok(client)
 }
 
 fn download_client() -> Result<reqwest::Client> {

@@ -27,6 +27,7 @@ export interface ScanStatus {
   thumb_done: number
   thumb_errors: number
   thumb_skipped: boolean
+  thumb_lazy: boolean
   warning: string
   scan_threads: number
   collect_ms: number
@@ -89,6 +90,7 @@ const EMPTY: ScanStatus = {
   thumb_done: 0,
   thumb_errors: 0,
   thumb_skipped: false,
+  thumb_lazy: false,
   warning: '',
   scan_threads: 0,
   collect_ms: 0,

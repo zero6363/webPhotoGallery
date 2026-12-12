@@ -756,8 +756,11 @@ fn insert_media(
 ) -> Result<usize> {
     let changed = conn.execute(
         "INSERT INTO media(path, source, name, folder, kind, is_live, live_kind, live_path, live_offset,
-                           size, mtime, created_at, width, height, duration, thumb_key, missing, indexed_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
+                           size, mtime, created_at, width, height, duration, thumb_key,
+                           local_day, local_hour, missing, indexed_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,
+                date(?11, 'unixepoch', 'localtime'),
+                strftime('%Y-%m-%dT%H', ?11, 'unixepoch', 'localtime'), ?17,?18)
          ON CONFLICT(path) DO NOTHING",
         params![
             path,
@@ -1113,8 +1116,8 @@ fn migrate_gally(
             .unwrap_or(0);
         let fingerprint = format!("migrated:{}", util::sha256_hex(&path));
         let changed = conn.execute(
-            "INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, indexed_at, missing)
-             VALUES(?1,?2,?3,?4,?5,-1,0,NULL,?6)
+            "INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, indexed_at, missing, cache_ready, cover_ready)
+             VALUES(?1,?2,?3,?4,?5,-1,0,NULL,?6,-1,-1)
              ON CONFLICT(path) DO NOTHING",
             params![
                 path,

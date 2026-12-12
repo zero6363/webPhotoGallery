@@ -36,7 +36,9 @@ export function useArchiveReader(archiveId: () => number) {
               sort: sort.value,
               dir: dir.value,
               offset,
-              limit
+              limit,
+              // 只有首屏/跳页需要总数；触底加载下一页时省掉 COUNT(*)。
+              count: offset === 0 ? 1 : 0
             }
           }
         )

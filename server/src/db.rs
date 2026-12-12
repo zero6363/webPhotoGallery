@@ -4,33 +4,137 @@ use rusqlite::{
     params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
+
+/// 只读连接池。列表、时间线、缩略图、压缩包状态各有独立读连接，
+/// 避免一个深分页 COUNT(*) 把其余读请求全部排在同一把锁后面。
+struct ReadPool {
+    path: PathBuf,
+    max: usize,
+    inner: Mutex<ReadPoolInner>,
+    available: Condvar,
+}
+
+struct ReadPoolInner {
+    idle: Vec<Connection>,
+    total: usize,
+}
+
+impl ReadPool {
+    fn new(path: &Path, max: usize) -> Result<Self> {
+        let pool = Self {
+            path: path.to_path_buf(),
+            max: max.max(1),
+            inner: Mutex::new(ReadPoolInner {
+                idle: Vec::new(),
+                total: 0,
+            }),
+            available: Condvar::new(),
+        };
+        pool.reopen();
+        // 启动时至少能打开一个只读连接；后续连接按需创建，避免启动被瞬时
+        // 文件锁拖住，也避免所有连接都常驻占用页缓存。
+        if pool.inner.lock().map(|inner| inner.total).unwrap_or(0) == 0 {
+            anyhow::bail!("无法打开 SQLite 只读连接: {}", path.display());
+        }
+        Ok(pool)
+    }
+
+    fn acquire(&self) -> Connection {
+        let mut inner = self.inner.lock().expect("read pool poisoned");
+        loop {
+            if let Some(conn) = inner.idle.pop() {
+                return conn;
+            }
+            if inner.total < self.max {
+                inner.total += 1;
+                drop(inner);
+                match open_read_conn(&self.path) {
+                    Ok(conn) => return conn,
+                    Err(err) => {
+                        let mut inner = self.inner.lock().expect("read pool poisoned");
+                        inner.total = inner.total.saturating_sub(1);
+                        self.available.notify_one();
+                        panic!("打开 SQLite 只读连接失败: {err}");
+                    }
+                }
+            }
+            inner = self
+                .available
+                .wait(inner)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn release(&self, conn: Connection) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.idle.push(conn);
+            self.available.notify_one();
+        }
+    }
+
+    /// 关闭所有空闲连接。调用方必须已经持有写锁，保证没有在途读者。
+    fn close_all(&self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        inner.idle.clear();
+        inner.total = 0;
+    }
+
+    /// VACUUM 后补回连接；失败时保留 0，下一次读取会按需重开。
+    fn reopen(&self) {
+        let mut opened = Vec::new();
+        for _ in 0..self.max {
+            match open_read_conn(&self.path) {
+                Ok(conn) => opened.push(conn),
+                Err(_) => break,
+            }
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.total = opened.len();
+            inner.idle = opened;
+            self.available.notify_all();
+        }
+    }
+}
 
 pub struct Db {
     conn: Mutex<Connection>,
-    /// 独立只读连接：列表、时间线、原图查找不再和扫描写入抢同一把连接锁。
-    /// 查询期间一直持有这把锁，VACUUM 会等在途查询结束并临时关闭它。
-    read_conn: Mutex<Option<Connection>>,
-    path: PathBuf,
+    /// 同一时间允许多个只读查询并行；写连接仍由 SQLite WAL 协调。
+    read_pool: ReadPool,
+    /// VACUUM 需要独占所有读者：读请求持读锁，优化时取写锁。
+    read_gate: RwLock<()>,
     /// 认证密钥在进程内缓存，避免每个图片/配置请求都去抢 SQLite 锁查 meta。
     secret: Mutex<Option<String>>,
 }
 
-/// 借用只读连接；Drop 时自动把连接还给 Db。
+/// 借用只读连接；Drop 时自动把连接还给池。
 pub struct DbReadGuard<'a> {
-    inner: std::sync::MutexGuard<'a, Option<Connection>>,
+    conn: Option<Connection>,
+    pool: &'a ReadPool,
+    _gate: RwLockReadGuard<'a, ()>,
 }
 
 impl Deref for DbReadGuard<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        self.inner
+        self.conn
             .as_ref()
-            .expect("SQLite read connection is temporarily closed")
+            .expect("SQLite read connection is unavailable")
+    }
+}
+
+impl Drop for DbReadGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.release(conn);
+        }
     }
 }
 
@@ -128,8 +232,10 @@ pub struct MediaUpsert {
 }
 
 const UPSERT_MEDIA_SQL: &str = r#"INSERT INTO media
-   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, orientation, missing, indexed_at)
-   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, datetime('now','localtime'))
+   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, orientation, local_day, local_hour, missing, indexed_at)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+           date(?7, 'unixepoch', 'localtime'),
+           strftime('%Y-%m-%dT%H', ?7, 'unixepoch', 'localtime'), 0, datetime('now','localtime'))
    ON CONFLICT(path) DO UPDATE SET
      source = excluded.source,
      name = excluded.name,
@@ -144,14 +250,18 @@ const UPSERT_MEDIA_SQL: &str = r#"INSERT INTO media
      duration = excluded.duration,
      thumb_key = excluded.thumb_key,
      orientation = excluded.orientation,
+     local_day = excluded.local_day,
+     local_hour = excluded.local_hour,
      missing = 0,
      indexed_at = excluded.indexed_at"#;
 
 /// 批量写入时直接回传落库后的完整行，避免写完 256 条再按路径逐条 SELECT。
 /// SQLite 3.35+ 支持 INSERT ... ON CONFLICT ... RETURNING；本项目使用 bundled。
 const UPSERT_MEDIA_RETURNING_SQL: &str = r#"INSERT INTO media
-   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, orientation, missing, indexed_at)
-   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, datetime('now','localtime'))
+   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, orientation, local_day, local_hour, missing, indexed_at)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+           date(?7, 'unixepoch', 'localtime'),
+           strftime('%Y-%m-%dT%H', ?7, 'unixepoch', 'localtime'), 0, datetime('now','localtime'))
    ON CONFLICT(path) DO UPDATE SET
      source = excluded.source,
      name = excluded.name,
@@ -166,6 +276,8 @@ const UPSERT_MEDIA_RETURNING_SQL: &str = r#"INSERT INTO media
      duration = excluded.duration,
      thumb_key = excluded.thumb_key,
      orientation = excluded.orientation,
+     local_day = excluded.local_day,
+     local_hour = excluded.local_hour,
      missing = 0,
      indexed_at = excluded.indexed_at
    RETURNING id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime,
@@ -192,6 +304,10 @@ pub struct ArchiveFull {
     pub cover_checked_at: Option<String>,
     /// 是否已经建立完整条目索引。扫描阶段只读取中央目录统计条目数时为 false。
     pub indexed: bool,
+    /// 解压缓存是否就绪。-1 表示旧库尚未校准。
+    pub cache_ready: i64,
+    /// 封面缓存是否就绪。-1 表示旧库尚未校准。
+    pub cover_ready: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +333,13 @@ pub struct ArchiveEntryView {
     pub mtime: i64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveCardExtras {
+    pub progress: Option<(i64, String)>,
+    pub preview: Vec<ArchiveEntryView>,
+    pub cover_size: Option<(u32, u32)>,
+}
+
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -233,15 +356,19 @@ impl Db {
              PRAGMA mmap_size=268435456;
              PRAGMA temp_store=MEMORY;",
         )?;
+        // 只读连接覆盖“列表 + 缩略图 + 压缩包状态 + 时间线”常见并发。
+        // 低配机给 3-4 条即可，既能避免单连接排队，也不会占用过多页缓存。
+        let read_conns = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(3)
+            .clamp(3, 4);
         let db = Self {
             conn: Mutex::new(conn),
-            read_conn: Mutex::new(None),
-            path: path.to_path_buf(),
+            read_pool: ReadPool::new(path, read_conns)?,
+            read_gate: RwLock::new(()),
             secret: Mutex::new(None),
         };
         db.init_schema()?;
-        let read = open_read_conn(path)?;
-        *db.read_conn.lock().unwrap() = Some(read);
         Ok(db)
     }
 
@@ -273,6 +400,10 @@ impl Db {
                 height INTEGER NOT NULL DEFAULT 0,
                 duration REAL,
                 orientation INTEGER NOT NULL DEFAULT 0,
+                -- 时间线聚合用的本地日期/小时。写入时由 mtime 计算，避免每次
+                -- 导航都对所有行执行 datetime(...) 并做临时分组排序。
+                local_day TEXT NOT NULL DEFAULT '',
+                local_hour TEXT NOT NULL DEFAULT '',
                 thumb_key TEXT,
                 missing INTEGER NOT NULL DEFAULT 0,
                 indexed_at TEXT
@@ -297,7 +428,10 @@ impl Db {
                 cover_entry INTEGER,
                 cover_checked_at TEXT,
                 indexed_at TEXT,
-                missing INTEGER NOT NULL DEFAULT 0
+                missing INTEGER NOT NULL DEFAULT 0,
+                -- -1 表示旧库尚未校准；0/1 为已确认的缓存/封面状态。
+                cache_ready INTEGER NOT NULL DEFAULT 0,
+                cover_ready INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS archive_entries (
@@ -311,6 +445,9 @@ impl Db {
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
                 mtime INTEGER NOT NULL DEFAULT 0,
+                -- 排序用时间：mtime<=0（ZIP 未记录时间）统一落到 -1，避免
+                -- 表达式排序导致每页都建临时 B-Tree。
+                sort_mtime INTEGER NOT NULL DEFAULT 0,
                 thumb_key TEXT,
                 PRIMARY KEY (archive_id, idx)
             );
@@ -399,6 +536,59 @@ impl Db {
                 [],
             )?;
         }
+        // 旧库没有时间线本地日期列：补列并回填一次。之后扫描写入时直接维护，
+        // 时间线聚合只需要按 local_day 分组，不再逐行做 datetime()。
+        let has_local_day = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "local_day")
+        };
+        if !has_local_day {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN local_day TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        let has_local_hour = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "local_hour")
+        };
+        if !has_local_hour {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN local_hour TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        // 时区变化后旧的本地日期会失真。用一个固定时刻的本地时间作为探针，
+        // 只有时区（或夏令时规则）变化时才整表重算，正常启动不做全表更新。
+        let tz_probe: String =
+            conn.query_row("SELECT datetime(1577836800, 'unixepoch', 'localtime')", [], |r| {
+                r.get(0)
+            })?;
+        let stored_tz: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'timeline_tz_probe'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let needs_backfill = !has_local_day
+            || !has_local_hour
+            || stored_tz.as_deref() != Some(tz_probe.as_str());
+        if needs_backfill {
+            conn.execute(
+                "UPDATE media SET
+                    local_day = date(mtime, 'unixepoch', 'localtime'),
+                    local_hour = strftime('%Y-%m-%dT%H', mtime, 'unixepoch', 'localtime')",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES('timeline_tz_probe', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![tz_probe],
+            )?;
+        }
         // 拍摄时间已下线：删除旧索引与旧列（SQLite 3.35+ 支持 DROP COLUMN）。
         let _ = conn.execute("DROP INDEX IF EXISTS idx_media_taken", []);
         for (table, column) in [("media", "taken_at"), ("archive_entries", "taken_at")] {
@@ -423,6 +613,24 @@ impl Db {
                 [],
             )?;
         }
+        // 排序时间列：旧库补列后一次性回填；之后由 replace_archive_entries
+        // 写入。只回填一次，避免每次启动都扫全表。
+        let has_archive_sort_mtime = {
+            let mut stmt = conn.prepare("PRAGMA table_info(archive_entries)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "sort_mtime")
+        };
+        if !has_archive_sort_mtime {
+            conn.execute(
+                "ALTER TABLE archive_entries ADD COLUMN sort_mtime INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE archive_entries
+                 SET sort_mtime = CASE WHEN mtime > 0 THEN mtime ELSE -1 END",
+                [],
+            )?;
+        }
         // 旧库没有 cover_checked_at：新增后按需在扫描阶段补上。
         let has_cover_checked = {
             let mut stmt = conn.prepare("PRAGMA table_info(archives)")?;
@@ -431,6 +639,23 @@ impl Db {
         };
         if !has_cover_checked {
             conn.execute("ALTER TABLE archives ADD COLUMN cover_checked_at TEXT", [])?;
+        }
+        // 书架卡片原先每张都要读 .ready、stat 封面文件。旧库加列时标记为
+        // -1，第一次列表按需校准一次并写回；之后列表只读数据库。
+        for column in ["cache_ready", "cover_ready"] {
+            let exists = {
+                let mut stmt = conn.prepare("PRAGMA table_info(archives)")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+                rows.flatten().any(|name| name == column)
+            };
+            if !exists {
+                conn.execute(
+                    &format!(
+                        "ALTER TABLE archives ADD COLUMN {column} INTEGER NOT NULL DEFAULT -1"
+                    ),
+                    [],
+                )?;
+            }
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_media_source ON media(source)",
@@ -451,6 +676,22 @@ impl Db {
                 ON media(source, missing, size, id);
             CREATE INDEX IF NOT EXISTS idx_media_source_folder_mtime
                 ON media(source, missing, folder, mtime, id);
+            -- 时间线导航按本地日期聚合。local_day 放在视图字段前面：
+            -- 全部视图可以按日期顺序分组、不建临时表；照片/视频/实况
+            -- 也能只读索引判断 kind/is_live，不再回表。
+            DROP INDEX IF EXISTS idx_media_timeline_view_day;
+            CREATE INDEX IF NOT EXISTS idx_media_timeline_day
+                ON media(source, missing, local_day, kind, is_live);
+            -- 目录范围的时间线：folder 先做范围过滤，kind/is_live/local_day
+            -- 都在索引里，避免树形目录时间线对每个命中行回表。
+            CREATE INDEX IF NOT EXISTS idx_media_timeline_folder_day
+                ON media(source, missing, folder, kind, is_live, local_day);
+            -- 首页/扫描摘要的计数只读索引，不再回表扫全表。
+            CREATE INDEX IF NOT EXISTS idx_media_counts
+                ON media(source, missing, kind, is_live);
+            -- 收藏去重按大小/尺寸/时间分组；索引顺序与 GROUP BY 一致。
+            CREATE INDEX IF NOT EXISTS idx_media_favorite_group
+                ON media(source, missing, size, width, height, mtime);
             CREATE INDEX IF NOT EXISTS idx_archives_missing_name
                 ON archives(missing, name COLLATE NOCASE, id);
             CREATE INDEX IF NOT EXISTS idx_archives_missing_mtime
@@ -459,8 +700,23 @@ impl Db {
                 ON archives(missing, size, id);
             CREATE INDEX IF NOT EXISTS idx_archive_entries_preview
                 ON archive_entries(archive_id, is_image, idx);
+            -- 阅读页默认按“有效时间 + 文件名”排序，且升/降序都要保留
+            -- 文件名升序（漫画/扫描件通常按文件名阅读）。混合方向无法用
+            -- 单索引同时满足，因此分别建升序和降序两条，替代旧的 mtime 索引。
+            DROP INDEX IF EXISTS idx_archive_entries_mtime;
+            DROP INDEX IF EXISTS idx_archive_entries_sort_mtime;
+            CREATE INDEX IF NOT EXISTS idx_archive_entries_sort_asc
+                ON archive_entries(archive_id, is_image, sort_mtime ASC, name COLLATE NOCASE ASC, idx ASC);
+            CREATE INDEX IF NOT EXISTS idx_archive_entries_sort_desc
+                ON archive_entries(archive_id, is_image, sort_mtime DESC, name COLLATE NOCASE ASC, idx ASC);
+            CREATE INDEX IF NOT EXISTS idx_archive_entries_name
+                ON archive_entries(archive_id, is_image, name COLLATE NOCASE, idx);
+            CREATE INDEX IF NOT EXISTS idx_archive_entries_size
+                ON archive_entries(archive_id, is_image, size, idx);
             CREATE INDEX IF NOT EXISTS idx_collection_items_item
                 ON collection_items(item_key);
+            CREATE INDEX IF NOT EXISTS idx_recent_viewed
+                ON recent(viewed_at DESC);
             "#,
         )?;
 
@@ -480,11 +736,42 @@ impl Db {
     }
 
     pub fn get_meta(&self, key: &str) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// 设置页一次读取多个 meta；避免 10 次单独加锁/查询，
+    /// 也避免走写连接被扫描事务挡住。
+    pub fn get_meta_many(&self, keys: &[&str]) -> HashMap<String, String> {
+        if keys.is_empty() {
+            return HashMap::new();
+        }
+        let placeholders = std::iter::repeat("?")
+            .take(keys.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let params: Vec<SqlValue> = keys
+            .iter()
+            .map(|key| SqlValue::Text((*key).to_string()))
+            .collect();
+        let conn = self.read();
+        let mut out = HashMap::new();
+        let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT key, value FROM meta WHERE key IN ({placeholders})"
+        )) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params_from_iter(params), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) {
+            for (key, value) in rows.flatten() {
+                out.insert(key, value);
+            }
+        }
+        out
     }
 
     /// 读取认证密钥；首次读取后缓存在内存，后续请求不再抢数据库锁。
@@ -507,10 +794,16 @@ impl Db {
         self.conn.lock().unwrap()
     }
 
-    /// 借用只读连接。查询期间持有 read_conn 锁，避免 VACUUM 时还有读者。
+    /// 借用只读连接；查询结束（Guard Drop）后立刻归还连接池。
     pub fn read(&self) -> DbReadGuard<'_> {
+        let gate = self
+            .read_gate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         DbReadGuard {
-            inner: self.read_conn.lock().unwrap(),
+            conn: Some(self.read_pool.acquire()),
+            pool: &self.read_pool,
+            _gate: gate,
         }
     }
 
@@ -537,9 +830,13 @@ impl Db {
     /// SQLite 删除记录后只会复用空闲页，不会缩小文件；
     /// VACUUM 重建数据库并回收这些页，ANALYZE 让新索引的统计信息生效。
     pub fn optimize(&self) -> Result<()> {
-        // 先取得只读连接锁并临时关闭它：VACUUM 需要没有其他连接持有读事务。
-        let mut read_slot = self.read_conn.lock().unwrap();
-        let _ = read_slot.take();
+        // 写锁会等待所有在途读 Guard 归还连接；随后池内不再有连接，
+        // VACUUM 才能安全独占数据库文件。
+        let _write_gate = self
+            .read_gate
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.read_pool.close_all();
         let result = (|| -> Result<()> {
             let conn = self.conn.lock().unwrap();
             conn.execute_batch("VACUUM; ANALYZE; PRAGMA optimize;")?;
@@ -547,19 +844,8 @@ impl Db {
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
             Ok(())
         })();
-        let reopen = open_read_conn(&self.path);
-        match reopen {
-            Ok(conn) => {
-                *read_slot = Some(conn);
-                drop(read_slot);
-                result
-            }
-            Err(err) => {
-                drop(read_slot);
-                result?;
-                Err(err)
-            }
-        }
+        self.read_pool.reopen();
+        result
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -705,6 +991,8 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE media SET size=?2, mtime=?3, created_at=?4, width=?5, height=?6, thumb_key=?7,
+             local_day=date(?3, 'unixepoch', 'localtime'),
+             local_hour=strftime('%Y-%m-%dT%H', ?3, 'unixepoch', 'localtime'),
              missing=0, indexed_at=datetime('now','localtime') WHERE id=?1",
             params![id, size, mtime, created_at, width, height, thumb_key],
         )?;
@@ -720,13 +1008,83 @@ impl Db {
         self.media_paths_query(Some(root))
     }
 
+    /// 按 id 分页读取媒体路径，供扫描清理/范围清理使用。调用方只保留
+    /// 待删除的 id 与 thumb_key，不再把全库行一次性装进 Vec。
+    pub fn media_paths_page(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Vec<(i64, String, i64, i64, String, String, i64)> {
+        self.media_paths_page_query(None, after_id, limit)
+    }
+
+    pub fn media_paths_under_page(
+        &self,
+        root: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Vec<(i64, String, i64, i64, String, String, i64)> {
+        self.media_paths_page_query(Some(root), after_id, limit)
+    }
+
+    fn media_paths_page_query(
+        &self,
+        prefix: Option<&str>,
+        after_id: i64,
+        limit: i64,
+    ) -> Vec<(i64, String, i64, i64, String, String, i64)> {
+        let limit = limit.clamp(1, 5000);
+        let conn = self.read();
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+            ))
+        };
+        if let Some(root) = prefix {
+            let mut stmt = match conn.prepare(
+                "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source, COALESCE(missing, 0)
+                 FROM media
+                 WHERE id > ?1 AND (path = ?2 OR path LIKE ?3 ESCAPE '\\')
+                 ORDER BY id LIMIT ?4",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = stmt.query_map(
+                params![after_id, root, like_prefix(root), limit],
+                map_row,
+            );
+            match rows {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            let mut stmt = match conn.prepare(
+                "SELECT id, path, size, mtime, COALESCE(thumb_key, ''), source, COALESCE(missing, 0)
+                 FROM media WHERE id > ?1 ORDER BY id LIMIT ?2",
+            ) {
+                Ok(s) => s,
+                Err(_) => return Vec::new(),
+            };
+            let rows = stmt.query_map(params![after_id, limit], map_row);
+            match rows {
+                Ok(iter) => iter.flatten().collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+    }
+
     fn media_paths_query(
         &self,
         prefix: Option<&str>,
     ) -> Vec<(i64, String, i64, i64, String, String, i64)> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
+        let conn = self.read();
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -781,6 +1139,34 @@ impl Db {
         Ok(())
     }
 
+    /// 批量删除媒体及其名称别名。用于设置保存后的范围清理，避免每条记录
+    /// 单独开事务；调用方仍负责按 key 清理缩略图缓存。
+    pub fn delete_media_batch(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let params: Vec<SqlValue> = ids.iter().map(|id| SqlValue::Integer(*id)).collect();
+        tx.execute(
+            &format!(
+                "DELETE FROM media_name_aliases
+                 WHERE path IN (SELECT path FROM media WHERE id IN ({placeholders}))"
+            ),
+            params_from_iter(params.clone()),
+        )?;
+        tx.execute(
+            &format!("DELETE FROM media WHERE id IN ({placeholders})"),
+            params_from_iter(params),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_media_name_alias(&self, path: &str, name: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -792,7 +1178,7 @@ impl Db {
     }
 
     pub fn media_name_alias(&self, path: &str) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT name FROM media_name_aliases WHERE path = ?1",
             [path],
@@ -849,9 +1235,7 @@ impl Db {
     }
 
     pub fn is_favorite(&self, item_key: &str) -> bool {
-        let Ok(conn) = self.conn.lock() else {
-            return false;
-        };
+        let conn = self.read();
         conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM collection_items ci
@@ -902,7 +1286,7 @@ impl Db {
     }
 
     pub fn media_by_path(&self, path: &str) -> Option<MediaFull> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(SELECT_MEDIA_BY_PATH_SQL, [path], media_full_from_row)
             .optional()
             .ok()
@@ -927,7 +1311,7 @@ impl Db {
     }
 
     pub fn favorite_original_key(&self, favorite_path: &str) -> Option<String> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT original_key FROM favorite_origins WHERE favorite_path = ?1",
             [favorite_path],
@@ -939,9 +1323,7 @@ impl Db {
     }
 
     pub fn favorite_paths_for_original(&self, original_key: &str) -> Vec<String> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
+        let conn = self.read();
         let mut stmt = match conn.prepare(
             "SELECT favorite_path FROM favorite_origins WHERE original_key = ?1",
         ) {
@@ -971,20 +1353,23 @@ impl Db {
         size: i64,
         mtime: i64,
         fingerprint: &str,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            r#"INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, cover_entry, missing, indexed_at, cover_checked_at)
-               VALUES(?1, ?2, ?3, ?4, ?5, -1, 0, NULL, 0, NULL, NULL)
+        // RETURNING 直接拿到 id，扫描循环不必再按 path 查一次。
+        let id = conn.query_row(
+            r#"INSERT INTO archives(path, name, size, mtime, fingerprint, entry_count, image_count, cover_entry, missing, indexed_at, cover_checked_at, cache_ready, cover_ready)
+               VALUES(?1, ?2, ?3, ?4, ?5, -1, 0, NULL, 0, NULL, NULL, -1, -1)
                ON CONFLICT(path) DO UPDATE SET
                  name = excluded.name,
                  size = excluded.size,
                  mtime = excluded.mtime,
                  fingerprint = excluded.fingerprint,
-                 missing = 0"#,
+                 missing = 0
+               RETURNING id"#,
             params![path, name, size, mtime, fingerprint],
+            |row| row.get(0),
         )?;
-        Ok(())
+        Ok(id)
     }
 
     pub fn all_archive_paths(&self) -> Vec<(i64, String, String)> {
@@ -997,9 +1382,7 @@ impl Db {
     }
 
     fn archive_paths_query(&self, prefix: Option<&str>) -> Vec<(i64, String, String)> {
-        let Ok(conn) = self.conn.lock() else {
-            return Vec::new();
-        };
+        let conn = self.read();
         let map_row = |r: &rusqlite::Row<'_>| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -1041,11 +1424,37 @@ impl Db {
         Ok(())
     }
 
+    /// 批量删除压缩包及其条目/进度。缓存目录由调用方先行清理。
+    pub fn delete_archive_batch(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let placeholders = std::iter::repeat("?")
+            .take(ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let params: Vec<SqlValue> = ids.iter().map(|id| SqlValue::Integer(*id)).collect();
+        for table in ["archive_entries", "progress"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE archive_id IN ({placeholders})"),
+                params_from_iter(params.clone()),
+            )?;
+        }
+        tx.execute(
+            &format!("DELETE FROM archives WHERE id IN ({placeholders})"),
+            params_from_iter(params),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn archive_by_id(&self, id: i64) -> Option<ArchiveFull> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row(
             "SELECT id, name, path, size, mtime, fingerprint, entry_count, image_count, cover_entry, cover_checked_at,
-                    indexed_at IS NOT NULL
+                    indexed_at IS NOT NULL, cache_ready, cover_ready
              FROM archives WHERE id = ?1",
             [id],
             |r| {
@@ -1061,6 +1470,8 @@ impl Db {
                     cover_entry: r.get(8)?,
                     cover_checked_at: r.get(9)?,
                     indexed: r.get(10)?,
+                    cache_ready: r.get(11)?,
+                    cover_ready: r.get(12)?,
                 })
             },
         )
@@ -1074,7 +1485,7 @@ impl Db {
         let conn = self.read();
         conn.query_row(
             "SELECT id, name, path, size, mtime, fingerprint, entry_count, image_count, cover_entry, cover_checked_at,
-                    indexed_at IS NOT NULL
+                    indexed_at IS NOT NULL, cache_ready, cover_ready
              FROM archives WHERE id = ?1",
             [id],
             |r| {
@@ -1090,6 +1501,8 @@ impl Db {
                     cover_entry: r.get(8)?,
                     cover_checked_at: r.get(9)?,
                     indexed: r.get(10)?,
+                    cache_ready: r.get(11)?,
+                    cover_ready: r.get(12)?,
                 })
             },
         )
@@ -1104,7 +1517,8 @@ impl Db {
         conn.execute(
             "UPDATE archives
              SET entry_count = -1, image_count = 0, cover_entry = NULL,
-                 indexed_at = NULL, cover_checked_at = NULL
+                 indexed_at = NULL, cover_checked_at = NULL,
+                 cache_ready = 0, cover_ready = 0
              WHERE id = ?1",
             [id],
         )?;
@@ -1117,11 +1531,68 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE archives
-             SET cover_entry = ?2, cover_checked_at = datetime('now','localtime')
+             SET cover_entry = ?2, cover_checked_at = datetime('now','localtime'),
+                 cover_ready = CASE WHEN ?2 IS NULL THEN 0 ELSE 1 END
              WHERE id = ?1",
             params![id, idx],
         )?;
         Ok(())
+    }
+
+    pub fn set_archive_cache_ready(&self, id: i64, ready: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE archives SET cache_ready = ?2 WHERE id = ?1",
+            params![id, if ready { 1i64 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_archive_cover_ready(&self, id: i64, ready: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE archives SET cover_ready = ?2 WHERE id = ?1",
+            params![id, if ready { 1i64 } else { 0 }],
+        )?;
+        Ok(())
+    }
+
+    /// 把第一次列表校准出的缓存/封面状态批量写回，后续列表不再碰磁盘。
+    pub fn update_archive_card_flags(&self, updates: &[(i64, Option<bool>, Option<bool>)]) {
+        if updates.is_empty() {
+            return;
+        }
+        let Ok(mut conn) = self.conn.lock() else {
+            return;
+        };
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        for (id, cache_ready, cover_ready) in updates {
+            if let Some(ready) = cache_ready {
+                let _ = tx.execute(
+                    "UPDATE archives SET cache_ready = ?2 WHERE id = ?1",
+                    params![id, if *ready { 1i64 } else { 0 }],
+                );
+            }
+            if let Some(ready) = cover_ready {
+                let _ = tx.execute(
+                    "UPDATE archives SET cover_ready = ?2 WHERE id = ?1",
+                    params![id, if *ready { 1i64 } else { 0 }],
+                );
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    /// 整体清空图片/压缩包缓存后调用，所有卡片的缓存和封面状态都归零。
+    pub fn clear_archive_card_flags(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            let _ = conn.execute(
+                "UPDATE archives SET cache_ready = 0, cover_ready = 0",
+                [],
+            );
+        }
     }
 
     /// 扫描阶段从中央目录读到的总条目数。它不等于完整索引：图片数量仍然
@@ -1154,8 +1625,9 @@ impl Db {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO archive_entries
-                 (archive_id, idx, name, raw_name, size, crc, is_image, width, height, mtime, thumb_key)
-                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                 (archive_id, idx, name, raw_name, size, crc, is_image, width, height, mtime, sort_mtime, thumb_key)
+                 VALUES (?1, ?2, ?3, NULL, ?4, ?5, ?6, ?7, ?8, ?9,
+                         CASE WHEN ?9 > 0 THEN ?9 ELSE -1 END, NULL)",
             )?;
             for entry in entries {
                 stmt.execute(params![
@@ -1175,7 +1647,8 @@ impl Db {
             "UPDATE archives
              SET entry_count = ?2, image_count = ?3, cover_entry = ?4,
                  indexed_at = datetime('now','localtime'),
-                 cover_checked_at = datetime('now','localtime')
+                 cover_checked_at = datetime('now','localtime'),
+                 cover_ready = 0
              WHERE id = ?1",
             params![archive_id, entry_count, image_count, cover_entry],
         )?;
@@ -1275,6 +1748,113 @@ impl Db {
         .flatten()
     }
 
+    /// 压缩包书架一次取回整页卡片的进度、预览条目和封面尺寸。
+    /// 原来每张卡各查 3 次，50 张就是 150 次查询；这里合并成 3 条 SQL。
+    pub fn archive_card_extras(
+        &self,
+        archives: &[(i64, Option<i64>)],
+    ) -> HashMap<i64, ArchiveCardExtras> {
+        let mut out: HashMap<i64, ArchiveCardExtras> = HashMap::new();
+        if archives.is_empty() {
+            return out;
+        }
+        // 每张卡都先占一个空条目，调用方就能区分“批量查询结果为空”和
+        // “根本没有这张卡的批量数据”，避免再逐卡回查。
+        for (id, _) in archives {
+            out.entry(*id).or_default();
+        }
+        let conn = self.read();
+
+        let ids = archives
+            .iter()
+            .map(|(id, _)| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT archive_id, last_index, updated_at FROM progress
+             WHERE archive_id IN ({ids})"
+        )) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            }) {
+                for (id, last_index, updated_at) in rows.flatten() {
+                    out.entry(id).or_default().progress = Some((last_index, updated_at));
+                }
+            }
+        }
+
+        // 每个分支必须包一层 SELECT：SQLite 的复合查询只允许最外层写
+        // ORDER BY/LIMIT，直接拼 UNION ALL 会让整条语句准备失败，
+        // 多压缩包时所有卡片都拿不到预览条目。分块还能避开 SQLite
+        // 默认 500 个复合 SELECT 的上限（500 张卡再加精选卡就是 501）。
+        const PREVIEW_CHUNK: usize = 100;
+        for chunk in archives.chunks(PREVIEW_CHUNK) {
+            let mut preview_sql = Vec::with_capacity(chunk.len());
+            for (id, _) in chunk {
+                preview_sql.push(format!(
+                    "SELECT * FROM (
+                        SELECT archive_id, idx, name, size, is_image, width, height, mtime
+                        FROM archive_entries WHERE archive_id = {id} AND is_image = 1
+                        ORDER BY idx ASC LIMIT 8
+                     )"
+                ));
+            }
+            let Ok(mut stmt) = conn.prepare(&preview_sql.join(" UNION ALL ")) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    ArchiveEntryView {
+                        index: row.get(1)?,
+                        name: row.get(2)?,
+                        size: row.get(3)?,
+                        is_image: row.get::<_, i64>(4)? != 0,
+                        width: row.get(5)?,
+                        height: row.get(6)?,
+                        mtime: row.get(7)?,
+                    },
+                ))
+            }) else {
+                continue;
+            };
+            for (id, entry) in rows.flatten() {
+                out.entry(id).or_default().preview.push(entry);
+            }
+        }
+
+        let cover_pairs = archives
+            .iter()
+            .filter_map(|(id, cover)| cover.map(|idx| format!("({id}, {idx})")))
+            .collect::<Vec<_>>();
+        if !cover_pairs.is_empty() {
+            // 500 张卡片时 OR 写法会让 SQLite 对 archive_entries 全表逐行
+            // 评估 500 个条件；行值 IN 能直接走主键 (archive_id, idx)。
+            if let Ok(mut stmt) = conn.prepare(&format!(
+                "SELECT archive_id, width, height FROM archive_entries
+                 WHERE (archive_id, idx) IN ({}) AND is_image = 1",
+                cover_pairs.join(", ")
+            )) {
+                if let Ok(rows) = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)? as u32,
+                        row.get::<_, i64>(2)? as u32,
+                    ))
+                }) {
+                    for (id, width, height) in rows.flatten() {
+                        out.entry(id).or_default().cover_size = Some((width, height));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// 压缩包阅读页使用的后端分页。只返回图片条目，搜索和排序全部在 SQL 层
     /// 完成，避免前端只拿到当前页后无法做全包搜索。
     pub fn archive_entries_page(
@@ -1285,7 +1865,8 @@ impl Db {
         dir: Option<&str>,
         offset: i64,
         limit: i64,
-    ) -> (Vec<ArchiveEntryView>, i64) {
+        want_count: bool,
+    ) -> (Vec<ArchiveEntryView>, i64, bool) {
         let conn = self.read();
         let mut clauses = vec!["archive_id = ?1".to_string(), "is_image = 1".to_string()];
         let mut params: Vec<SqlValue> = vec![SqlValue::Integer(archive_id)];
@@ -1297,20 +1878,24 @@ impl Db {
             )));
         }
         let where_sql = clauses.join(" AND ");
-        let total: i64 = conn
-            .query_row(
+        let total: i64 = if want_count {
+            conn.query_row(
                 &format!("SELECT COUNT(*) FROM archive_entries WHERE {where_sql}"),
                 params_from_iter(params.clone()),
                 |row| row.get(0),
             )
-            .unwrap_or(0);
+            .unwrap_or(0)
+        } else {
+            -1
+        };
         let direction = if dir == Some("desc") { "DESC" } else { "ASC" };
         let order = match sort.unwrap_or("mtime") {
             "name" => format!("name COLLATE NOCASE {direction}, idx ASC"),
             "size" => format!("size {direction}, idx ASC"),
-            // 压缩包条目只有 ZIP 修改时间，这里只按 mtime 排序。
+            // 压缩包条目只有 ZIP 修改时间；sort_mtime 把 0 归一成 -1，
+            // 查询可以直接命中 (archive_id, is_image, sort_mtime, name, idx)。
             "mtime" | "taken_at" => format!(
-                "CASE WHEN mtime > 0 THEN mtime END {direction}, name COLLATE NOCASE ASC, idx ASC"
+                "sort_mtime {direction}, name COLLATE NOCASE ASC, idx ASC"
             ),
             _ => "name COLLATE NOCASE ASC, idx ASC".into(),
         };
@@ -1319,11 +1904,11 @@ impl Db {
              FROM archive_entries WHERE {where_sql} ORDER BY {order} LIMIT ? OFFSET ?"
         );
         let mut all = params;
-        all.push(SqlValue::Integer(limit.clamp(1, 500)));
+        all.push(SqlValue::Integer(limit.clamp(1, 500).saturating_add(1)));
         all.push(SqlValue::Integer(offset.max(0)));
         let mut stmt = match conn.prepare(&sql) {
             Ok(stmt) => stmt,
-            Err(_) => return (Vec::new(), total),
+            Err(_) => return (Vec::new(), total, false),
         };
         let rows = stmt.query_map(params_from_iter(all), |r| {
             Ok(ArchiveEntryView {
@@ -1336,10 +1921,146 @@ impl Db {
                 mtime: r.get(6)?,
             })
         });
-        match rows {
-            Ok(iter) => (iter.flatten().collect(), total),
-            Err(_) => (Vec::new(), total),
+        let mut entries = match rows {
+            Ok(iter) => iter.flatten().collect::<Vec<_>>(),
+            Err(_) => Vec::new(),
+        };
+        let has_more = entries.len() as i64 > limit.clamp(1, 500)
+            || (want_count && offset.max(0) + (entries.len() as i64) < total);
+        entries.truncate(limit.clamp(1, 500) as usize);
+        (entries, total, has_more)
+    }
+
+    /// 计算“上次阅读条目”在当前排序下的位置，避免详情接口返回整包条目。
+    /// 先取目标行的排序键，再数它前面有多少行；比窗口函数给整包条目
+    /// 编号更省内存，也不需要为每一行建临时 B-Tree。
+    pub fn archive_resume_position(
+        &self,
+        archive_id: i64,
+        target_idx: i64,
+        sort: Option<&str>,
+        dir: Option<&str>,
+    ) -> Option<i64> {
+        let descending = dir == Some("desc");
+        let op = if descending { ">" } else { "<" };
+        let conn = self.read();
+        let target = conn
+            .query_row(
+                "SELECT name, size, sort_mtime, idx
+                 FROM archive_entries
+                 WHERE archive_id = ?1 AND is_image = 1 AND idx = ?2",
+                params![archive_id, target_idx],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        let (target_name, target_size, target_sort_mtime, target_idx) = target;
+        let (sql, args): (String, Vec<SqlValue>) = match sort.unwrap_or("mtime") {
+            "name" => (
+                format!(
+                    "SELECT COUNT(*) FROM archive_entries b
+                     WHERE b.archive_id = ?1 AND b.is_image = 1
+                       AND (b.name COLLATE NOCASE {op} ?2
+                            OR (b.name COLLATE NOCASE = ?2 AND b.idx < ?3))"
+                ),
+                vec![
+                    SqlValue::Integer(archive_id),
+                    SqlValue::Text(target_name),
+                    SqlValue::Integer(target_idx),
+                ],
+            ),
+            "size" => (
+                format!(
+                    "SELECT COUNT(*) FROM archive_entries b
+                     WHERE b.archive_id = ?1 AND b.is_image = 1
+                       AND (b.size {op} ?2 OR (b.size = ?2 AND b.idx < ?3))"
+                ),
+                vec![
+                    SqlValue::Integer(archive_id),
+                    SqlValue::Integer(target_size),
+                    SqlValue::Integer(target_idx),
+                ],
+            ),
+            "mtime" | "taken_at" => (
+                format!(
+                    "SELECT COUNT(*) FROM archive_entries b
+                     WHERE b.archive_id = ?1 AND b.is_image = 1
+                       AND (b.sort_mtime {op} ?2
+                            OR (b.sort_mtime = ?2
+                                AND (b.name COLLATE NOCASE < ?3
+                                     OR (b.name COLLATE NOCASE = ?3 AND b.idx < ?4))))"
+                ),
+                vec![
+                    SqlValue::Integer(archive_id),
+                    SqlValue::Integer(target_sort_mtime),
+                    SqlValue::Text(target_name),
+                    SqlValue::Integer(target_idx),
+                ],
+            ),
+            _ => (
+                "SELECT COUNT(*) FROM archive_entries b
+                 WHERE b.archive_id = ?1 AND b.is_image = 1
+                   AND (b.name COLLATE NOCASE < ?2
+                        OR (b.name COLLATE NOCASE = ?2 AND b.idx < ?3))"
+                    .into(),
+                vec![
+                    SqlValue::Integer(archive_id),
+                    SqlValue::Text(target_name),
+                    SqlValue::Integer(target_idx),
+                ],
+            ),
+        };
+        conn.query_row(&sql, params_from_iter(args), |row| row.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// 压缩包阅读页只查当前页条目是否收藏，避免每次翻页加载整包收藏。
+    pub fn favorite_archive_entry_indices_subset(
+        &self,
+        archive_id: i64,
+        indices: &[i64],
+    ) -> Vec<i64> {
+        if indices.is_empty() {
+            return Vec::new();
         }
+        let keys = indices
+            .iter()
+            .map(|idx| format!("archive:{}:{}", archive_id, idx))
+            .collect::<Vec<_>>();
+        let placeholders = std::iter::repeat("?")
+            .take(keys.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let params: Vec<SqlValue> = keys
+            .iter()
+            .map(|key| SqlValue::Text(key.clone()))
+            .collect();
+        let conn = self.read();
+        let mut stmt = match conn.prepare(&format!(
+            "SELECT ci.item_key FROM collection_items ci
+             JOIN collections c ON c.id = ci.collection_id
+             WHERE c.kind = 'favorite' AND ci.item_key IN ({placeholders})"
+        )) {
+            Ok(stmt) => stmt,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params_from_iter(params), |row| row.get::<_, String>(0));
+        rows.map(|rows| {
+            rows.flatten()
+                .filter_map(|key| key.rsplit(':').next()?.parse::<i64>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
     }
 
     pub fn archive_entry(&self, archive_id: i64, idx: i64) -> Option<ArchiveEntryRow> {
@@ -1430,7 +2151,7 @@ impl Db {
     }
 
     pub fn archive_id_by_path(&self, path: &str) -> Option<i64> {
-        let conn = self.conn.lock().ok()?;
+        let conn = self.read();
         conn.query_row("SELECT id FROM archives WHERE path = ?1", [path], |r| r.get(0))
             .optional()
             .ok()
@@ -1446,26 +2167,25 @@ impl Db {
         Ok(())
     }
 
-    pub fn counts(&self) -> (i64, i64, i64) {
+    /// 首页/扫描摘要计数。三个媒体计数合并为一条覆盖索引聚合，
+    /// 避免每次 summary 都分别扫三遍 media。
+    pub fn counts(&self) -> (i64, i64, i64, i64) {
         let conn = self.read();
-        let photos: i64 = conn
+        let (photos, videos, live): (i64, i64, i64) = conn
             .query_row(
-                "SELECT COUNT(*) FROM media WHERE source='library' AND kind='image' AND is_live=0",
+                "SELECT
+                   COALESCE(SUM(CASE WHEN kind='image' AND is_live=0 THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN kind='video' THEN 1 ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN is_live=1 THEN 1 ELSE 0 END), 0)
+                 FROM media WHERE source='library' AND missing=0",
                 [],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .unwrap_or(0);
-        let videos: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM media WHERE source='library' AND kind='video'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+            .unwrap_or((0, 0, 0));
         let archives: i64 = conn
             .query_row("SELECT COUNT(*) FROM archives WHERE missing=0", [], |r| r.get(0))
             .unwrap_or(0);
-        (photos, videos, archives)
+        (photos, videos, live, archives)
     }
 
     pub fn favorite_count(&self) -> i64 {
@@ -1476,6 +2196,27 @@ impl Db {
                WHERE source='favorite' AND missing=0
                GROUP BY size, width, height, mtime
              )",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    /// 主图库「收藏筛选」视图的总数。
+    ///
+    /// 用通用写法时，SQLite 要对 media 每一行执行一次相关 EXISTS；
+    /// 12.5 万媒体实测约 119 ms。这里从收藏键反向 join 媒体（收藏通常只占
+    /// 全库几个百分点），只需几千次主键点查，且不再依赖行数增长。
+    pub fn favorite_library_count(&self) -> i64 {
+        let conn = self.read();
+        conn.query_row(
+            "SELECT COUNT(DISTINCT m.id)
+             FROM collection_items ci
+             JOIN collections c ON c.id = ci.collection_id
+             JOIN media m ON m.path = substr(ci.item_key, 7)
+             WHERE c.kind = 'favorite'
+               AND ci.item_key LIKE 'media:%'
+               AND m.source = 'library' AND m.missing = 0",
             [],
             |r| r.get(0),
         )
@@ -1510,4 +2251,138 @@ fn like_prefix(root: &str) -> String {
     out.push('\\');
     out.push('%');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArchiveEntryRow, Db};
+
+    #[test]
+    fn archive_card_extras_reads_preview_and_cover_for_multiple_archives() {
+        let base = std::env::temp_dir().join(format!(
+            "gallery-db-card-extras-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = Db::open(&base.join("gallery.db")).unwrap();
+        let mut specs = Vec::new();
+        for i in 1..=3i64 {
+            db.upsert_archive(
+                &format!(r"D:\bench\archive_{i}.zip"),
+                &format!("archive_{i}.zip"),
+                1000 + i,
+                1700000000 + i,
+                &format!("{i:064x}"),
+            )
+            .unwrap();
+            let entries = (0..10)
+                .map(|idx| ArchiveEntryRow {
+                    idx,
+                    name: format!("{idx:03}.jpg"),
+                    size: 100 + idx,
+                    crc: Some(0),
+                    is_image: true,
+                    width: 1920,
+                    height: 1080,
+                    mtime: 1700000000,
+                })
+                .collect::<Vec<_>>();
+            db.replace_archive_entries(i, &entries, 10, 10, Some(0))
+                .unwrap();
+            specs.push((i, Some(0)));
+        }
+
+        let extras = db.archive_card_extras(&specs);
+        for (id, _) in &specs {
+            let card = extras.get(id).expect("每张卡都要有批量结果");
+            assert_eq!(card.preview.len(), 8, "多压缩包 UNION 不能丢预览");
+            assert_eq!(card.preview[0].index, 0);
+            assert_eq!(card.cover_size, Some((1920, 1080)));
+        }
+
+        let archive = db.archive_by_id(1).unwrap();
+        assert_eq!(archive.cache_ready, -1);
+        assert_eq!(archive.cover_ready, 0);
+        db.set_archive_cache_ready(1, true).unwrap();
+        db.update_archive_card_flags(&[
+            (1, None, Some(true)),
+            (2, Some(true), Some(false)),
+        ]);
+        assert_eq!(db.archive_by_id(1).unwrap().cache_ready, 1);
+        assert_eq!(db.archive_by_id(1).unwrap().cover_ready, 1);
+        assert_eq!(db.archive_by_id(2).unwrap().cache_ready, 1);
+        db.clear_archive_card_flags();
+        assert_eq!(db.archive_by_id(2).unwrap().cover_ready, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn upsert_archive_returns_id_and_keeps_it_on_conflict() {
+        let base = std::env::temp_dir().join(format!(
+            "gallery-db-upsert-archive-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = Db::open(&base.join("gallery.db")).unwrap();
+
+        let first = db
+            .upsert_archive(r"D:\bench\a.zip", "a.zip", 10, 100, "fp1")
+            .unwrap();
+        let second = db
+            .upsert_archive(r"D:\bench\a.zip", "a.zip", 20, 200, "fp2")
+            .unwrap();
+        assert_eq!(first, second, "同一路径的冲突更新应返回原 id");
+
+        let archive = db.archive_by_id(first).unwrap();
+        assert_eq!(archive.size, 20);
+        assert_eq!(archive.fingerprint, "fp2");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn favorite_library_count_only_counts_existing_library_rows() {
+        let base = std::env::temp_dir().join(format!(
+            "gallery-db-fav-view-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = Db::open(&base.join("gallery.db")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for (path, source, missing) in [
+                (r"D:\lib\a.jpg", "library", 0),
+                (r"D:\lib\b.jpg", "library", 0),
+                (r"D:\lib\gone.jpg", "library", 1),
+                (r"D:\fav\a.jpg", "favorite", 0),
+            ] {
+                conn.execute(
+                    "INSERT INTO media(path, source, name, folder, kind, is_live, size, mtime,
+                        mtime_ns, created_at, width, height, duration, orientation, local_day,
+                        local_hour, thumb_key, missing)
+                     VALUES(?1, ?2, 'x.jpg', 'D:\\', 'image', 0, 1, 1700000000, 0,
+                        1700000000, 10, 10, 0, 0, '2024-01-01', 1, 'k', ?3)",
+                    rusqlite::params![path, source, missing],
+                )
+                .unwrap();
+            }
+        }
+        // 两条有效收藏、一条指向缺失记录、一条收藏副本自身的键。
+        for key in [
+            r"media:D:\lib\a.jpg",
+            r"media:D:\lib\b.jpg",
+            r"media:D:\lib\gone.jpg",
+            r"media:D:\fav\a.jpg",
+        ] {
+            db.set_favorite(key, true).unwrap();
+        }
+        // 重复收藏不应让总数翻倍。
+        db.set_favorite(r"media:D:\lib\a.jpg", true).unwrap();
+        assert_eq!(db.favorite_library_count(), 2);
+        db.set_favorite(r"media:D:\lib\a.jpg", false).unwrap();
+        assert_eq!(db.favorite_library_count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

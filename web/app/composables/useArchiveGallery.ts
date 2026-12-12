@@ -59,7 +59,9 @@ export interface ArchiveCacheStatus {
 
 export interface ArchiveDetail extends ArchiveItem {
   cover: string | null
-  entries: ArchiveEntry[]
+  entries?: ArchiveEntry[]
+  /** 上次阅读条目在当前排序下的位置，由后端计算，避免返回整包条目。 */
+  resume_position?: number | null
   cache: ArchiveCacheInfo | null
   cache_progress?: ArchiveProgress | null
   cache_error?: string | null

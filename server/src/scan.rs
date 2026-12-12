@@ -184,29 +184,70 @@ pub fn purge_scope_changes(
     old_cfg: &Config,
     new_cfg: &Config,
 ) -> (usize, usize) {
-    let mut media_removed = 0usize;
-    for (id, path, _, _, thumb_key, source, missing) in state.db.all_media_paths() {
-        // 收藏目录独立管理；missing 记录是旧库导入时明确保留的条目。
-        if source == "favorite" || missing != 0 {
-            continue;
+    // 大多数“保存设置”只改了缩略图、主题、密码等，扫描范围完全没变。
+    // 先比较范围签名，避免为了确认“无需清理”而把所有媒体/压缩包路径读一遍。
+    let scope_unchanged = old_cfg.scan_roots == new_cfg.scan_roots
+        && old_cfg.scan_root_options == new_cfg.scan_root_options
+        && old_cfg.scan_photos == new_cfg.scan_photos
+        && old_cfg.scan_archives == new_cfg.scan_archives;
+    if scope_unchanged {
+        return (0, 0);
+    }
+
+    // 只收集待删除的 id 与缓存 key，按页读取，避免把全库行一次性装进内存。
+    let mut media_to_delete: Vec<(i64, String)> = Vec::new();
+    let mut after_id = 0i64;
+    loop {
+        let rows = state.db.media_paths_page(after_id, 1000);
+        if rows.is_empty() {
+            break;
         }
-        let p = Path::new(&path);
-        let old_scope = old_cfg.scan_option_for_scope(p);
-        let new_scope = new_cfg.scan_option_for_scope(p);
-        if old_scope.is_none() && new_scope.is_none() {
-            continue;
-        }
-        let still_allowed = new_scope.as_ref().is_some_and(|option| option.photos);
-        if still_allowed {
-            continue;
-        }
-        if state.db.delete_media(id).is_ok() {
-            crate::thumbs::drop_cache_for_key(state, &thumb_key);
-            media_removed += 1;
+        for (id, path, _, _, thumb_key, source, missing) in rows {
+            after_id = id;
+            // 收藏目录独立管理；missing 记录是旧库导入时明确保留的条目。
+            if source == "favorite" || missing != 0 {
+                continue;
+            }
+            let p = Path::new(&path);
+            let old_scope = old_cfg.scan_option_for_scope(p);
+            let new_scope = new_cfg.scan_option_for_scope(p);
+            if old_scope.is_none() && new_scope.is_none() {
+                continue;
+            }
+            let still_allowed = new_scope.as_ref().is_some_and(|option| option.photos);
+            if still_allowed {
+                continue;
+            }
+            media_to_delete.push((id, thumb_key));
         }
     }
 
-    let mut archives_removed = 0usize;
+    let mut media_removed = 0usize;
+    for chunk in media_to_delete.chunks(500) {
+        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+        match state.db.delete_media_batch(&ids) {
+            Ok(()) => media_removed += chunk.len(),
+            Err(_) => {
+                // 批量失败时退回逐条删除，尽量保留已成功的部分。
+                for id in &ids {
+                    if state.db.delete_media(*id).is_ok() {
+                        media_removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    // 只有全部删除成功才清缓存；部分失败时宁可留下孤儿缩略图，
+    // 也不要让仍存在的索引指向已被删掉的缓存。
+    if media_removed == media_to_delete.len() && media_removed > 0 {
+        let keys: HashSet<String> = media_to_delete
+            .into_iter()
+            .filter_map(|(_, key)| (!key.is_empty()).then_some(key))
+            .collect();
+        crate::thumbs::drop_cache_for_keys(state, &keys);
+    }
+
+    let mut archive_ids: Vec<i64> = Vec::new();
     for (id, path, _) in state.db.all_archive_paths() {
         let p = Path::new(&path);
         let old_scope = old_cfg.scan_option_for_scope(p);
@@ -221,8 +262,20 @@ pub fn purge_scope_changes(
         if let Some(archive) = state.db.archive_by_id(id) {
             let _ = crate::archive_cache::drop_archive_cache(state, &archive);
         }
-        if state.db.delete_archive(id).is_ok() {
-            archives_removed += 1;
+        archive_ids.push(id);
+    }
+
+    let mut archives_removed = 0usize;
+    for chunk in archive_ids.chunks(500) {
+        match state.db.delete_archive_batch(chunk) {
+            Ok(()) => archives_removed += chunk.len(),
+            Err(_) => {
+                for id in chunk {
+                    if state.db.delete_archive(*id).is_ok() {
+                        archives_removed += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -333,8 +386,7 @@ fn ensure_scan_archive_cover(
                 return;
             }
         }
-    }
-    let idx = archive.cover_entry.or_else(|| {
+    }    let idx = archive.cover_entry.or_else(|| {
         if archive.entry_count >= 0 && archive.image_count > 0 {
             state
                 .db
@@ -349,19 +401,25 @@ fn ensure_scan_archive_cover(
     let Some(idx) = idx else {
         return;
     };
-    if let Err(err) = crate::thumbs::ensure_archive_cover_with_context(
+    match crate::thumbs::ensure_archive_cover_with_context(
         ctx,
         &util::path_string(path),
         &archive.fingerprint,
         idx,
     ) {
-        state.set_scan_status(|s| {
-            s.errors += 1;
-            append_scan_warning(
-                s,
-                format!("压缩包封面生成失败 {}：{}", archive.name, err),
-            );
-        });
+        Ok(_) => {
+            let _ = state.db.set_archive_cover_ready(archive_id, true);
+        }
+        Err(err) => {
+            let _ = state.db.set_archive_cover_ready(archive_id, false);
+            state.set_scan_status(|s| {
+                s.errors += 1;
+                append_scan_warning(
+                    s,
+                    format!("压缩包封面生成失败 {}：{}", archive.name, err),
+                );
+            });
+        }
     }
 }
 
@@ -471,6 +529,7 @@ fn scan_queue_worker(state: AppState) {
             s.thumb_done = 0;
             s.thumb_errors = 0;
             s.thumb_skipped = false;
+            s.thumb_lazy = false;
             s.warning.clear();
             s.current.clear();
             s.message = format!("正在收集文件…（{}）", scope);
@@ -1017,15 +1076,21 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     let videos = files.iter().filter(|(_, kind)| *kind == "video").count();
     let image_total = images + favorite_files.iter().filter(|(_, kind)| *kind == "image").count();
     let video_total = videos + favorite_files.iter().filter(|(_, kind)| *kind == "video").count();
+    // 预生成缩略图默认关闭：首扫只建立索引，文件立刻可浏览；缩略图在网格/
+    // 时间线请求时按需生成。低配机上这一项能把首扫耗时压掉一个量级，
+    // 代价是首次浏览某批照片时逐张生成。需要“扫完即流畅”的用户可在设置里打开。
+    let prewarm_thumbs = cfg.scan_prewarm_thumbs;
     // 原图浏览模式只跳过图片缩略图；视频封面是视频卡片正常浏览所必需的，
-    // 仍然在扫描阶段生成或校验。
-    let thumb_image_total = if cfg.gallery_image_mode == "original" {
+    // 开启预生成时仍然在扫描阶段生成或校验。
+    let thumb_image_total = if !prewarm_thumbs || cfg.gallery_image_mode == "original" {
         0
     } else {
         image_total
     };
-    let thumb_total = thumb_image_total + video_total;
+    let thumb_video_total = if prewarm_thumbs { video_total } else { 0 };
+    let thumb_total = thumb_image_total + thumb_video_total;
     let thumb_skipped = cfg.gallery_image_mode == "original" && image_total > 0;
+    let thumb_lazy = !prewarm_thumbs && (image_total > 0 || video_total > 0);
     state.set_scan_status(|s| {
         s.phase = "process".into();
         s.total = total;
@@ -1038,7 +1103,10 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         s.thumb_done = 0;
         s.thumb_errors = 0;
         s.thumb_skipped = thumb_skipped;
-        s.message = if thumb_skipped {
+        s.thumb_lazy = thumb_lazy;
+        s.message = if thumb_lazy {
+            format!("只建索引，缩略图在浏览时按需生成；待处理 {} 个文件", total)
+        } else if thumb_skipped {
             if video_total > 0 {
                 format!(
                     "原图浏览模式：跳过图片缩略图，仍生成 {} 个视频封面",
@@ -1099,13 +1167,17 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     // 顺序模式（默认 1）与旧版本行为一致；多线程时每个文件独立完成
     // 索引和缩略图校验，不会改变单个文件的处理顺序语义。
     let mut jobs: Vec<MediaJob> = Vec::with_capacity(files.len() + favorite_files.len());
+    // 关闭预生成时，扫描阶段完全不做解码，只写索引。
+    let want_thumb = |kind: &str| {
+        prewarm_thumbs && (kind == "video" || cfg.gallery_image_mode != "original")
+    };
     for (path, kind) in &files {
         seen_media.insert(util::path_string(path));
         jobs.push(MediaJob {
             path: path.clone(),
             kind,
             source: "library",
-            thumb: *kind == "video" || cfg.gallery_image_mode != "original",
+            thumb: want_thumb(kind),
         });
     }
     for (path, kind) in &favorite_files {
@@ -1114,7 +1186,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             path: path.clone(),
             kind,
             source: "favorite",
-            thumb: *kind == "video" || cfg.gallery_image_mode != "original",
+            thumb: want_thumb(kind),
         });
     }
 
@@ -1166,23 +1238,19 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             .archive_id_by_path(&path_str)
             .and_then(|id| state.db.archive_by_id(id));
 
-        if let Err(err) = state
+        let archive_id = match state
             .db
             .upsert_archive(&path_str, &name, size, mtime, &fingerprint)
         {
-            state.set_scan_status(|s| {
-                s.errors += 1;
-                s.done += 1;
-                s.message = format!("压缩包记录失败 {}：{}", name, err);
-            });
-            continue;
-        }
-        let Some(archive_id) = state.db.archive_id_by_path(&path_str) else {
-            state.set_scan_status(|s| {
-                s.errors += 1;
-                s.done += 1;
-            });
-            continue;
+            Ok(id) => id,
+            Err(err) => {
+                state.set_scan_status(|s| {
+                    s.errors += 1;
+                    s.done += 1;
+                    s.message = format!("压缩包记录失败 {}：{}", name, err);
+                });
+                continue;
+            }
         };
 
         if changed {
@@ -1230,35 +1298,44 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         s.phase = "cleanup".into();
         s.message = "正在清理本次未扫描到的失效索引…".into();
     });
-    let media_rows = match &requested_prefix {
-        Some(prefix) => state.db.media_paths_under(prefix),
-        None => state.db.all_media_paths(),
-    };
-    for (id, path, _, _, thumb_key, source, missing) in media_rows {
-        if is_cancelled(state) {
-            return Ok(finish_cancelled_scan(state, scan_started));
-        }
-        if seen_media.contains(&path) {
-            continue;
-        }
-        // missing=1 是旧库导入时用户明确选择保留的记录。即使原图暂时不在，
-        // 也不能在整库扫描时把它和对应缩略图一起清掉；以后原图恢复后还能继续用。
-        if missing != 0 {
-            continue;
-        }
-        let p = Path::new(&path);
-        let in_favorite = favorite_scan_root
-            .as_ref()
-            .is_some_and(|root| is_same_or_child(p, root));
-        let in_scope = if source == "favorite" {
-            in_favorite
-        } else {
-            cleanup_roots.iter().any(|r| p.starts_with(r)) || in_favorite
+    // 按 id 分页读取待核对记录，避免把全库路径一次性装进 Vec；内存占用
+    // 只与页大小（1000）相关，与图库规模无关。
+    let mut after_id = 0i64;
+    loop {
+        let rows = match &requested_prefix {
+            Some(prefix) => state.db.media_paths_under_page(prefix, after_id, 1000),
+            None => state.db.media_paths_page(after_id, 1000),
         };
-        if in_scope || (requested.is_none() && !p.exists()) {
-            let _ = state.db.delete_media(id);
-            crate::thumbs::drop_cache_for_key(state, &thumb_key);
-            state.set_scan_status(|s| s.removed += 1);
+        if rows.is_empty() {
+            break;
+        }
+        for (id, path, _, _, thumb_key, source, missing) in rows {
+            after_id = id;
+            if is_cancelled(state) {
+                return Ok(finish_cancelled_scan(state, scan_started));
+            }
+            if seen_media.contains(&path) {
+                continue;
+            }
+            // missing=1 是旧库导入时用户明确选择保留的记录。即使原图暂时不在，
+            // 也不能在整库扫描时把它和对应缩略图一起清掉；以后原图恢复后还能继续用。
+            if missing != 0 {
+                continue;
+            }
+            let p = Path::new(&path);
+            let in_favorite = favorite_scan_root
+                .as_ref()
+                .is_some_and(|root| is_same_or_child(p, root));
+            let in_scope = if source == "favorite" {
+                in_favorite
+            } else {
+                cleanup_roots.iter().any(|r| p.starts_with(r)) || in_favorite
+            };
+            if in_scope || (requested.is_none() && !p.exists()) {
+                let _ = state.db.delete_media(id);
+                crate::thumbs::drop_cache_for_key(state, &thumb_key);
+                state.set_scan_status(|s| s.removed += 1);
+            }
         }
     }
     let archive_rows = match &requested_prefix {
@@ -1293,12 +1370,22 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     let _ = state.db.set_meta("cache_measured_at", "");
     state.refresh_scan_counts();
     let cleanup_ms = cleanup_started.elapsed().as_millis() as u64;
-    let (thumb_total, thumb_done, thumb_errors, thumb_skipped) = state
+    let (thumb_total, thumb_done, thumb_errors, thumb_skipped, thumb_lazy) = state
         .scan
         .lock()
-        .map(|s| (s.thumb_total, s.thumb_done, s.thumb_errors, s.thumb_skipped))
-        .unwrap_or((0, 0, 0, false));
-    let thumb_note = if thumb_skipped {
+        .map(|s| {
+            (
+                s.thumb_total,
+                s.thumb_done,
+                s.thumb_errors,
+                s.thumb_skipped,
+                s.thumb_lazy,
+            )
+        })
+        .unwrap_or((0, 0, 0, false, false));
+    let thumb_note = if thumb_lazy {
+        "；缩略图未预生成，浏览时按需生成".to_string()
+    } else if thumb_skipped {
         if thumb_total > 0 {
             format!(
                 "；原图模式跳过图片缩略图，视频封面 {}/{}（失败 {}）",
@@ -1467,13 +1554,17 @@ pub(crate) fn index_zip(state: &AppState, archive_id: i64, path: &Path) -> anyho
         .replace_archive_entries(archive_id, &entries, entry_count, image_count, cover_entry)?;
     if let Some(idx) = cover_entry {
         if let Some(archive) = state.db.archive_by_id(archive_id) {
-            let _ = crate::thumbs::ensure_archive_cover(
+            let ready = crate::thumbs::ensure_archive_cover(
                 state,
                 &archive.path,
                 &archive.fingerprint,
                 idx,
-            );
+            )
+            .is_ok();
+            let _ = state.db.set_archive_cover_ready(archive_id, ready);
         }
+    } else {
+        let _ = state.db.set_archive_cover_ready(archive_id, false);
     }
     Ok(())
 }

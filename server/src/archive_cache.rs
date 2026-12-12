@@ -7,6 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 const READY_MARKER: &str = ".ready";
+/// 解压完成后记录文件数与字节数，之后轮询缓存状态只读这两个数字，
+/// 不再对缓存目录做 WalkDir + 逐文件 metadata。
+const STATS_MARKER: &str = ".stats";
 /// 缓存内页文件名的格式版本。改动命名规则时必须改这里，否则旧缓存会被
 /// 误判为完整缓存，读取时找不到新路径，只能反复回退到 ZIP 内读取。
 const CACHE_FORMAT: &[u8] = b"v2-index-original-name";
@@ -68,10 +71,11 @@ fn fingerprint_suffix(fingerprint: &str) -> String {
 }
 
 pub fn cache_dir(state: &AppState, archive: &ArchiveFull) -> PathBuf {
-    state
-        .config()
-        .zip_cache_root(&state.base)
-        .join(cache_dir_name(&archive.name, &archive.fingerprint))
+    cache_dir_at(&state.config().zip_cache_root(&state.base), archive)
+}
+
+pub fn cache_dir_at(root: &Path, archive: &ArchiveFull) -> PathBuf {
+    root.join(cache_dir_name(&archive.name, &archive.fingerprint))
 }
 
 /// 缓存文件名使用「7 位条目索引 + 下划线 + 安全后的原始文件名」。
@@ -88,6 +92,20 @@ pub fn is_ready(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn read_stats(dir: &Path) -> Option<(usize, u64)> {
+    let text = fs::read_to_string(dir.join(STATS_MARKER)).ok()?;
+    let mut lines = text.lines();
+    let files = lines.next()?.trim().parse::<usize>().ok()?;
+    let bytes = lines.next()?.trim().parse::<u64>().ok()?;
+    Some((files, bytes))
+}
+
+fn write_stats(dir: &Path, files: usize, bytes: u64) -> std::io::Result<()> {
+    let tmp = dir.join(format!(".stats.{}.tmp", std::process::id()));
+    fs::write(&tmp, format!("{files}\n{bytes}\n"))?;
+    fs::rename(tmp, dir.join(STATS_MARKER))
+}
+
 fn info(path: PathBuf) -> ArchiveCacheInfo {
     let ready = is_ready(&path);
     let mut files = 0usize;
@@ -97,7 +115,7 @@ fn info(path: PathBuf) -> ArchiveCacheInfo {
             if !entry.file_type().is_file() {
                 continue;
             }
-            if entry.file_name() == READY_MARKER {
+            if entry.file_name() == READY_MARKER || entry.file_name() == STATS_MARKER {
                 continue;
             }
             if let Ok(meta) = entry.metadata() {
@@ -115,19 +133,49 @@ fn info(path: PathBuf) -> ArchiveCacheInfo {
 }
 
 pub fn cache_info(state: &AppState, archive: &ArchiveFull) -> ArchiveCacheInfo {
-    info(cache_dir(state, archive))
+    let dir = cache_dir(state, archive);
+    if is_ready(&dir) {
+        if let Some((files, bytes)) = read_stats(&dir) {
+            return ArchiveCacheInfo {
+                ready: true,
+                path: dir,
+                files,
+                bytes,
+            };
+        }
+        // 旧版本缓存没有 stats 文件：只在第一次读取时补算一次，之后轮询
+        // 都读数字，避免设置页/解压进度轮询反复遍历整个缓存目录。
+        let calculated = info(dir);
+        if calculated.ready {
+            let _ = write_stats(&calculated.path, calculated.files, calculated.bytes);
+        }
+        return calculated;
+    }
+    // 解压中的缓存只返回内存进度，不碰磁盘目录。
+    let progress = state.archive_progress_for(archive.id);
+    ArchiveCacheInfo {
+        ready: false,
+        path: dir,
+        files: progress.as_ref().map(|p| p.done).unwrap_or(0),
+        bytes: progress.as_ref().map(|p| p.bytes_done).unwrap_or(0),
+    }
 }
 
 /// 只检查 ready 标记，不扫描目录、不创建缓存。用于书架列表展示缓存状态。
 pub fn is_cached(state: &AppState, archive: &ArchiveFull) -> bool {
-    is_ready(&cache_dir(state, archive))
+    is_cached_at(&state.config().zip_cache_root(&state.base), archive)
+}
+
+pub fn is_cached_at(zip_root: &Path, archive: &ArchiveFull) -> bool {
+    is_ready(&cache_dir_at(zip_root, archive))
 }
 
 pub fn ensure_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<ArchiveCacheInfo> {
     let dir = cache_dir(state, archive);
     if is_ready(&dir) {
+        let _ = state.db.set_archive_cache_ready(archive.id, true);
         state.finish_archive_progress(archive.id, None);
-        return Ok(info(dir));
+        return Ok(cache_info(state, archive));
     }
 
     let entries = state.db.archive_entries(archive.id, true);
@@ -138,8 +186,10 @@ pub fn ensure_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<A
     state.begin_archive_progress(archive.id, entries.len(), bytes_total);
     let result = extract_archive(state, archive, &dir);
     if let Err(err) = &result {
+        let _ = state.db.set_archive_cache_ready(archive.id, false);
         state.finish_archive_progress(archive.id, Some(err.to_string()));
     } else {
+        let _ = state.db.set_archive_cache_ready(archive.id, true);
         state.finish_archive_progress(archive.id, None);
     }
     result
@@ -149,6 +199,7 @@ pub fn ensure_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<A
 /// 同时解压会拖慢磁盘和预览；这里保证同一时刻只有一个任务执行。
 pub fn enqueue_archive_cache(state: &AppState, archive: &ArchiveFull) -> bool {
     if is_cached(state, archive) {
+        let _ = state.db.set_archive_cache_ready(archive.id, true);
         state.finish_archive_progress(archive.id, None);
         return false;
     }
@@ -327,6 +378,7 @@ fn extract_archive(
             }
             let meta = zip
                 .entry(entry.index)
+                .cloned()
                 .ok_or_else(|| anyhow!("压缩包条目不存在: {}", entry.name))?;
             if meta.is_dir {
                 done += 1;
@@ -341,7 +393,7 @@ fn extract_archive(
             let tmp = dest.with_extension(format!("{}.part", std::process::id()));
             let _ = fs::remove_file(&tmp);
             let result = (|| -> Result<()> {
-                zip.extract_entry_to_file(entry.index, &tmp, MAX_ENTRY_BYTES)?;
+                zip.extract_entry_meta_to_file(&meta, &tmp, MAX_ENTRY_BYTES)?;
                 if dest.exists() {
                     fs::remove_file(&dest)?;
                 }
@@ -369,11 +421,15 @@ fn extract_archive(
     }
     fs::rename(&tmp, &marker)
         .with_context(|| format!("完成压缩包缓存标记失败: {}", marker.display()))?;
-    Ok(info(dir.to_path_buf()))
+    let info = info(dir.to_path_buf());
+    let _ = write_stats(dir, info.files, info.bytes);
+    Ok(info)
 }
 
 /// 删除当前压缩包的解压缓存；旧的封面/内页缩略图缓存也会一起清理。
 pub fn drop_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<u64> {
+    let _ = state.db.set_archive_cache_ready(archive.id, false);
+    let _ = state.db.set_archive_cover_ready(archive.id, false);
     let dir = cache_dir(state, archive);
     let bytes = dir_size_bytes(&dir);
     if dir.exists() {

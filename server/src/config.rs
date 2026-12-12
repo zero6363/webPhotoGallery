@@ -47,6 +47,11 @@ pub struct Config {
     pub detail_show_original: bool,
     #[serde(default = "default_scan_threads")]
     pub scan_threads: u32,
+    /// 扫描时是否预生成缩略图/视频封面。
+    /// 关闭（默认）时扫描只建索引，文件立即可浏览，缩略图在网格/时间线
+    /// 请求时按需生成；低配机首扫能省掉绝大部分 CPU 与随机读。
+    #[serde(default)]
+    pub scan_prewarm_thumbs: bool,
     pub page_size: u32,
     #[serde(default = "default_sort_key")]
     pub sort_key: String,
@@ -137,6 +142,8 @@ fn default_slideshow_animation() -> String {
 }
 
 fn default_scan_threads() -> u32 {
+    // 默认单线程：低配机/机械盘上并行探测与缩略图反而会加剧随机读。
+    // 需要更快的机器可在设置页调到 2-16。
     1
 }
 
@@ -161,6 +168,7 @@ impl Default for Config {
             thumb_quality: 85,
             detail_show_original: true,
             scan_threads: default_scan_threads(),
+            scan_prewarm_thumbs: false,
             page_size: 60,
             sort_key: default_sort_key(),
             sort_dir: default_sort_dir(),

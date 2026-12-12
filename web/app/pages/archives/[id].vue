@@ -208,7 +208,7 @@ function startCachePoll(delay = 400) {
 function primeCacheProgress(detail: ArchiveDetail) {
   cacheProgress.value = detail.cache_progress || null
   cacheStatusError.value = detail.cache_error || ''
-  const hasImages = detail.entries.some((entry) => entry.is_image)
+  const hasImages = Number(detail.image_count || 0) > 0
   if (detail.cache?.ready) {
     stopCachePoll()
     return
@@ -265,24 +265,6 @@ async function deleteArchive() {
   }
 }
 
-function sortEntriesForResume(list: ArchiveEntry[]) {
-  const direction = readerDir.value === 'asc' ? 1 : -1
-  return [...list]
-    .filter((entry) => entry.is_image)
-    .sort((a, b) => {
-      let result = 0
-      if (readerSort.value === 'name') {
-        result = a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' })
-      } else if (readerSort.value === 'size') {
-        result = a.size - b.size
-      } else {
-        result = a.mtime - b.mtime
-      }
-      if (result === 0) result = a.index - b.index
-      return result * direction
-    })
-}
-
 async function load() {
   loading.value = true
   error.value = ''
@@ -290,21 +272,18 @@ async function load() {
   resumeAt.value = null
   stopCachePoll()
   try {
-    const data = await api<ArchiveDetail>(`/api/archives/${route.params.id}`)
-    data.entries.sort((a, b) => a.index - b.index)
+    const data = await api<ArchiveDetail>(`/api/archives/${route.params.id}`, {
+      query: {
+        sort: readerSort.value,
+        dir: readerDir.value
+      }
+    })
     archive.value = data
     primeCacheProgress(data)
     await reloadReader()
     const last = data.progress?.last_index
-    if (typeof last === 'number' && data.entries.length) {
-      const ordered = sortEntriesForResume(data.entries)
-      let position = ordered.findIndex((entry) => entry.index === last)
-      if (position < 0) {
-        position = ordered.findIndex((entry) => entry.index >= last)
-      }
-      if (position >= 0) {
-        resumeAt.value = position
-      }
+    if (typeof last === 'number' && typeof data.resume_position === 'number') {
+      resumeAt.value = Math.max(0, data.resume_position)
     }
   } catch (e: any) {
     error.value =
@@ -417,7 +396,8 @@ async function fetchViewerPage(offset: number, limit: number) {
           sort: readerSort.value,
           dir: readerDir.value,
           offset,
-          limit
+          limit,
+          count: offset === 0 ? 1 : 0
         }
       }
     )
