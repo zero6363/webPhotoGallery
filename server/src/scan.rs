@@ -1076,12 +1076,11 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     let videos = files.iter().filter(|(_, kind)| *kind == "video").count();
     let image_total = images + favorite_files.iter().filter(|(_, kind)| *kind == "image").count();
     let video_total = videos + favorite_files.iter().filter(|(_, kind)| *kind == "video").count();
-    // 预生成缩略图默认关闭：首扫只建立索引，文件立刻可浏览；缩略图在网格/
-    // 时间线请求时按需生成。低配机上这一项能把首扫耗时压掉一个量级，
-    // 代价是首次浏览某批照片时逐张生成。需要“扫完即流畅”的用户可在设置里打开。
+    // 缩略图默认在扫描期后台生成（扫描可以慢慢跑），浏览期只读缓存、
+    // 缺图回退原图，优先保障浏览速度。只有“缩略图”图片加载模式才生成
+    // 图片缩略图；“原图”模式跳过。视频封面是视频卡片正常显示所必需的，
+    // 只要开启预生成仍会在扫描阶段生成或校验。
     let prewarm_thumbs = cfg.scan_prewarm_thumbs;
-    // 原图浏览模式只跳过图片缩略图；视频封面是视频卡片正常浏览所必需的，
-    // 开启预生成时仍然在扫描阶段生成或校验。
     let thumb_image_total = if !prewarm_thumbs || cfg.gallery_image_mode == "original" {
         0
     } else {
@@ -1105,7 +1104,10 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         s.thumb_skipped = thumb_skipped;
         s.thumb_lazy = thumb_lazy;
         s.message = if thumb_lazy {
-            format!("只建索引，缩略图在浏览时按需生成；待处理 {} 个文件", total)
+            format!(
+                "只建索引，未命中缩略图将在浏览时回退原图；待处理 {} 个文件",
+                total
+            )
         } else if thumb_skipped {
             if video_total > 0 {
                 format!(
@@ -1384,7 +1386,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         })
         .unwrap_or((0, 0, 0, false, false));
     let thumb_note = if thumb_lazy {
-        "；缩略图未预生成，浏览时按需生成".to_string()
+        "；缩略图未预生成，浏览时未命中将回退原图".to_string()
     } else if thumb_skipped {
         if thumb_total > 0 {
             format!(

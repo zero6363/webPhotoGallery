@@ -835,7 +835,7 @@ const form = reactive({
   thumb_quality: 85,
   detail_show_original: true,
   scan_threads: 1,
-  scan_prewarm_thumbs: false,
+  scan_prewarm_thumbs: true,
   thumb_cache_dir: 'cache/thumbs',
   zip_cache_dir: 'cache/archives',
   trash_dir: 'trash',
@@ -2220,8 +2220,8 @@ onBeforeUnmount(() => {
                   <ToggleSwitch v-model="form.scan_prewarm_thumbs" label="扫描时预生成缩略图" />
                 </div>
                 <small>
-                  关闭（默认）：扫描只建立索引，文件扫完即可浏览，缩略图和视频封面在滚动时按需生成，低配机首扫快很多。
-                  开启：扫描期间一次性生成全部缩略图，扫完浏览最流畅，但首扫耗时长、CPU 与磁盘占用高。
+                  开启（默认）：优先保障浏览速度。扫描时后台慢慢生成缩略图与视频封面，浏览时只读缓存、不现算；若缓存缺失则回退原图。
+                  仅当图片加载模式为“缩略图”时生成图片缩略图；“原图”模式会跳过。关闭后扫描更快，但浏览时大量图片会回退原图、加载更慢。
                 </small>
               </label>
             </div>

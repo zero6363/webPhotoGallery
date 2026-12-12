@@ -2619,18 +2619,18 @@ async fn media_thumb(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
     Query(q): Query<ThumbQuery>,
-    headers: HeaderMap,
+    req: Request,
 ) -> Response {
     let width = q.w.map(|value| value.clamp(64, 2048));
-    serve_thumb(state, id, false, width, headers).await
+    serve_thumb(state, id, false, width, req).await
 }
 
 async fn media_preview(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
-    headers: HeaderMap,
+    req: Request,
 ) -> Response {
-    serve_thumb(state, id, true, None, headers).await
+    serve_thumb(state, id, true, None, req).await
 }
 
 fn etag_matches(headers: &HeaderMap, etag: &str) -> bool {
@@ -2691,22 +2691,33 @@ async fn serve_thumb(
     id: i64,
     preview: bool,
     width: Option<u32>,
-    headers: HeaderMap,
+    req: Request,
 ) -> Response {
     let Some(item) = state.db.media_by_id(id) else {
         return (StatusCode::NOT_FOUND, "媒体不存在").into_response();
     };
     let base_kind = if preview { "preview" } else { "grid" };
-    // URL 参数可能被手改或来自旧前端；限制在合理范围，避免用超大尺寸
-    // 触发原图解码和磁盘写入。
+    // URL 参数可能被手改或来自旧前端；限制在合理范围，避免用超大尺寸命中错误缓存。
     let width = width.map(|value| value.clamp(64, 4096));
+    let cfg = state.config();
+
+    // 浏览期只读扫描期生成的缓存：命中即返回，未命中直接回退原图。
+    // 这里刻意不调用 ensure_thumb —— 缩略图只允许在扫描阶段后台生成，
+    // 避免滚动时解码原图阻塞请求、拖慢浏览。
+    // 扫描期生成的是基础档（无宽度）；前端 srcset 会请求 320/640/1024，
+    // 精确档缺失时退到基础档缩略图（仍远小于原图），避免浏览退化成加载原图。
+    let path = thumbs::cached_thumb_path(&cfg, &state.base, &item, base_kind, width)
+        .or_else(|| thumbs::cached_thumb_path(&cfg, &state.base, &item, base_kind, None));
+    let Some(path) = path else {
+        return serve_original_for_thumb(&state, &item, req).await;
+    };
+
     let kind = match width {
         Some(value) => format!("{base_kind}-{value}"),
         None => base_kind.to_string(),
     };
     // 缓存键只包含源文件信息；渲染参数必须单独进入 ETag，否则改了缩略图
     // 宽度/预览宽度/JPEG 质量后，浏览器会继续用旧 ETag 命中旧图。
-    let cfg = state.config();
     let render_spec = thumbs::render_spec(&cfg);
     let etag = format!("\"{}-{}-{}\"", item.thumb_key, kind, render_spec);
     // 前端 URL 已带 thumb_key + render_spec；内容变化一定会换 URL，
@@ -2714,7 +2725,7 @@ async fn serve_thumb(
     let cache_control = HeaderValue::from_static("private, max-age=31536000, immutable");
     let etag_value = HeaderValue::from_str(&etag).ok();
 
-    if etag_matches(&headers, &etag) {
+    if etag_matches(req.headers(), &etag) {
         let mut response = Response::new(Body::empty());
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         response
@@ -2726,35 +2737,6 @@ async fn serve_thumb(
         return response;
     }
 
-    // 缓存命中时无需占用缩略图生成许可；只有真正要解码/写文件才排队。
-    let path = if let Some(path) = thumbs::cached_thumb_path(&cfg, &state.base, &item, base_kind, width)
-    {
-        path
-    } else {
-        let st = state.clone();
-        let mut item2 = item.clone();
-        item2.path = util::path_string(&resolve_media_path(&state, &item.path));
-        // 缩略图生成是 CPU + 磁盘密集操作；限制同时在跑的数量，避免首屏
-        // 几十张图一起解码把机械盘打到持续随机读。
-        let _permit = match state.thumb_gate.acquire().await {
-            Ok(permit) => permit,
-            Err(_) => {
-                return (StatusCode::SERVICE_UNAVAILABLE, "缩略图队列不可用").into_response();
-            }
-        };
-        let result =
-            tokio::task::spawn_blocking(move || thumbs::ensure_thumb(&st, &item2, base_kind, width))
-                .await;
-        match result {
-            Ok(Ok(path)) => path,
-            Ok(Err(err)) => {
-                return (StatusCode::NOT_FOUND, err.to_string()).into_response();
-            }
-            Err(err) => {
-                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
-            }
-        }
-    };
     match tokio::fs::read(&path).await {
         Ok(bytes) => {
             let mut response = Response::new(Body::from(bytes));
@@ -2771,6 +2753,27 @@ async fn serve_thumb(
         }
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
     }
+}
+
+/// 缩略图未命中时的兜底：直接返回原图，保持浏览可用。
+/// 复用 ServeFile 以支持 Range / MIME 类型，但不加 immutable 长缓存，
+/// 避免扫描补齐缩略图后浏览器仍长期使用这份原图。
+async fn serve_original_for_thumb(state: &AppState, item: &crate::db::MediaFull, req: Request) -> Response {
+    let path = resolve_media_path(state, &item.path);
+    if !path.is_file() {
+        return (StatusCode::NOT_FOUND, "缩略图与原图均不存在").into_response();
+    }
+    let service = ServeFile::new(path);
+    let resp = service
+        .oneshot(req)
+        .await
+        .expect("ServeFile 不会失败");
+    let mut response = resp.map(Body::new);
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    response
 }
 
 async fn media_file(

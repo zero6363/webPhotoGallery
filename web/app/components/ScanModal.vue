@@ -201,12 +201,12 @@ const scopeText = computed(() => status.value.scope || '整个图库')
         <span v-else-if="pendingCount > 0" class="scan-hint">当前没有运行中的扫描，队列会自动继续</span>
         <span v-else-if="cancelled" class="scan-hint">扫描已终止，未完成的文件和后续清理已停止</span>
         <span v-else-if="status.thumb_lazy" class="scan-hint">
-          只建索引 · 缩略图与视频封面在浏览时按需生成
+          只建索引 · 未命中缩略图浏览时回退原图
         </span>
         <span v-else-if="status.thumb_skipped" class="scan-hint">
           原图模式 · 图片缩略图跳过<template v-if="status.videos"> · 视频封面扫描期生成</template>
         </span>
-        <span v-else class="scan-hint">扫描会校验索引并复用已有缓存 · 缩略图按设置在扫描期预生成或浏览时按需生成 · 压缩包打开时索引</span>
+        <span v-else class="scan-hint">扫描会校验索引并复用缓存 · 缩略图与视频封面在扫描期后台生成，浏览只读缓存、缺图回退原图 · 压缩包打开时索引</span>
         <div class="flex items-center gap-2">
           <UButton
             v-if="scanBusy && !cancelling"

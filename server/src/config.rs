@@ -48,9 +48,11 @@ pub struct Config {
     #[serde(default = "default_scan_threads")]
     pub scan_threads: u32,
     /// 扫描时是否预生成缩略图/视频封面。
-    /// 关闭（默认）时扫描只建索引，文件立即可浏览，缩略图在网格/时间线
-    /// 请求时按需生成；低配机首扫能省掉绝大部分 CPU 与随机读。
-    #[serde(default)]
+    /// 开启（默认）：图片加载模式为“缩略图”时，扫描后台生成图片缩略图与
+    /// 视频封面；原图模式跳过图片缩略图。浏览期只读缓存，不生成缩略图，
+    /// 缺图直接回退原图，优先保障浏览速度。扫描本身可后台慢慢跑。
+    /// 关闭：扫描更快，但浏览时大量图片会回退原图、加载更慢。
+    #[serde(default = "default_true")]
     pub scan_prewarm_thumbs: bool,
     pub page_size: u32,
     #[serde(default = "default_sort_key")]
@@ -168,7 +170,7 @@ impl Default for Config {
             thumb_quality: 85,
             detail_show_original: true,
             scan_threads: default_scan_threads(),
-            scan_prewarm_thumbs: false,
+            scan_prewarm_thumbs: true,
             page_size: 60,
             sort_key: default_sort_key(),
             sort_dir: default_sort_dir(),
