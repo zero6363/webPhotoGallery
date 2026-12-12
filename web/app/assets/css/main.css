@@ -2541,6 +2541,12 @@ html.light .photo-favorite {
   border-color: var(--line);
 }
 
+.archive-delete-btn.is-move:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: var(--line-strong);
+  background: rgba(120, 140, 160, 0.12);
+}
+
 .archive-cache-notice {
   margin-bottom: 10px;
 }
@@ -7997,6 +8003,12 @@ html.light .archive-delete-btn:hover:not(:disabled) {
   color: #b4233e;
   border-color: rgba(180, 35, 62, 0.28);
   background: rgba(180, 35, 62, 0.06);
+}
+
+html.light .archive-delete-btn.is-move:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: rgba(46, 107, 88, 0.32);
+  background: rgba(46, 107, 88, 0.08);
 }
 @media (max-width: 768px) {
   .archive-card-delete {

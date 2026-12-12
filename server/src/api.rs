@@ -212,6 +212,12 @@ struct FavoritePayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct MoveArchivePayload {
+    /// 目标目录（扫描根下已存在的文件夹）
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct MigratePreviewPayload {
     source: String,
     thumb_dir: Option<String>,
@@ -379,6 +385,7 @@ pub fn router(state: AppState) -> Router {
             "/api/archives/{id}/progress",
             post(set_archive_progress),
         )
+        .route("/api/archives/{id}/move", post(move_archive_item))
         .route("/api/archives/{id}/delete", post(delete_archive_item))
         .route(
             "/api/archives/{id}/cache/drop",
@@ -1310,25 +1317,64 @@ async fn tree(
 
 fn tree_blocking(state: &AppState, q: &TreeQuery) -> ApiResult<JsonValue> {
     let cfg = state.config();
+    let archives_library = q.library.as_deref() == Some("archives");
+    // 缓存 key 带上“各扫描根的压缩包开关”：保存设置改了某个根是否扫压缩包后，
+    // 即使没有重新扫描（last_scan_at 不变），目录树也要立即跟着变。
+    let archive_roots_key = cfg
+        .scan_roots
+        .iter()
+        .map(|root| {
+            format!(
+                "{}:{}",
+                root,
+                cfg.scan_options_for(Path::new(root)).archives
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     let cache_key = format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         q.library.as_deref().unwrap_or("photos"),
         q.view.as_deref().unwrap_or("all"),
         state.db.last_scan_at().unwrap_or_default(),
+        if archives_library {
+            archive_roots_key.as_str()
+        } else {
+            ""
+        },
     );
     if let Ok(mut cache) = state.tree_cache.lock()
         && let Some(data) = cache.get(&cache_key, Duration::from_secs(10))
     {
         return Ok(data);
     }
-    let roots: Vec<String> = cfg.scan_roots.clone();
-    let (folders, total) = if q.library.as_deref() == Some("archives") {
+    // 压缩包目录树只列出“开启了压缩包扫描”的根：没开压缩包的扫描路径
+    // 不该出现在书架目录里（build_tree 会把 roots 里每个根都建成节点）。
+    let roots: Vec<String> = if archives_library {
+        cfg.scan_roots
+            .iter()
+            .filter(|root| cfg.scan_options_for(Path::new(root)).archives)
+            .cloned()
+            .collect()
+    } else {
+        cfg.scan_roots.clone()
+    };
+    let (folders, total) = if archives_library {
         let conn = state.db.read();
         let mut stmt = conn.prepare("SELECT path FROM archives WHERE missing = 0")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut map: HashMap<String, i64> = HashMap::new();
         for row in rows {
             let path = row?;
+            // 只统计落在“开启了压缩包扫描”的根下的压缩包。关闭某根后即使
+            // 尚未重扫、旧记录还在，也不该让该路径出现在书架目录里。
+            let archives_enabled = cfg
+                .scan_option_for_scope(Path::new(&path))
+                .map(|opt| opt.archives)
+                .unwrap_or(false);
+            if !archives_enabled {
+                continue;
+            }
             let folder = Path::new(&path)
                 .parent()
                 .map(|p| util::path_string(p))
@@ -2433,6 +2479,99 @@ async fn set_archive_entry_favorite(
         "favorite": true,
         "copy": copy_path,
     })))
+}
+
+async fn move_archive_item(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<MoveArchivePayload>,
+) -> ApiResult<Json<JsonValue>> {
+    let st = state.clone();
+    let archive = run_db_blocking(st, move |state| {
+        state
+            .db
+            .archive_by_id_read(id)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"))
+    })
+    .await?;
+
+    let src = PathBuf::from(&archive.path);
+    if !src.is_file() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "压缩包源文件不存在，无法移动",
+        ));
+    }
+
+    // 目标可以是任意已存在的目录（不必在扫描根下）。移到扫描根外后，
+    // 该压缩包下次整库扫描时会因不在扫描范围内而从书架移除，但文件本身保留。
+    let target_dir = cfg_target_dir(&state, payload.path.trim())?;
+
+    let name = archive.name.clone();
+    let src_for_move = src.clone();
+    let moved = tokio::task::spawn_blocking(move || move_into_dir(&src_for_move, &target_dir, &name))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+        .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
+    let new_path = util::path_string(&moved);
+
+    let st = state.clone();
+    let new_path_for_db = new_path.clone();
+    run_db_blocking(st, move |state| {
+        state.db.set_archive_path(id, &new_path_for_db)?;
+        state.refresh_scan_counts();
+        Ok(())
+    })
+    .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "path": new_path,
+        "name": archive.name,
+    })))
+}
+
+/// 把选择器返回的目标目录（绝对路径或以 base 开头的相对路径）解析为实际目录。
+fn cfg_target_dir(state: &AppState, raw: &str) -> ApiResult<PathBuf> {
+    if raw.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "请选择目标目录"));
+    }
+    let path = state.config().path(state.base.as_ref(), raw);
+    if !path.is_dir() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "目标目录不存在或无法访问",
+        ));
+    }
+    // 统一成系统规范的绝对路径，避免选择器返回的“/”与拼接的“\”混用，
+    // 让 DB 里的 path 与扫描器写入的其它路径格式一致。
+    let normalized = std::fs::canonicalize(&path).unwrap_or(path);
+    #[cfg(windows)]
+    {
+        // canonicalize 在 Windows 上会加 \\?\ 前缀；scan_path_key 不认这个
+        // 前缀，会导致扫描根归属判断失败。这里去掉它，保留普通绝对路径。
+        let raw = util::path_string(&normalized);
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return Ok(PathBuf::from(stripped));
+        }
+    }
+    Ok(normalized)
+}
+
+/// 把文件移动到目标目录；同名则自动加 (1)(2) 后缀，不覆盖已有文件。
+fn move_into_dir(src: &Path, dir: &Path, name: &str) -> std::result::Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let dest = unique_target(dir, name);
+    if src == dest {
+        return Err("目标位置与源文件相同".into());
+    }
+    if std::fs::rename(src, &dest).is_ok() {
+        return Ok(dest);
+    }
+    // 跨盘符 rename 会失败，回退到复制 + 删除。
+    std::fs::copy(src, &dest).map_err(|e| format!("移动文件失败: {e}"))?;
+    std::fs::remove_file(src).map_err(|e| format!("移动后删除源文件失败: {e}"))?;
+    Ok(dest)
 }
 
 async fn delete_archive_item(

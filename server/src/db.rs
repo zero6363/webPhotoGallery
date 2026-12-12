@@ -1416,6 +1416,17 @@ impl Db {
         }
     }
 
+    /// 压缩包被移动到新的扫描目录后，只更新索引里的路径。
+    /// 文件内容未变（指纹不变），条目索引与解压缓存都可继续复用。
+    pub fn set_archive_path(&self, id: i64, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE archives SET path = ?2 WHERE id = ?1",
+            params![id, path],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_archive(&self, id: i64) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM archive_entries WHERE archive_id = ?1", [id])?;

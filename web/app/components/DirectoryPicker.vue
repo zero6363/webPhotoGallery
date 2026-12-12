@@ -22,10 +22,12 @@ const props = withDefaults(
     open: boolean
     initialPath?: string
     title?: string
+    hint?: string
   }>(),
   {
     initialPath: '',
-    title: '选择文件夹'
+    title: '选择文件夹',
+    hint: '只能选择已存在的文件夹'
   }
 )
 
@@ -186,7 +188,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
           </div>
 
           <footer class="picker-foot">
-            <span class="picker-hint">只能选择已存在的文件夹</span>
+            <span class="picker-hint">{{ hint }}</span>
             <div class="picker-hidden-toggle" @click="showHidden = !showHidden">
               <ToggleSwitch v-model="showHidden" label="显示隐藏目录" @click.stop />
               <span>显示隐藏目录</span>

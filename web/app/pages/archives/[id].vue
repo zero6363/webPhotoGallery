@@ -59,6 +59,22 @@ let cachePollStopped = false
 const confirmDeleteArchive = ref(false)
 const deletingArchive = ref(false)
 const deleteError = ref('')
+// 移动压缩包到扫描目录下的文件夹：记住上次选择，默认打开压缩包所在目录。
+const MOVE_LAST_DIR_KEY = 'archive.move.lastDir'
+const movePickerOpen = ref(false)
+const movingArchive = ref(false)
+const moveError = ref('')
+const moveSuccess = ref('')
+const moveInitialPath = computed(() => {
+  if (import.meta.client) {
+    const last = localStorage.getItem(MOVE_LAST_DIR_KEY)
+    if (last) return last
+  }
+  if (!archive.value) return ''
+  const path = archive.value.path || ''
+  const idx = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'))
+  return idx > 0 ? path.slice(0, idx) : ''
+})
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 // 详情使用独立的一页缓冲，避免翻页时修改下面的网格列表。
@@ -245,6 +261,37 @@ async function dropCache() {
   } finally {
     droppingCache.value = false
     confirmDropCache.value = false
+  }
+}
+
+function openMovePicker() {
+  if (!archive.value || movingArchive.value) return
+  moveError.value = ''
+  moveSuccess.value = ''
+  closeDetailMenu()
+  movePickerOpen.value = true
+}
+
+async function applyMove(path: string) {
+  if (!archive.value || movingArchive.value) return
+  movingArchive.value = true
+  moveError.value = ''
+  moveSuccess.value = ''
+  try {
+    const result = await api<{ ok: boolean; path: string; name: string }>(
+      `/api/archives/${archive.value.id}/move`,
+      { method: 'POST', body: { path } }
+    )
+    // 记住这次选的目录，下次默认从这里打开。
+    if (import.meta.client && path) localStorage.setItem(MOVE_LAST_DIR_KEY, path)
+    movePickerOpen.value = false
+    lightboxOpen.value = false
+    await navigateTo('/archives')
+  } catch (e: any) {
+    moveError.value = e?.data?.message || e?.message || '移动压缩包失败，请稍后重试'
+    movePickerOpen.value = false
+  } finally {
+    movingArchive.value = false
   }
 }
 
@@ -621,6 +668,15 @@ onBeforeUnmount(() => {
       <div v-if="archive" class="detail-crumb-actions">
         <button
           type="button"
+          class="archive-delete-btn is-move"
+          :disabled="movingArchive"
+          @click="openMovePicker"
+        >
+          <UIcon :name="movingArchive ? 'i-lucide-loader-circle' : 'i-lucide-folder-input'" :class="{ 'animate-spin': movingArchive }" />
+          移动压缩包
+        </button>
+        <button
+          type="button"
           class="archive-delete-btn"
           :disabled="deletingArchive"
           @click="confirmDeleteArchive = true"
@@ -644,6 +700,15 @@ onBeforeUnmount(() => {
           <UIcon name="i-lucide-ellipsis" />
         </summary>
         <div class="detail-more-panel">
+          <button
+            type="button"
+            class="detail-more-item"
+            :disabled="movingArchive"
+            @click="openMovePicker"
+          >
+            <UIcon name="i-lucide-folder-input" />
+            移动压缩包
+          </button>
           <button
             type="button"
             class="detail-more-item is-danger"
@@ -670,6 +735,16 @@ onBeforeUnmount(() => {
     <div v-if="deleteError" class="notice-error archive-delete-error">
       <UIcon name="i-lucide-circle-alert" />
       <span>{{ deleteError }}</span>
+    </div>
+
+    <div v-if="moveError" class="notice-error archive-delete-error">
+      <UIcon name="i-lucide-circle-alert" />
+      <span>{{ moveError }}</span>
+    </div>
+
+    <div v-if="moveSuccess" class="notice-success archive-cache-notice">
+      <UIcon name="i-lucide-circle-check" />
+      <span>{{ moveSuccess }}</span>
     </div>
 
     <div v-if="cacheNotice" class="notice-success archive-cache-notice">
@@ -901,6 +976,15 @@ onBeforeUnmount(() => {
       :start="viewerStart"
       :navigating="viewerLoading"
       @navigate="navigateArchiveLightbox"
+    />
+
+    <DirectoryPicker
+      :open="movePickerOpen"
+      :initial-path="moveInitialPath"
+      title="选择移动目标文件夹"
+      hint="可移到任意文件夹；若移出扫描目录，下次扫描后将从书架移除（文件保留）"
+      @close="movePickerOpen = false"
+      @select="applyMove"
     />
   </div>
 </template>
