@@ -5,29 +5,29 @@ const route = useRoute()
 const currentPath = computed(() => route.path.replace(/\/+$/, '') || '/')
 const api = useApi()
 const { required, logout } = useAuth()
-const { status: scanStatus, openModal, ensure, generation } = useScan()
+const { summary: scanSummary, openModal, ensureSummary, generation } = useScan()
 
 const scanBusy = computed(
   () =>
-    scanStatus.value.running ||
-    scanStatus.value.queued > 0 ||
-    scanStatus.value.phase === 'queued'
+    scanSummary.value.running ||
+    scanSummary.value.queued > 0 ||
+    scanSummary.value.phase === 'queued'
 )
 const scanLabel = computed(() => {
-  if (scanStatus.value.phase === 'cancelling') return '终止中'
-  if (scanStatus.value.running) {
-    if (scanStatus.value.total > 0) {
+  if (scanSummary.value.phase === 'cancelling') return '终止中'
+  if (scanSummary.value.running) {
+    if (scanSummary.value.total > 0) {
       const percent = Math.min(
         100,
-        Math.round((scanStatus.value.done / scanStatus.value.total) * 100)
+        Math.round((scanSummary.value.done / scanSummary.value.total) * 100)
       )
       return `扫描 ${percent}%`
     }
     return '扫描中'
   }
-  if (scanStatus.value.queued > 0) return `排队 ${scanStatus.value.queued}`
-  if (scanStatus.value.phase === 'queued') return '准备扫描'
-  if (scanStatus.value.phase === 'cancelled') return '已终止'
+  if (scanSummary.value.queued > 0) return `排队 ${scanSummary.value.queued}`
+  if (scanSummary.value.phase === 'queued') return '准备扫描'
+  if (scanSummary.value.phase === 'cancelled') return '已终止'
   return '扫描'
 })
 
@@ -93,7 +93,7 @@ async function refreshSummary() {
 }
 
 onMounted(async () => {
-  await Promise.all([refreshSummary(), ensure()])
+  await Promise.all([refreshSummary(), ensureSummary()])
   window.addEventListener('focus', refreshSummary)
 })
 onBeforeUnmount(() => {
@@ -208,13 +208,13 @@ const gridStyle = computed(() => ({
           size="sm"
           class="scan-btn"
           aria-label="扫描图库并查看进度"
-          :title="scanStatus.running ? `扫描范围：${scanStatus.scope || '整个图库'}` : '扫描图库并查看进度'"
+          :title="scanSummary.running ? `扫描范围：${scanSummary.scope || '整个图库'}` : '扫描图库并查看进度'"
           :aria-busy="scanBusy"
           @click="openModal"
         >
           <UIcon
-            :name="scanStatus.running ? 'i-lucide-loader-circle' : scanStatus.queued > 0 ? 'i-lucide-list-clock' : 'i-lucide-scan-line'"
-            :class="{ 'animate-spin': scanStatus.running }"
+            :name="scanSummary.running ? 'i-lucide-loader-circle' : scanSummary.queued > 0 ? 'i-lucide-list-clock' : 'i-lucide-scan-line'"
+            :class="{ 'animate-spin': scanSummary.running }"
           />
           <span class="scan-label" aria-live="polite">{{ scanLabel }}</span>
         </UButton>

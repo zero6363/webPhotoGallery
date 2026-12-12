@@ -4,9 +4,16 @@ export default defineNuxtConfig({
   ssr: false,
   devtools: { enabled: false },
   colorMode: {
-    preference: 'dark',
-    fallback: 'dark',
-    classSuffix: ''
+    preference: 'light',
+    fallback: 'light',
+    classSuffix: '',
+    storage: 'cookie',
+    storageKey: 'nuxt-color-mode',
+    cookieAttrs: {
+      maxAge: 31536000,
+      path: '/',
+      sameSite: 'lax'
+    }
   },
   compatibilityDate: '2025-01-01',
   fonts: {
@@ -22,7 +29,7 @@ export default defineNuxtConfig({
       title: '相屿',
       meta: [
         { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
-        { name: 'theme-color', content: '#0f1210' }
+        { name: 'theme-color', content: '#f1f2ec' }
       ],
       link: [
         { rel: 'icon', type: 'image/svg+xml', href: '/icon.svg' },

@@ -1,6 +1,21 @@
 <script setup lang="ts">
-const { open, status, start, cancel } = useScan()
+const scan = useScan()
+const { open, status, start, cancel, acquireDetail, releaseDetail } = scan
 const gallery = useGallery()
+
+// 弹窗打开时才订阅完整状态；关闭后只保留顶部按钮使用的轻量摘要。
+watch(
+  open,
+  (isOpen) => {
+    if (isOpen) {
+      acquireDetail('scan-modal')
+    } else {
+      releaseDetail('scan-modal')
+    }
+  },
+  { immediate: true }
+)
+onBeforeUnmount(() => releaseDetail('scan-modal'))
 
 onMounted(() => {
   gallery.ensureConfig()

@@ -14404,6 +14404,23 @@ html.light .client-service-card {
   background: rgba(8, 11, 14, 0.74);
 }
 
+/* 深色灯箱里给工具栏一个更清晰的浅一档底色和纯白图标，避免夜间模式
+   下按钮与图标糊成一片黑灰；收藏、激活和删除态继续使用各自强调色。 */
+.lightbox-bar.is-docked .lightbox-btn:not(.is-favorite):not(.is-active):not(.is-danger),
+.lightbox-bar.is-docked .lightbox-bar-toggle {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(45, 53, 48, 0.82);
+  color: #fff;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.24);
+}
+
+.lightbox-bar.is-docked .lightbox-btn:not(.is-favorite):not(.is-active):not(.is-danger):hover,
+.lightbox-bar.is-docked .lightbox-bar-toggle:hover {
+  border-color: rgba(255, 255, 255, 0.42);
+  background: rgba(48, 56, 51, 0.94);
+  color: #fff;
+}
+
 @media (max-width: 720px) {
   .lightbox-bar.is-docked {
     flex-wrap: wrap;

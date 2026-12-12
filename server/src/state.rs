@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -140,6 +140,27 @@ impl Default for ScanStatus {
     }
 }
 
+/// 顶部扫描按钮和设置页首屏用的轻量快照。
+///
+/// 完整 `ScanStatus` 包含队列、范围和分阶段耗时；这里只保留进度判断所需字段，
+/// 避免弹窗未打开时反复传输和序列化无关内容。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ScanSummary {
+    pub revision: u64,
+    pub running: bool,
+    pub phase: String,
+    pub cancelled: bool,
+    pub total: usize,
+    pub done: usize,
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+    pub removed: usize,
+    pub errors: usize,
+    pub queued: usize,
+    pub scope: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct ArchiveProgress {
     pub running: bool,
@@ -172,6 +193,8 @@ pub struct AppState {
     pub server_access: Arc<RwLock<ServerAccess>>,
     pub db: Arc<Db>,
     pub scan: Arc<Mutex<ScanStatus>>,
+    /// 扫描状态每次变更递增，前端可用它跳过没有变化的渲染。
+    pub scan_revision: Arc<AtomicU64>,
     pub scan_queue: Arc<Mutex<VecDeque<Option<String>>>>,
     pub scan_worker_running: Arc<AtomicBool>,
     /// 用户请求终止当前扫描后置位；扫描线程在安全边界检查并退出。
@@ -217,6 +240,7 @@ impl AppState {
             server_access: Arc::new(RwLock::new(ServerAccess::default())),
             db: Arc::new(db),
             scan: Arc::new(Mutex::new(ScanStatus::default())),
+            scan_revision: Arc::new(AtomicU64::new(0)),
             scan_queue: Arc::new(Mutex::new(VecDeque::new())),
             scan_worker_running: Arc::new(AtomicBool::new(false)),
             scan_cancel_requested: Arc::new(AtomicBool::new(false)),
@@ -287,11 +311,38 @@ impl AppState {
             s.favorite_count = favorites;
             s.archive_count = archives;
         }
+        self.scan_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_scan_status(&self, f: impl FnOnce(&mut ScanStatus)) {
         if let Ok(mut s) = self.scan.lock() {
             f(&mut s);
+        }
+        self.scan_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// 轻量扫描快照；不克隆队列和耗时字段。
+    pub fn scan_summary(&self) -> ScanSummary {
+        let revision = self
+            .scan_revision
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let Ok(status) = self.scan.lock() else {
+            return ScanSummary::default();
+        };
+        ScanSummary {
+            revision,
+            running: status.running,
+            phase: status.phase.clone(),
+            cancelled: status.cancelled,
+            total: status.total,
+            done: status.done,
+            added: status.added,
+            updated: status.updated,
+            skipped: status.skipped,
+            removed: status.removed,
+            errors: status.errors,
+            queued: status.queued,
+            scope: status.scope.clone(),
         }
     }
 

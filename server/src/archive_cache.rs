@@ -7,7 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 const READY_MARKER: &str = ".ready";
+/// 缓存内页文件名的格式版本。改动命名规则时必须改这里，否则旧缓存会被
+/// 误判为完整缓存，读取时找不到新路径，只能反复回退到 ZIP 内读取。
+const CACHE_FORMAT: &[u8] = b"v2-index-original-name";
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
+/// 缓存目录名最多 64 个字符；内页名再保留 80 个字符，避免总路径过长。
+const ENTRY_NAME_MAX: usize = 80;
 
 #[derive(Debug, Clone)]
 pub struct ArchiveCacheInfo {
@@ -69,27 +74,18 @@ pub fn cache_dir(state: &AppState, archive: &ArchiveFull) -> PathBuf {
         .join(cache_dir_name(&archive.name, &archive.fingerprint))
 }
 
-/// 缓存文件名只使用条目索引和扩展名，避免压缩包内的路径穿越或重名。
+/// 缓存文件名使用「7 位条目索引 + 下划线 + 安全后的原始文件名」。
+/// 索引保证唯一和顺序，原始名只用于可读性：保留扩展名、去掉目录部分，
+/// 并处理 Windows 非法字符、保留名和超长文件名。
 pub fn entry_path(dir: &Path, idx: i64, name: &str) -> PathBuf {
-    let ext = Path::new(name)
-        .extension()
-        .map(|v| v.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let ext: String = ext
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .take(10)
-        .collect();
-    let file_name = if ext.is_empty() {
-        format!("{:07}.img", idx)
-    } else {
-        format!("{:07}.{}", idx, ext)
-    };
-    dir.join(file_name)
+    let readable = crate::util::safe_file_name_with_limit(name, ENTRY_NAME_MAX);
+    dir.join(format!("{:07}_{}", idx, readable))
 }
 
 pub fn is_ready(dir: &Path) -> bool {
-    dir.join(READY_MARKER).is_file()
+    fs::read(dir.join(READY_MARKER))
+        .map(|value| value.as_slice() == CACHE_FORMAT)
+        .unwrap_or(false)
 }
 
 fn info(path: PathBuf) -> ArchiveCacheInfo {
@@ -262,13 +258,44 @@ fn archive_cache_worker(state: AppState) {
     }
 }
 
+fn is_legacy_entry_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 9
+        && bytes[..7].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[7] == b'.'
+}
+
+fn remove_legacy_entry_files(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().map(|kind| kind.is_file()).unwrap_or(false)
+            && is_legacy_entry_name(&entry.file_name().to_string_lossy())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 fn extract_archive(
     state: &AppState,
     archive: &ArchiveFull,
     dir: &Path,
 ) -> Result<ArchiveCacheInfo> {
+    // 旧版本的缓存目录名不变，但内页文件名是纯索引。发现旧格式的 ready
+    // 标记后直接重建，避免旧文件占空间且被误判为可复用。
+    if dir.join(READY_MARKER).is_file() && !is_ready(dir) {
+        fs::remove_dir_all(dir)
+            .with_context(|| format!("清理旧格式解压缓存失败: {}", dir.display()))?;
+    }
+
     fs::create_dir_all(dir)
         .with_context(|| format!("创建压缩包缓存目录失败: {}", dir.display()))?;
+
+    // 未写完的旧缓存没有 ready 标记，保留其余文件以便断点续解，但清掉
+    // 旧命名规则留下的内页文件，防止它们一直占用缓存空间。
+    remove_legacy_entry_files(dir);
 
     // 清理上次中断留下的不完整文件，但保留已经存在的完整条目。
     for entry in walkdir::WalkDir::new(dir).into_iter().flatten() {
@@ -335,7 +362,7 @@ fn extract_archive(
     // 只有全部图片都落盘后才写入 ready 标记，避免半成品被当成完整缓存。
     let marker = dir.join(READY_MARKER);
     let tmp = dir.join(format!(".ready.{}.tmp", std::process::id()));
-    fs::write(&tmp, b"ok")
+    fs::write(&tmp, CACHE_FORMAT)
         .with_context(|| format!("写入压缩包缓存标记失败: {}", tmp.display()))?;
     if marker.exists() {
         let _ = fs::remove_file(&marker);
@@ -426,4 +453,34 @@ fn dir_size_bytes(root: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_path_keeps_index_and_safe_original_name() {
+        let dir = Path::new("cache");
+        assert_eq!(
+            entry_path(dir, 1, "photos/001.jpg"),
+            dir.join("0000001_001.jpg")
+        );
+        assert_eq!(
+            entry_path(dir, 12, "封面 图.png"),
+            dir.join("0000012_封面 图.png")
+        );
+        assert_eq!(
+            entry_path(dir, 3, "../../CON"),
+            dir.join("0000003__CON")
+        );
+    }
+
+    #[test]
+    fn legacy_entry_names_are_detected() {
+        assert!(is_legacy_entry_name("0000001.jpg"));
+        assert!(is_legacy_entry_name("0000001.img"));
+        assert!(!is_legacy_entry_name("0000001_001.jpg"));
+        assert!(!is_legacy_entry_name("000001_001.jpg"));
+    }
 }

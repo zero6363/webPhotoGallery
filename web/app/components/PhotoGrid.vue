@@ -7,6 +7,10 @@ const props = defineProps<{
   emptyHint?: string
   flow?: boolean
   emptyAction?: boolean
+  /** 当前页第一条在完整列表中的全局序号，用于继续查看定位。 */
+  startIndex?: number
+  /** 需要高亮的全局序号；null 表示不高亮。 */
+  resumeTarget?: number | null
 }>()
 
 defineEmits<{ open: [index: number] }>()
@@ -75,7 +79,9 @@ function photoMemo(item: PhotoItem | undefined, index: number) {
     item?.name,
     item?.folder,
     item?.size,
-    item?.mtime
+    item?.mtime,
+    props.startIndex,
+    props.resumeTarget
   ]
 }
 
@@ -271,6 +277,8 @@ onBeforeUnmount(() => {
             :priority="index < 6"
             :data-photo-id="itemAt(index)?.id"
             :data-photo-index="index"
+            :data-global-index="(startIndex || 0) + index"
+            :class="{ 'is-resume-target': resumeTarget !== null && (startIndex || 0) + index === resumeTarget }"
             @open="$emit('open', index)"
             @ratio="setPhotoRatio(itemAt(index), $event)"
           />
@@ -280,11 +288,13 @@ onBeforeUnmount(() => {
         <PhotoCard
           v-for="(item, index) in items"
           :key="item.id"
-          v-memo="[item.id, index, item.is_favorite, item.thumb_key, item.name, item.size, item.mtime]"
+          v-memo="[item.id, index, item.is_favorite, item.thumb_key, item.name, item.size, item.mtime, startIndex, resumeTarget]"
           :item="item"
           :priority="index < 6"
           :data-photo-id="item.id"
           :data-photo-index="index"
+          :data-global-index="(startIndex || 0) + index"
+          :class="{ 'is-resume-target': resumeTarget !== null && (startIndex || 0) + index === resumeTarget }"
           @open="$emit('open', index)"
         />
       </template>

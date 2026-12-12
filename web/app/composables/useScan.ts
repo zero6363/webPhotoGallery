@@ -43,6 +43,23 @@ export interface ScanStatus {
   total_ms: number
 }
 
+/** 顶部按钮和扫描摘要使用的轻量状态，不包含 queue、耗时和文件明细。 */
+export interface ScanSummary {
+  revision: number
+  running: boolean
+  phase: string
+  cancelled: boolean
+  total: number
+  done: number
+  added: number
+  updated: number
+  skipped: number
+  removed: number
+  errors: number
+  queued: number
+  scope: string
+}
+
 const EMPTY: ScanStatus = {
   running: false,
   phase: 'idle',
@@ -88,73 +105,279 @@ const EMPTY: ScanStatus = {
   total_ms: 0
 }
 
-let timer: ReturnType<typeof setTimeout> | null = null
+const EMPTY_SUMMARY: ScanSummary = {
+  revision: 0,
+  running: false,
+  phase: 'idle',
+  cancelled: false,
+  total: 0,
+  done: 0,
+  added: 0,
+  updated: 0,
+  skipped: 0,
+  removed: 0,
+  errors: 0,
+  queued: 0,
+  scope: ''
+}
+
+const SUMMARY_INTERVAL_MS = 5000
+const DETAIL_INTERVAL_MS = 2000
+const RECENT_DETAIL_MS = 500
+const MIN_DETAIL_GAP_MS = 600
+
+let summaryTimer: ReturnType<typeof setTimeout> | null = null
+let detailTimer: ReturnType<typeof setTimeout> | null = null
+let summaryStarted = false
+let visibilityBound = false
+let lastDetailAt = 0
+let lastActive = false
+let detailRequest: Promise<boolean> | null = null
+const detailOwners = new Set<string>()
+
+function isActiveValue(value: Pick<ScanStatus, 'running' | 'queued' | 'phase'>) {
+  return (
+    value.running ||
+    value.queued > 0 ||
+    value.phase === 'queued' ||
+    value.phase === 'cancelling'
+  )
+}
+
+function clearSummaryTimer() {
+  if (summaryTimer) {
+    clearTimeout(summaryTimer)
+    summaryTimer = null
+  }
+}
+
+function clearDetailTimer() {
+  if (detailTimer) {
+    clearTimeout(detailTimer)
+    detailTimer = null
+  }
+}
 
 export function useScan() {
   const api = useApi()
   const open = useState<boolean>('scan.open', () => false)
   const status = useState<ScanStatus>('scan.status', () => ({ ...EMPTY }))
+  const summary = useState<ScanSummary>('scan.summary', () => ({ ...EMPTY_SUMMARY }))
   const checked = useState<boolean>('scan.checked', () => false)
   const generation = useState<number>('scan.generation', () => 0)
 
-  function isActive(value: ScanStatus = status.value) {
-    return (
-      value.running ||
-      value.queued > 0 ||
-      value.phase === 'queued' ||
-      value.phase === 'cancelling'
-    )
-  }
-
-  async function refresh() {
-    try {
-      status.value = await api<ScanStatus>('/api/scan/status')
-    } catch {
-      // ignore transient errors
+  function mergeSummaryIntoStatus(value: ScanSummary) {
+    // 摘要也要同步到完整状态，否则设置页在详情尚未加载时无法判断
+    // scanBusy，可能误开放缓存清理按钮。详情字段保持原值。
+    status.value = {
+      ...status.value,
+      running: value.running,
+      phase: value.phase,
+      cancelled: value.cancelled,
+      total: value.total,
+      done: value.done,
+      added: value.added,
+      updated: value.updated,
+      skipped: value.skipped,
+      removed: value.removed,
+      errors: value.errors,
+      queued: value.queued,
+      scope: value.scope
     }
   }
 
-  function schedule() {
-    if (timer) clearTimeout(timer)
-    timer = setTimeout(async () => {
-      await refresh()
-      if (isActive()) schedule()
-      else {
-        generation.value += 1
-        timer = null
-      }
-    }, 700)
+  function mergeStatusIntoSummary(value: ScanStatus) {
+    summary.value = {
+      ...summary.value,
+      running: value.running,
+      phase: value.phase,
+      cancelled: value.cancelled,
+      total: value.total,
+      done: value.done,
+      added: value.added,
+      updated: value.updated,
+      skipped: value.skipped,
+      removed: value.removed,
+      errors: value.errors,
+      queued: value.queued,
+      scope: value.scope
+    }
   }
 
-  async function ensure() {
+  function syncActive(value: Pick<ScanStatus, 'running' | 'queued' | 'phase'>) {
+    // 摘要和详情可能有一个先返回旧值；任一状态仍活跃时不能停掉轮询，
+    // 否则扫描刚开始时旧摘要可能把刚启动的详情定时器清掉。
+    const active = isActiveValue(value) || isActiveValue(status.value) || isActiveValue(summary.value)
+    if (lastActive && !active) generation.value += 1
+    lastActive = active
+    if (!active) {
+      clearSummaryTimer()
+      clearDetailTimer()
+    }
+  }
+
+  async function refreshSummary(): Promise<boolean> {
+    try {
+      const next = await api<ScanSummary>('/api/scan/summary')
+      if (next.revision !== summary.value.revision) {
+        summary.value = next
+        mergeSummaryIntoStatus(next)
+      }
+      syncActive(next)
+      scheduleSummary()
+      scheduleDetail()
+      return true
+    } catch {
+      // 后端暂时不可用时保留上次值，下一轮可见性恢复/定时器会重试。
+      if (summaryStarted && isActiveValue(summary.value)) scheduleSummary()
+      return false
+    }
+  }
+
+  async function refreshDetail(force = false): Promise<boolean> {
+    // 扫描刚启动/终止时接口已返回完整状态，避免 watch(open) 再补一次请求。
+    if (Date.now() - lastDetailAt < (force ? MIN_DETAIL_GAP_MS : RECENT_DETAIL_MS)) {
+      // 定时器刚触发但另一个界面已经拉过时，继续安排下一轮，避免轮询断掉。
+      scheduleDetail()
+      return true
+    }
+    // 设置页和弹窗可能同时订阅详情，复用同一个在途请求，避免重复拉取。
+    if (detailRequest) return detailRequest
+    detailRequest = (async () => {
+      try {
+        const next = await api<ScanStatus>('/api/scan/status')
+        lastDetailAt = Date.now()
+        status.value = next
+        mergeStatusIntoSummary(next)
+        syncActive(next)
+        scheduleSummary()
+        scheduleDetail()
+        return true
+      } catch {
+        if (isActiveValue(status.value)) scheduleDetail()
+        return false
+      } finally {
+        detailRequest = null
+      }
+    })()
+    return detailRequest
+  }
+
+  function scheduleSummary() {
+    if (
+      !summaryStarted ||
+      summaryTimer ||
+      !isActiveValue(summary.value) ||
+      (import.meta.client && document.hidden)
+    ) {
+      return
+    }
+    summaryTimer = setTimeout(async () => {
+      summaryTimer = null
+      await refreshSummary()
+    }, SUMMARY_INTERVAL_MS)
+  }
+
+  function scheduleDetail() {
+    if (
+      detailTimer ||
+      detailOwners.size === 0 ||
+      (!isActiveValue(status.value) && !isActiveValue(summary.value)) ||
+      (import.meta.client && document.hidden)
+    ) {
+      return
+    }
+    detailTimer = setTimeout(async () => {
+      detailTimer = null
+      await refreshDetail(true)
+    }, DETAIL_INTERVAL_MS)
+  }
+
+  /**
+   * 某个界面开始需要完整扫描状态（扫描弹窗或设置页扫描卡片可见）。
+   * 同一个 owner 重复调用不会增加引用。
+   */
+  function acquireDetail(owner: string) {
+    const existing = detailOwners.has(owner)
+    detailOwners.add(owner)
+    if (!existing) void refreshDetail()
+    scheduleDetail()
+  }
+
+  function releaseDetail(owner: string) {
+    detailOwners.delete(owner)
+    if (detailOwners.size === 0) clearDetailTimer()
+  }
+
+  async function ensureSummary() {
     if (checked.value) return
     checked.value = true
-    await refresh()
-    if (isActive()) schedule()
+    summaryStarted = true
+    await refreshSummary()
   }
 
   async function start(path?: string) {
-    await api('/api/scan', {
+    const result = await api<{ status: ScanStatus }>('/api/scan', {
       method: 'POST',
       body: path ? { path } : {}
     })
+    status.value = result.status
+    mergeStatusIntoSummary(result.status)
+    lastDetailAt = Date.now()
     open.value = true
-    await refresh()
-    schedule()
+    syncActive(result.status)
+    scheduleSummary()
+    scheduleDetail()
   }
 
   async function cancel() {
-    await api('/api/scan/cancel', { method: 'POST' })
-    await refresh()
-    if (isActive()) schedule()
-    else generation.value += 1
+    const result = await api<{ status: ScanStatus }>('/api/scan/cancel', {
+      method: 'POST'
+    })
+    status.value = result.status
+    mergeStatusIntoSummary(result.status)
+    lastDetailAt = Date.now()
+    syncActive(result.status)
+    if (isActiveValue(result.status)) {
+      scheduleSummary()
+      scheduleDetail()
+    } else {
+      clearDetailTimer()
+    }
   }
 
   function openModal() {
     open.value = true
-    refresh()
-    if (isActive()) schedule()
   }
 
-  return { open, status, checked, generation, refresh, ensure, start, cancel, openModal }
+  if (import.meta.client && !visibilityBound) {
+    visibilityBound = true
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearSummaryTimer()
+        clearDetailTimer()
+        return
+      }
+      if (summaryStarted) void refreshSummary()
+      if (detailOwners.size > 0) void refreshDetail()
+    })
+  }
+
+  return {
+    open,
+    status,
+    summary,
+    checked,
+    generation,
+    refresh: refreshDetail,
+    refreshSummary,
+    refreshDetail,
+    ensure: ensureSummary,
+    ensureSummary,
+    acquireDetail,
+    releaseDetail,
+    start,
+    cancel,
+    openModal
+  }
 }

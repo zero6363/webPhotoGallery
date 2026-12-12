@@ -34,6 +34,8 @@ const mainEl = ref<HTMLElement | null>(null)
 let mainScrollBoundEl: HTMLElement | null = null
 const lightboxNavBusy = ref(false)
 const resumeAt = ref<number | null>(null)
+const resumeTargetGlobal = ref<number | null>(null)
+let revealToken = 0
 const pageInput = ref('1')
 const pageNotice = ref('')
 let pageNoticeTimer: ReturnType<typeof setTimeout> | null = null
@@ -913,7 +915,8 @@ watch([sort, dir], () => {
   visiblePageCount.value = 1
   suspendAutoLoad.value = false
   listSavingEnabled.value = false
-  syncResumePoint()
+  resumeAt.value = null
+  resumeTargetGlobal.value = null
   primeListTracking(800)
 })
 
@@ -939,6 +942,8 @@ function openAt(index: number) {
   lightboxOpen.value = true
   saveLastViewed(index)
   resumeAt.value = null
+  resumeTargetGlobal.value = null
+  revealToken += 1
 }
 
 function openGridAt(index: number) {
@@ -1047,7 +1052,11 @@ function jumpToCard(card: HTMLElement, block: ScrollLogicalPosition = 'center') 
     block === 'start'
       ? cardRect.top - containerRect.top - 12
       : cardRect.top - containerRect.top - Math.max(12, (container.clientHeight - cardRect.height) / 2)
+  // 列表容器默认是 smooth 滚动；程序定位和连续重试必须立即落位。
+  const previous = container.style.scrollBehavior
+  container.style.scrollBehavior = 'auto'
   container.scrollTop = Math.max(0, container.scrollTop + offset)
+  container.style.scrollBehavior = previous
 }
 
 async function jumpPage() {
@@ -1085,35 +1094,108 @@ watch(lightboxIndex, (index) => {
   if (lightboxOpen.value) saveLastViewed(index)
 })
 
+function nextPaint(timeout = 48) {
+  return new Promise<void>((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      resolve()
+    }
+    window.requestAnimationFrame(finish)
+    // 后台标签页会暂停 requestAnimationFrame，必须用定时器保底。
+    window.setTimeout(finish, timeout)
+  })
+}
+
+async function revealFolderGlobal(global: number): Promise<boolean> {
+  const pageSizeValue = Math.max(1, pageSize.value)
+  const target = Math.max(
+    0,
+    Math.min(Math.trunc(global), Math.max(total.value - 1, 0))
+  )
+  const targetPage = Math.min(
+    pageCount.value,
+    Math.floor(target / pageSizeValue) + 1
+  )
+  const token = ++revealToken
+  suspendAutoLoad.value = true
+  listSavingEnabled.value = false
+  resumeTargetGlobal.value = target
+
+  try {
+    const base = (startPage.value - 1) * pageSizeValue
+    const loaded = target >= base && target < base + items.value.length
+    if (!loaded) {
+      await gallery.loadPage(targetPage)
+      await nextTick()
+      currentPage.value = targetPage
+      pagedPage.value = targetPage
+      pageInput.value = String(targetPage)
+    }
+    if (token !== revealToken) return false
+
+    let found = false
+    for (let attempt = 0; attempt < 7; attempt++) {
+      if (token !== revealToken) return false
+      await nextTick()
+      const currentBase = (startPage.value - 1) * pageSizeValue
+      const localIndex = target - currentBase
+      const card = mainEl.value?.querySelector<HTMLElement>(
+        `.photo-grid .photo-card[data-photo-index="${localIndex}"]`
+      )
+      if (card) {
+        jumpToCard(card, 'center')
+        card.focus({ preventScroll: true })
+        // 页面切换后卡片可能刚好重建，补一次直接高亮作为兜底。
+        card.classList.add('is-resume-target')
+        window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
+        found = true
+        break
+      }
+      // 等待布局和图片解码回填；后台页也不能在这里卡死。
+      await nextPaint(attempt < 2 ? 32 : 72)
+    }
+    if (found) {
+      window.setTimeout(() => {
+        if (token === revealToken) resumeTargetGlobal.value = null
+      }, 1800)
+    } else {
+      resumeTargetGlobal.value = null
+    }
+    return found
+  } catch {
+    if (token === revealToken) resumeTargetGlobal.value = null
+    return false
+  } finally {
+    window.setTimeout(() => {
+      if (token === revealToken) suspendAutoLoad.value = false
+    }, 600)
+  }
+}
+
 async function resumeList() {
   if (resumeAt.value === null) return
-  const target = Math.max(0, Math.min(resumeAt.value, Math.max(total.value - 1, 0)))
-  const targetPage = Math.floor(target / pageSize.value) + 1
-  listSavingEnabled.value = false
-  suspendAutoLoad.value = true
-  await gallery.loadPage(targetPage)
-  currentPage.value = targetPage
-  pagedPage.value = targetPage
-  pageInput.value = String(targetPage)
-  resumeAt.value = null
-  await nextTick()
-  const localIndex = target % pageSize.value
-  const card = mainEl.value?.querySelector<HTMLElement>(
-    `.photo-grid .photo-card[data-photo-index="${localIndex}"]`
+  const target = Math.max(
+    0,
+    Math.min(resumeAt.value, Math.max(total.value - 1, 0))
   )
-  if (card) {
-    jumpToCard(card, 'center')
-    card.classList.add('is-resume-target')
-    window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
+  const found = await revealFolderGlobal(target)
+  if (found) {
+    resumeAt.value = null
+    primeListTracking(800)
   }
-  window.setTimeout(() => {
-    suspendAutoLoad.value = false
-  }, 600)
 }
 
 async function revealPhotoCard(id: number) {
   const index = items.value.findIndex((item) => item.id === id)
   if (index < 0) return
+
+  if (displayMode.value !== 'timeline') {
+    const global = (startPage.value - 1) * pageSize.value + index
+    if (await revealFolderGlobal(global)) scheduleTimelineActiveUpdate()
+    return
+  }
 
   const findCard = () =>
     mainEl.value?.querySelector<HTMLElement>(`.photo-grid .photo-card[data-photo-id="${id}"]`) ?? null
@@ -1585,6 +1667,8 @@ onBeforeUnmount(() => {
       :items="displayItems"
       :loading="loading"
       :columns="columns"
+      :start-index="(startPage - 1) * pageSize"
+      :resume-target="resumeTargetGlobal"
       :empty-title="emptyTitle"
       :empty-hint="emptyHint"
       :empty-action="showEmptyAction"

@@ -285,9 +285,15 @@ fn generate(state: &AppState, item: &MediaFull, size: u32, dest: &Path, quality:
     let tmp = dest.with_extension(format!("{}.tmp", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let result = if item.kind == "video" {
-        make_video_thumb(state, &item.path, size, &tmp)
+        make_video_thumb(state, &item.path, size, &tmp, item.duration)
     } else {
-        make_image_thumb(&item.path, size, quality, &tmp)
+        make_image_thumb(
+            &item.path,
+            size,
+            quality,
+            &tmp,
+            item.orientation,
+        )
     };
     match result {
         Ok(()) => {
@@ -338,10 +344,22 @@ fn resize_to_width(img: image::DynamicImage, width: u32) -> image::DynamicImage 
     img.thumbnail_exact(width, target_h)
 }
 
-fn make_image_thumb(src: &str, size: u32, quality: u8, dest: &Path) -> Result<()> {
+fn make_image_thumb(
+    src: &str,
+    size: u32,
+    quality: u8,
+    dest: &Path,
+    orientation_hint: u8,
+) -> Result<()> {
     let path = Path::new(src);
     let img = decode_image_file(path, src)?;
-    let orientation = crate::media::orientation(path).unwrap_or(1);
+    // 新扫描记录已经在 probe 阶段拿到方向，这里直接复用；只有旧库 orientation=0
+    // 的记录才回退到重新解析 EXIF，避免每张缩略图都二次打开文件。
+    let orientation = if orientation_hint == 0 {
+        crate::media::orientation(path).unwrap_or(1)
+    } else {
+        orientation_hint
+    };
     let img = apply_orientation(img, orientation);
     let img = resize_to_width(img, size.max(1));
     let rgb = flatten(img);
@@ -358,11 +376,29 @@ fn make_image_thumb(src: &str, size: u32, quality: u8, dest: &Path) -> Result<()
     Ok(())
 }
 
-fn make_video_thumb(state: &AppState, src: &str, size: u32, dest: &Path) -> Result<()> {
+fn make_video_thumb(
+    state: &AppState,
+    src: &str,
+    size: u32,
+    dest: &Path,
+    duration: Option<f64>,
+) -> Result<()> {
     let ffmpeg = state
         .ffmpeg_path()
         .ok_or_else(|| anyhow!("未检测到 ffmpeg，无法生成视频缩略图"))?;
-    for seek in ["1", "0"] {
+    // 短视频如果先试 -ss 1 会落到 EOF，失败后再跑一次 -ss 0，等于双倍 ffmpeg 启动。
+    // 已知时长时直接选一个更安全的首帧位置；未知时长仍保留 1 -> 0 的兼容回退。
+    let primary_seek = match duration {
+        Some(d) if d.is_finite() && d > 0.0 && d < 0.8 => "0",
+        Some(d) if d.is_finite() && d <= 1.5 => "0.5",
+        _ => "1",
+    };
+    let seeks: &[&str] = if primary_seek == "0" {
+        &["0"]
+    } else {
+        &[primary_seek, "0"]
+    };
+    for seek in seeks {
         let mut cmd = Command::new(&ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-ss", seek, "-i"])
             .arg(src)
@@ -549,6 +585,13 @@ pub fn drop_archive_thumb_cache(
 pub fn read_zip_entry(archive_path: &str, idx: i64) -> Result<Vec<u8>> {
     let mut zip = crate::zip_read::ZipFile::open(Path::new(archive_path))?;
     zip.read_entry(idx, 512 * 1024 * 1024)
+}
+
+/// 直接把压缩包条目流式解压到目标文件，避免大图收藏时先读进内存再写盘。
+pub fn extract_zip_entry(archive_path: &str, idx: i64, dest: &Path) -> Result<()> {
+    let mut zip = crate::zip_read::ZipFile::open(Path::new(archive_path))?;
+    zip.extract_entry_to_file(idx, dest, 512 * 1024 * 1024)?;
+    Ok(())
 }
 
 

@@ -189,6 +189,73 @@ const scanScopeLabel = computed(() => scan.status.value.scope || '整个图库')
 const scanStartedLabel = computed(() => formatDateTime(scan.status.value.started_at))
 const scanFinishedLabel = computed(() => formatDateTime(scan.status.value.finished_at))
 const scanStatus = scan.status
+const scanSection = ref<HTMLElement | null>(null)
+let scanScrollRoot: HTMLElement | null = null
+let scanLastCheckAt = 0
+let scanDetailVisible = false
+let scanDetailOwned = false
+
+function syncScanDetail() {
+  const shouldSubscribe = scanDetailVisible && Boolean(scanSection.value)
+  if (shouldSubscribe === scanDetailOwned) return
+  scanDetailOwned = shouldSubscribe
+  if (shouldSubscribe) {
+    scan.acquireDetail('settings-scan')
+  } else {
+    scan.releaseDetail('settings-scan')
+  }
+}
+
+function checkScanVisibility() {
+  if (!import.meta.client) return
+  const el = scanSection.value
+  if (!el) return
+  const now = Date.now()
+  if (now - scanLastCheckAt < 80) return
+  scanLastCheckAt = now
+  const rect = el.getBoundingClientRect()
+  const margin = 160
+  scanDetailVisible = rect.bottom >= -margin && rect.top <= window.innerHeight + margin
+  syncScanDetail()
+}
+
+function bindScanVisibility() {
+  if (!import.meta.client || !scanSection.value) return
+  unbindScanVisibility()
+  scanScrollRoot = document.querySelector<HTMLElement>('.main-panel')
+  scanScrollRoot?.addEventListener('scroll', checkScanVisibility, { passive: true })
+  window.addEventListener('scroll', checkScanVisibility, { passive: true })
+  window.addEventListener('resize', checkScanVisibility, { passive: true })
+  checkScanVisibility()
+}
+
+function unbindScanVisibility() {
+  if (!import.meta.client) return
+  scanScrollRoot?.removeEventListener('scroll', checkScanVisibility)
+  window.removeEventListener('scroll', checkScanVisibility)
+  window.removeEventListener('resize', checkScanVisibility)
+  scanScrollRoot = null
+  scanLastCheckAt = 0
+}
+
+watch(
+  scanSection,
+  (el) => {
+    if (!el) {
+      unbindScanVisibility()
+      scanDetailVisible = false
+      scanDetailOwned = false
+      scan.releaseDetail('settings-scan')
+      return
+    }
+    bindScanVisibility()
+  },
+  { flush: 'post' }
+)
+
+watch(scanActive, (active) => {
+  if (active && scanDetailVisible) scan.acquireDetail('settings-scan')
+})
 const scanCancelConfirmOpen = ref(false)
 const scanCancelBusy = ref(false)
 function requestScanCancel() {
@@ -217,6 +284,15 @@ watch(scanActive, (active) => {
 })
 const settings = ref<Settings | null>(null)
 const loading = ref(true)
+
+watch(loading, async (value) => {
+  if (value) return
+  await nextTick()
+  if (!scanSection.value) {
+    scanSection.value = document.querySelector<HTMLElement>('#settings-scan')
+  }
+  bindScanVisibility()
+})
 const saving = ref(false)
 const refreshing = ref(false)
 const refreshConfirmOpen = ref(false)
@@ -244,6 +320,8 @@ interface DbInfo {
   page_count: number
   freelist_count: number
   media_count: number
+  known?: boolean
+  measured_at?: string | null
 }
 interface CacheInfo {
   thumb_bytes: number
@@ -274,6 +352,7 @@ const cache = ref<CacheInfo>({
 const measuringImages = ref(false)
 const measuringArchive = ref(false)
 const measuringOrphans = ref(false)
+const measuringDb = ref(false)
 const optimizingDb = ref(false)
 const confirmOptimizeDbOpen = ref(false)
 const imageMeasureMb = ref(0)
@@ -1026,8 +1105,7 @@ async function refreshConfig(force = false) {
     await Promise.all([
       gallery.ensureConfig(true),
       loadCache(),
-      loadServerInfo(),
-      scan.refresh()
+      loadServerInfo()
     ])
     message.value = '配置已刷新。'
   } catch (e: any) {
@@ -1297,7 +1375,7 @@ async function save(): Promise<boolean> {
     }
     message.value = notes.length ? `设置已保存。${notes.join('；')}。` : '设置已保存。'
     markSaved()
-    await Promise.all([gallery.ensureConfig(true), loadCache(), loadServerInfo(), useScan().refresh()])
+    await Promise.all([gallery.ensureConfig(true), loadCache(), loadServerInfo()])
     notifyGalleryConfigChanged()
     return true
   } catch (e: any) {
@@ -1383,9 +1461,29 @@ function ensureDbCanOptimize() {
   return false
 }
 
+async function measureDb() {
+  if (measuringDb.value) return false
+  measuringDb.value = true
+  error.value = ''
+  try {
+    const result = await api<{ db: DbInfo | null }>('/api/cache/measure', {
+      method: 'POST',
+      body: { target: 'db' }
+    })
+    if (!result?.db) throw new Error('没有读到数据库统计结果')
+    cache.value = { ...cache.value, db: result.db }
+    return true
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '统计数据库大小失败'
+    return false
+  } finally {
+    measuringDb.value = false
+  }
+}
+
 async function requestOptimizeDb() {
-  if (!ensureDbCanOptimize() || optimizingDb.value) return
-  await loadCache()
+  if (!ensureDbCanOptimize() || optimizingDb.value || measuringDb.value) return
+  if (!(await measureDb())) return
   confirmOptimizeDbOpen.value = true
 }
 
@@ -1542,16 +1640,22 @@ async function confirmClearOrphanCache() {
 
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
-  await Promise.all([load(), loadCache(), loadServerInfo(), scan.ensure()])
+  await Promise.all([load(), loadCache(), loadServerInfo()])
   void maybeAutoCheck()
   autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
   await nextTick()
   bindTocScroll()
   bindRailResize()
+  if (!scanSection.value) {
+    scanSection.value = document.querySelector<HTMLElement>('#settings-scan')
+  }
+  bindScanVisibility()
 })
 
 onUnmounted(() => {
   window.removeEventListener('beforeunload', beforeUnload)
+  unbindScanVisibility()
+  scan.releaseDetail('settings-scan')
   if (autoCheckTimer) {
     clearInterval(autoCheckTimer)
     autoCheckTimer = null
@@ -1716,7 +1820,7 @@ onBeforeUnmount(() => {
             <span>这里是桌面客户端；图库页面不会在客户端内渲染，点「打开图库」会调用系统浏览器。</span>
           </div>
 
-      <section id="settings-scan" class="settings-section" :class="sectionClass('settings-scan')">
+      <section id="settings-scan" ref="scanSection" class="settings-section" :class="sectionClass('settings-scan')">
         <div class="settings-section-head">
           <h2>图库与扫描 <span v-if="isDesktopMode" class="settings-scope-tag is-common">通用</span></h2>
           <p>扫描根目录可以添加多个，每个目录分别决定扫描照片/视频还是压缩包，互不影响。</p>
@@ -2274,13 +2378,13 @@ onBeforeUnmount(() => {
             <div class="settings-label">
               <strong>数据库</strong>
               <span v-if="cache.db">
-                当前 {{ formatMb(cache.db.file_mb) }} MB<template v-if="cache.db.free_mb >= 0.1">，其中 {{ formatMb(cache.db.free_mb) }} MB 是可回收的空闲页</template><template v-else>，暂无可回收的空闲页</template>；共 {{ cache.db.media_count }} 条媒体索引。
+                上次统计 {{ formatMb(cache.db.file_mb) }} MB<template v-if="cache.db.measured_at">（{{ cache.db.measured_at }}）</template><template v-if="cache.db.free_mb >= 0.1">，其中 {{ formatMb(cache.db.free_mb) }} MB 是可回收的空闲页</template><template v-else>，暂无可回收的空闲页</template>；共 {{ cache.db.media_count }} 条媒体索引。
               </span>
-              <span v-else>SQLite 删除记录后不会自动缩小文件，定期优化可回收空间。</span>
+              <span v-else>尚未统计占用。点击“优化数据库”时会先统计当前大小，确认后再优化；SQLite 删除记录后不会自动缩小文件。</span>
             </div>
-            <button type="button" class="ghost-btn" :disabled="optimizingDb || scanBusy" @click="requestOptimizeDb">
-              <UIcon :name="optimizingDb ? 'i-lucide-loader-circle' : 'i-lucide-database'" :class="{ 'animate-spin': optimizingDb }" />
-              {{ optimizingDb ? '正在优化…' : '优化数据库' }}
+            <button type="button" class="ghost-btn" :disabled="optimizingDb || measuringDb || scanBusy" @click="requestOptimizeDb">
+              <UIcon :name="optimizingDb || measuringDb ? 'i-lucide-loader-circle' : 'i-lucide-database'" :class="{ 'animate-spin': optimizingDb || measuringDb }" />
+              {{ measuringDb ? '正在统计…' : optimizingDb ? '正在优化…' : '优化数据库' }}
             </button>
           </div>
         </div>

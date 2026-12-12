@@ -74,6 +74,48 @@ impl ZipFile {
     /// 读取一个条目并解压到内存。`max_bytes` 是解压后的硬上限，防止
     /// 异常 ZIP64 尺寸把进程内存打满。
     pub fn read_entry(&mut self, index: i64, max_bytes: u64) -> Result<Vec<u8>> {
+        let (entry, data_offset) = self.prepare_entry_read(index, max_bytes)?;
+        self.file.seek(SeekFrom::Start(data_offset))?;
+        let reader = (&mut self.file).take(entry.compressed_size);
+        let mut output = Vec::with_capacity(
+            usize::try_from(entry.size.min(max_bytes))
+                .unwrap_or(0)
+                .min(8 * 1024 * 1024),
+        );
+        match entry.method {
+            0 => {
+                read_limited(reader, &mut output, max_bytes)?;
+            }
+            8 => {
+                read_limited(DeflateDecoder::new(reader), &mut output, max_bytes)?;
+            }
+            other => bail!("压缩包条目使用了暂不支持的压缩方式 {}: {}", other, entry.name),
+        }
+        Ok(output)
+    }
+
+    /// 读取并流式写入目标文件。用于解压缓存和收藏复制；失败时由调用方清理半成品。
+    pub fn extract_entry_to_file(
+        &mut self,
+        index: i64,
+        dest: &Path,
+        max_bytes: u64,
+    ) -> Result<u64> {
+        let (entry, data_offset) = self.prepare_entry_read(index, max_bytes)?;
+        self.file.seek(SeekFrom::Start(data_offset))?;
+        let reader = (&mut self.file).take(entry.compressed_size);
+        let mut writer = BufWriter::new(File::create(dest)?);
+        let written = match entry.method {
+            0 => copy_limited(reader, &mut writer, max_bytes)?,
+            8 => copy_limited(DeflateDecoder::new(reader), &mut writer, max_bytes)?,
+            other => bail!("压缩包条目使用了暂不支持的压缩方式 {}: {}", other, entry.name),
+        };
+        writer.flush()?;
+        Ok(written)
+    }
+
+    /// 校验条目元数据并定位本地文件头之后的数据起点，供内存读取和流式读取共用。
+    fn prepare_entry_read(&mut self, index: i64, max_bytes: u64) -> Result<(ZipEntryMeta, u64)> {
         let entry = self
             .entry(index)
             .cloned()
@@ -117,38 +159,7 @@ impl ZipFile {
         if data_offset > self.file_len || data_end > self.file_len {
             bail!("ZIP 条目数据超出文件范围: {}", entry.name);
         }
-
-        self.file.seek(SeekFrom::Start(data_offset))?;
-        let reader = (&mut self.file).take(entry.compressed_size);
-        let mut output = Vec::with_capacity(
-            usize::try_from(entry.size.min(max_bytes))
-                .unwrap_or(0)
-                .min(8 * 1024 * 1024),
-        );
-        match entry.method {
-            0 => {
-                read_limited(reader, &mut output, max_bytes)?;
-            }
-            8 => {
-                read_limited(DeflateDecoder::new(reader), &mut output, max_bytes)?;
-            }
-            other => bail!("压缩包条目使用了暂不支持的压缩方式 {}: {}", other, entry.name),
-        }
-        Ok(output)
-    }
-
-    /// 读取并写入目标文件。用于解压缓存；失败时由调用方清理半成品。
-    pub fn extract_entry_to_file(
-        &mut self,
-        index: i64,
-        dest: &Path,
-        max_bytes: u64,
-    ) -> Result<u64> {
-        let bytes = self.read_entry(index, max_bytes)?;
-        let mut writer = BufWriter::new(File::create(dest)?);
-        writer.write_all(&bytes)?;
-        writer.flush()?;
-        Ok(bytes.len() as u64)
+        Ok((entry, data_offset))
     }
 }
 
@@ -159,6 +170,15 @@ fn read_limited(mut reader: impl Read, output: &mut Vec<u8>, max_bytes: u64) -> 
         bail!("压缩包条目解压后超过大小限制（{} 字节）", max_bytes);
     }
     Ok(())
+}
+
+fn copy_limited(mut reader: impl Read, writer: &mut impl Write, max_bytes: u64) -> Result<u64> {
+    let mut limited = (&mut reader).take(max_bytes.saturating_add(1));
+    let copied = std::io::copy(&mut limited, writer)?;
+    if copied > max_bytes {
+        bail!("压缩包条目解压后超过大小限制（{} 字节）", max_bytes);
+    }
+    Ok(copied)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -636,6 +656,11 @@ mod tests {
         assert_eq!(zip.entries().len(), 1);
         assert_eq!(zip.entries()[0].name, "image.jpg");
         assert_eq!(zip.read_entry(0, 1024).unwrap(), data);
+        let extracted = temp_zip_path("extracted");
+        let written = zip.extract_entry_to_file(0, &extracted, 1024).unwrap();
+        assert_eq!(written, data.len() as u64);
+        assert_eq!(std::fs::read(&extracted).unwrap(), data);
+        let _ = std::fs::remove_file(extracted);
         let _ = std::fs::remove_file(path);
     }
 

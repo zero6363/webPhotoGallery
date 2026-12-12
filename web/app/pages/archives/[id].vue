@@ -61,6 +61,12 @@ const deletingArchive = ref(false)
 const deleteError = ref('')
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
+// 详情使用独立的一页缓冲，避免翻页时修改下面的网格列表。
+const viewerEntries = ref<ArchiveEntry[]>([])
+const viewerStart = ref(0)
+const viewerLoading = ref(false)
+const resumeTargetGlobal = ref<number | null>(null)
+let restoreToken = 0
 const resumeAt = ref<number | null>(null)
 const suspendAutoLoad = ref(true)
 
@@ -95,7 +101,9 @@ function setArchiveRatio(entry: ArchiveEntry | undefined, ratio: number) {
   if (pageRatioOverrides.value[entry.index] === ratio) return
   pageRatioOverrides.value = { ...pageRatioOverrides.value, [entry.index]: ratio }
 }
-watch([() => archive.value?.id, page, readerSort, readerDir], () => {
+// 只在切换压缩包或排序方向时清空比例缓存。触底追加下一页时 page 会变化，
+// 但已经量过的卡片比例仍然有效，不能跟着整页重置。
+watch([() => archive.value?.id, readerSort, readerDir], () => {
   pageRatioOverrides.value = {}
 })
 function entryAt(index: number) {
@@ -105,7 +113,6 @@ const count = computed(() => totalEntries.value)
 const pathParts = computed(() => (archive.value?.path || '').split(/[\\/]+/).filter(Boolean))
 const pathName = computed(() => pathParts.value[pathParts.value.length - 1] || archive.value?.path || '')
 const pathParent = computed(() => pathParts.value.slice(0, -1).join('\\'))
-const currentEntry = computed(() => pageEntries.value[lightboxIndex.value] || null)
 const cacheReady = computed(() => archive.value?.cache?.ready === true)
 const extracting = computed(
   () => !cacheReady.value && cacheProgress.value?.running === true
@@ -358,7 +365,24 @@ useLoadMoreOnScroll({
 })
 
 function openAt(index: number) {
-  lightboxIndex.value = Math.min(Math.max(index, 0), Math.max(pageEntries.value.length - 1, 0))
+  const pageSize = Math.max(1, readerPageSize.value)
+  const bounded = Math.min(
+    Math.max(index, 0),
+    Math.max(pageEntries.value.length - 1, 0)
+  )
+  const listStart = (startPage.value - 1) * pageSize
+  const global = listStart + bounded
+  const targetPage = Math.floor(global / pageSize) + 1
+  const localStart = Math.max(0, (targetPage - startPage.value) * pageSize)
+  const pageItems = pageEntries.value.slice(localStart, localStart + pageSize)
+  viewerEntries.value = pageItems.length
+    ? pageItems
+    : pageEntries.value.slice(bounded, bounded + 1)
+  viewerStart.value = (targetPage - 1) * pageSize
+  viewerLoading.value = false
+  lightboxIndex.value = Math.max(0, global - viewerStart.value)
+  restoreToken += 1
+  resumeTargetGlobal.value = null
   lightboxOpen.value = true
   saveProgressAt(lightboxIndex.value)
   resumeAt.value = null
@@ -375,9 +399,117 @@ function postProgress(index: number) {
 }
 
 function saveProgressAt(position: number) {
-  const entry = pageEntries.value[position]
+  const entry = viewerEntries.value[position]
   if (!entry) return
   postProgress(entry.index)
+}
+
+async function fetchViewerPage(offset: number, limit: number) {
+  const archiveId = archive.value?.id || Number(route.params.id) || 0
+  if (!archiveId) return null
+  viewerLoading.value = true
+  try {
+    return await api<{ items: ArchiveEntry[]; total: number; has_more?: boolean }>(
+      `/api/archives/${archiveId}/entries`,
+      {
+        query: {
+          search: readerSearch.value.trim() || undefined,
+          sort: readerSort.value,
+          dir: readerDir.value,
+          offset,
+          limit
+        }
+      }
+    )
+  } catch {
+    return null
+  } finally {
+    viewerLoading.value = false
+  }
+}
+
+function nextPaint(timeout = 48) {
+  return new Promise<void>((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      resolve()
+    }
+    window.requestAnimationFrame(finish)
+    // 后台标签页会暂停 requestAnimationFrame，必须用定时器保底。
+    window.setTimeout(finish, timeout)
+  })
+}
+
+async function revealArchiveGlobal(global: number): Promise<boolean> {
+  if (!archive.value || deletingArchive.value) return false
+  const pageSize = Math.max(1, readerPageSize.value)
+  const target = Math.max(
+    0,
+    Math.min(Math.trunc(global), Math.max(totalEntries.value - 1, 0))
+  )
+  const targetPage = Math.min(
+    pageCount.value,
+    Math.floor(target / pageSize) + 1
+  )
+  const token = ++restoreToken
+  suspendAutoLoad.value = true
+  resumeTargetGlobal.value = target
+
+  try {
+    const base = (startPage.value - 1) * pageSize
+    const loaded = target >= base && target < base + pageEntries.value.length
+    if (!loaded) {
+      await loadReaderPage(targetPage)
+      await nextTick()
+    }
+    if (token !== restoreToken) return false
+
+    // 图片解码和 JustifiedGrid 回填尺寸可能会在下一页才稳定；按帧重试，
+    // 只重复定位同一个全局目标，不改变列表页码。
+    let found = false
+    for (let attempt = 0; attempt < 7; attempt++) {
+      if (token !== restoreToken) return false
+      await nextTick()
+      const currentBase = (startPage.value - 1) * pageSize
+      const localIndex = target - currentBase
+      const card = gridRef.value?.querySelector<HTMLElement>(
+        `[data-photo-index="${localIndex}"]`
+      )
+      if (card) {
+        jumpToCard(card, 'center')
+        card.focus({ preventScroll: true })
+        // 页面切换或详情关闭时卡片可能刚重建，补一次直接高亮，避免只依赖响应式类名。
+        card.classList.add('is-resume-target')
+        window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
+        found = true
+        break
+      }
+      await nextPaint(attempt < 2 ? 32 : 72)
+    }
+    if (found) {
+      window.setTimeout(() => {
+        if (token === restoreToken) resumeTargetGlobal.value = null
+      }, 1800)
+    } else {
+      resumeTargetGlobal.value = null
+    }
+    return found
+  } catch {
+    if (token === restoreToken) resumeTargetGlobal.value = null
+    return false
+  } finally {
+    window.setTimeout(() => {
+      if (token === restoreToken) suspendAutoLoad.value = false
+    }, 600)
+  }
+}
+
+async function restoreGridAfterViewer() {
+  if (!archive.value || deletingArchive.value) return
+  const global = viewerStart.value + lightboxIndex.value
+  await revealArchiveGlobal(global)
 }
 
 function jumpToCard(card: HTMLElement, block: ScrollLogicalPosition = 'center') {
@@ -389,27 +521,22 @@ function jumpToCard(card: HTMLElement, block: ScrollLogicalPosition = 'center') 
     block === 'start'
       ? cardRect.top - containerRect.top - 12
       : cardRect.top - containerRect.top - Math.max(12, (container.clientHeight - cardRect.height) / 2)
+  // 列表容器默认是 smooth 滚动；关闭详情需要立即落位，连续重试时不能
+  // 被平滑动画拖住，否则滚动位置会停在中间。
+  const previous = container.style.scrollBehavior
+  container.style.scrollBehavior = 'auto'
   container.scrollTop = Math.max(0, container.scrollTop + offset)
+  container.style.scrollBehavior = previous
 }
 
 async function resume() {
   if (resumeAt.value === null) return
-  const target = Math.max(0, Math.min(resumeAt.value, Math.max(totalEntries.value - 1, 0)))
-  const targetPage = Math.min(pageCount.value, Math.floor(target / readerPageSize.value) + 1)
-  suspendAutoLoad.value = true
-  await loadReaderPage(targetPage)
-  resumeAt.value = null
-  await nextTick()
-  const localIndex = target - (targetPage - 1) * readerPageSize.value
-  const card = gridRef.value?.querySelector<HTMLElement>(`[data-photo-index="${localIndex}"]`)
-  if (card) {
-    jumpToCard(card, 'center')
-    card.classList.add('is-resume-target')
-    window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
-  }
-  window.setTimeout(() => {
-    if (suspendAutoLoad.value) suspendAutoLoad.value = false
-  }, 600)
+  const target = Math.max(
+    0,
+    Math.min(resumeAt.value, Math.max(totalEntries.value - 1, 0))
+  )
+  const found = await revealArchiveGlobal(target)
+  if (found) resumeAt.value = null
 }
 
 function releaseAutoLoad() {
@@ -419,6 +546,8 @@ function releaseAutoLoad() {
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 watch(readerSearch, () => {
   if (searchTimer) clearTimeout(searchTimer)
+  resumeAt.value = null
+  resumeTargetGlobal.value = null
   searchTimer = setTimeout(() => {
     suspendAutoLoad.value = true
     void reloadReader().finally(() => {
@@ -430,29 +559,47 @@ watch(readerSearch, () => {
   }, 260)
 })
 
+watch([readerSort, readerDir], () => {
+  resumeAt.value = null
+  resumeTargetGlobal.value = null
+})
+
 watch(lightboxIndex, (index) => {
   if (!lightboxOpen.value) return
   saveProgressAt(index)
 })
 
+watch(lightboxOpen, (open, wasOpen) => {
+  if (!open && wasOpen) void restoreGridAfterViewer()
+})
+
 async function navigateArchiveLightbox(delta: number) {
-  if (entriesLoading.value) return
+  if (viewerLoading.value) return
   const next = lightboxIndex.value + delta
-  if (next >= 0 && next < pageEntries.value.length) {
+  if (next >= 0 && next < viewerEntries.value.length) {
     lightboxIndex.value = next
     return
   }
-  if (delta < 0 && startPage.value > 1) {
-    await loadReaderPage(startPage.value - 1)
-    await nextTick()
-    lightboxIndex.value = Math.max(0, pageEntries.value.length - 1)
+
+  const pageSize = Math.max(1, readerPageSize.value)
+  if (delta < 0) {
+    if (viewerStart.value <= 0) return
+    const offset = Math.max(0, viewerStart.value - pageSize)
+    const data = await fetchViewerPage(offset, pageSize)
+    if (!data?.items.length) return
+    viewerEntries.value = data.items
+    viewerStart.value = offset
+    lightboxIndex.value = data.items.length - 1
     return
   }
-  if (delta > 0 && hasMore.value) {
-    await loadReaderMore()
-    await nextTick()
-    if (next < pageEntries.value.length) lightboxIndex.value = next
-  }
+
+  const offset = viewerStart.value + viewerEntries.value.length
+  if (offset >= totalEntries.value) return
+  const data = await fetchViewerPage(offset, pageSize)
+  if (!data?.items.length) return
+  viewerEntries.value = data.items
+  viewerStart.value = offset
+  lightboxIndex.value = 0
 }
 
 onMounted(async () => {
@@ -602,9 +749,9 @@ onBeforeUnmount(() => {
             <span><b>{{ formatBytes(archive.size) }}</b> 文件大小</span>
             <span><b>{{ formatDateTime(new Date(archive.mtime * 1000).toISOString()) }}</b></span>
           </div>
-          <button v-if="resumeAt !== null && resumeAt > 0" type="button" class="archive-resume-link" @click="resume">
+          <button v-if="resumeAt !== null && resumeAt > 0 && totalEntries > 0" type="button" class="archive-resume-link" @click="resume">
             <UIcon name="i-lucide-history" />
-            <span>上次列表看到第 {{ resumeAt + 1 }} 张</span>
+            <span>上次列表看到第 {{ Math.min(resumeAt + 1, totalEntries) }} 张</span>
             <b>继续查看</b>
           </button>
         </div>
@@ -697,7 +844,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          :key="`${archive.id}-${page}-${readerSort}-${readerDir}`"
+          :key="`${archive.id}-${readerSort}-${readerDir}`"
           class="photo-grid archive-photo-grid"
           :class="[layoutClass, { 'is-sparse': sparseGrid }]"
           :style="{ '--cols': effectiveColumns }"
@@ -713,6 +860,8 @@ onBeforeUnmount(() => {
                 :archive-id="archive.id"
                 :entry="entryAt(index)"
                 :data-photo-index="index"
+                :data-global-index="(startPage - 1) * readerPageSize + index"
+                :class="{ 'is-resume-target': (startPage - 1) * readerPageSize + index === resumeTargetGlobal }"
                 @ratio="setArchiveRatio(entryAt(index), $event)"
                 @open="openAt(index)"
               />
@@ -723,8 +872,10 @@ onBeforeUnmount(() => {
               v-for="(entry, i) in pageEntries"
               :key="entry.index"
               :data-photo-index="i"
+              :data-global-index="(startPage - 1) * readerPageSize + i"
               :archive-id="archive.id"
               :entry="entry"
+              :class="{ 'is-resume-target': (startPage - 1) * readerPageSize + i === resumeTargetGlobal }"
               @open="openAt(i)"
             />
           </template>
@@ -765,10 +916,10 @@ onBeforeUnmount(() => {
       :archive-id="archive?.id || 0"
       :archive-name="archive?.name || ''"
       :archive-path="archive?.path || ''"
-      :entries="pageEntries"
+      :entries="viewerEntries"
       :total="totalEntries"
-      :start="(startPage - 1) * readerPageSize"
-      :navigating="entriesLoading"
+      :start="viewerStart"
+      :navigating="viewerLoading"
       @navigate="navigateArchiveLightbox"
     />
   </div>

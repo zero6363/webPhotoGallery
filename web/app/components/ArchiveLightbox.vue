@@ -459,7 +459,7 @@ function onKey(event: KeyboardEvent) {
 }
 
 watch(
-  () => props.index,
+  [() => props.index, () => props.entries],
   () => {
     loaded.value = false
     failed.value = false
@@ -504,7 +504,9 @@ watch(
       const target = opener
       opener = null
       await nextTick()
-      target?.focus()
+      // 关闭后由父页面决定列表定位；这里不要再用 focus() 把列表滚回
+      // 打开详情时的那张卡片，否则会覆盖父页面的目标位置。
+      target?.focus({ preventScroll: true })
     }
   }
 )
@@ -613,10 +615,10 @@ onBeforeUnmount(() => {
             title="在新标签打开原图"
             aria-label="在新标签打开原图"
           >
-            <UIcon name="i-lucide-external-link" />
+            <LightboxIcon name="external-link" />
           </a>
           <a :href="downloadUrl" class="lightbox-btn" title="下载原文件" aria-label="下载原文件">
-            <UIcon name="i-lucide-download" />
+            <LightboxIcon name="download" />
           </a>
         </div>
         <button
@@ -639,7 +641,7 @@ onBeforeUnmount(() => {
           aria-label="关闭预览"
           @click="close"
         >
-          <UIcon name="i-lucide-x" />
+          <LightboxIcon name="x" />
         </button>
       </header>
 

@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::db::{ArchiveEntryRow, MediaFull, MediaUpsert};
 use crate::media;
-use crate::state::{AppState, ScanStatus};
+use crate::state::{AppState, ScanStatus, ScanSummary};
 use crate::thumbs;
 use crate::util;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1563,6 +1563,7 @@ fn prepare_media(
         height: probe.height,
         duration: probe.duration,
         thumb_key: key,
+        orientation: probe.orientation,
     };
     Ok(PreparedMedia {
         outcome: if existing.is_some() {
@@ -1612,4 +1613,9 @@ fn file_mtime(meta: &fs::Metadata) -> (i64, i64) {
 
 pub fn status(state: &AppState) -> ScanStatus {
     state.scan.lock().map(|s| s.clone()).unwrap_or_default()
+}
+
+/// 顶部状态按钮使用的轻量快照；不包含队列与耗时明细。
+pub fn summary(state: &AppState) -> ScanSummary {
+    state.scan_summary()
 }

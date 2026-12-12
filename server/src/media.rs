@@ -2,7 +2,7 @@ use crate::util::sha256_hex;
 use anyhow::Result;
 use exif::{In, Reader, Tag};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
@@ -19,12 +19,24 @@ pub fn thumb_key(path: &str, size: i64, mtime_ns: i64) -> String {
 
 /// 只读取尺寸与方向。拍摄时间不再解析：列表统一使用文件创建时间和修改时间。
 pub fn probe_image(path: &Path) -> Probe {
-    let mut probe = Probe::default();
-    if let Ok(reader) = image::ImageReader::open(path) {
-        if let Ok(reader) = reader.with_guessed_format() {
-            if let Ok((w, h)) = reader.into_dimensions() {
-                probe.width = w;
-                probe.height = h;
+    // 1 表示“无旋转/未发现 EXIF 方向”。新记录直接存 1，缩略图阶段就不必为了
+    // 一张没有 EXIF 的普通照片再打开一次文件；旧记录仍是 0，才走回退解析。
+    let mut probe = Probe {
+        orientation: 1,
+        ..Probe::default()
+    };
+    // 同一文件句柄先读 EXIF，再 seek 回开头读图片尺寸；避免每张图 open 两次。
+    if let Ok(file) = File::open(path) {
+        let mut buf = BufReader::new(file);
+        if let Some(v) = read_orientation(&mut buf) {
+            probe.orientation = v;
+        }
+        if buf.seek(SeekFrom::Start(0)).is_ok() {
+            if let Ok(reader) = image::ImageReader::new(buf).with_guessed_format() {
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    probe.width = w;
+                    probe.height = h;
+                }
             }
         }
     }
@@ -35,27 +47,19 @@ pub fn probe_image(path: &Path) -> Probe {
             probe.height = h;
         }
     }
-    if let Ok(file) = File::open(path) {
-        let mut buf = BufReader::new(file);
-        if let Ok(exif) = Reader::new().read_from_container(&mut buf) {
-            if let Some(v) = exif
-                .get_field(Tag::Orientation, In::PRIMARY)
-                .and_then(|f| f.value.get_uint(0))
-            {
-                probe.orientation = v as u8;
-            }
-        }
-    }
     probe
 }
 
-pub fn orientation(path: &Path) -> Option<u8> {
-    let file = File::open(path).ok()?;
-    let mut buf = BufReader::new(file);
-    let exif = Reader::new().read_from_container(&mut buf).ok()?;
+fn read_orientation<R: BufRead + Seek>(reader: &mut R) -> Option<u8> {
+    let exif = Reader::new().read_from_container(reader).ok()?;
     exif.get_field(Tag::Orientation, In::PRIMARY)
         .and_then(|f| f.value.get_uint(0))
         .map(|v| v as u8)
+}
+
+pub fn orientation(path: &Path) -> Option<u8> {
+    let mut buf = BufReader::new(File::open(path).ok()?);
+    read_orientation(&mut buf)
 }
 
 pub fn probe_video(path: &Path, ffmpeg: Option<&Path>) -> Probe {

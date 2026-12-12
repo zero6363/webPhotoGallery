@@ -87,6 +87,8 @@ pub struct MediaFull {
     pub mtime: i64,
     pub mtime_ns: i64,
     pub created_at: i64,
+    pub duration: Option<f64>,
+    pub orientation: u8,
 }
 
 fn media_full_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaFull> {
@@ -101,6 +103,8 @@ fn media_full_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaFull> {
         mtime: r.get(7)?,
         mtime_ns: r.get(8)?,
         created_at: r.get(9)?,
+        duration: r.get(10)?,
+        orientation: r.get::<_, i64>(11)? as u8,
     })
 }
 
@@ -119,11 +123,13 @@ pub struct MediaUpsert {
     pub height: u32,
     pub duration: Option<f64>,
     pub thumb_key: String,
+    /// EXIF 方向。0 表示旧记录尚未回填；缩略图遇到 0 时才回退到重新解析 EXIF。
+    pub orientation: u8,
 }
 
 const UPSERT_MEDIA_SQL: &str = r#"INSERT INTO media
-   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, missing, indexed_at)
-   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0, datetime('now','localtime'))
+   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, orientation, missing, indexed_at)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, datetime('now','localtime'))
    ON CONFLICT(path) DO UPDATE SET
      source = excluded.source,
      name = excluded.name,
@@ -137,12 +143,37 @@ const UPSERT_MEDIA_SQL: &str = r#"INSERT INTO media
      height = excluded.height,
      duration = excluded.duration,
      thumb_key = excluded.thumb_key,
+     orientation = excluded.orientation,
      missing = 0,
      indexed_at = excluded.indexed_at"#;
 
+/// 批量写入时直接回传落库后的完整行，避免写完 256 条再按路径逐条 SELECT。
+/// SQLite 3.35+ 支持 INSERT ... ON CONFLICT ... RETURNING；本项目使用 bundled。
+const UPSERT_MEDIA_RETURNING_SQL: &str = r#"INSERT INTO media
+   (path, source, name, folder, kind, size, mtime, mtime_ns, created_at, width, height, duration, thumb_key, orientation, missing, indexed_at)
+   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, datetime('now','localtime'))
+   ON CONFLICT(path) DO UPDATE SET
+     source = excluded.source,
+     name = excluded.name,
+     folder = excluded.folder,
+     kind = excluded.kind,
+     size = excluded.size,
+     mtime = excluded.mtime,
+     mtime_ns = excluded.mtime_ns,
+     created_at = excluded.created_at,
+     width = excluded.width,
+     height = excluded.height,
+     duration = excluded.duration,
+     thumb_key = excluded.thumb_key,
+     orientation = excluded.orientation,
+     missing = 0,
+     indexed_at = excluded.indexed_at
+   RETURNING id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime,
+             COALESCE(mtime_ns, 0), created_at, duration, COALESCE(orientation, 0)"#;
+
 const SELECT_MEDIA_BY_PATH_SQL: &str =
     "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime,
-            COALESCE(mtime_ns, 0), created_at
+            COALESCE(mtime_ns, 0), created_at, duration, COALESCE(orientation, 0)
      FROM media WHERE path = ?1";
 
 #[derive(Debug, Clone)]
@@ -241,6 +272,7 @@ impl Db {
                 width INTEGER NOT NULL DEFAULT 0,
                 height INTEGER NOT NULL DEFAULT 0,
                 duration REAL,
+                orientation INTEGER NOT NULL DEFAULT 0,
                 thumb_key TEXT,
                 missing INTEGER NOT NULL DEFAULT 0,
                 indexed_at TEXT
@@ -353,6 +385,19 @@ impl Db {
             )?;
             // 已有记录用修改时间兜底，避免排序里出现 0。
             conn.execute("UPDATE media SET created_at = mtime WHERE created_at = 0", [])?;
+        }
+        // 旧库没有 orientation：补 0（未知）。缩略图遇到 0 时才重新解析 EXIF，
+        // 新扫描记录会直接写入方向，生成缩略图不再二次打开文件。
+        let has_orientation = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "orientation")
+        };
+        if !has_orientation {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN orientation INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
         }
         // 拍摄时间已下线：删除旧索引与旧列（SQLite 3.35+ 支持 DROP COLUMN）。
         let _ = conn.execute("DROP INDEX IF EXISTS idx_media_taken", []);
@@ -544,7 +589,7 @@ impl Db {
         let conn = self.read();
         conn.query_row(
             "SELECT id, path, source, name, kind, COALESCE(thumb_key, ''), size, mtime,
-                    COALESCE(mtime_ns, 0), created_at
+                    COALESCE(mtime_ns, 0), created_at, duration, COALESCE(orientation, 0)
              FROM media WHERE id = ?1",
             [id],
             media_full_from_row,
@@ -601,7 +646,8 @@ impl Db {
                 item.width,
                 item.height,
                 item.duration,
-                item.thumb_key
+                item.thumb_key,
+                item.orientation
             ],
         )?;
         Ok(())
@@ -609,37 +655,37 @@ impl Db {
 
     /// 扫描时批量写入新增/更新记录。一个事务内完成所有 upsert，并返回落库后的
     /// 完整记录，供缩略图生成直接复用，避免每处理一个文件就单独开事务。
+    ///
+    /// 这里用 RETURNING 直接拿到写入后的行，不再对每个 path 执行一次 SELECT。
     pub fn upsert_media_batch(&self, items: &[MediaUpsert]) -> Result<Vec<MediaFull>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(UPSERT_MEDIA_SQL)?;
-            for item in items {
-                stmt.execute(params![
-                    item.path,
-                    item.source,
-                    item.name,
-                    item.folder,
-                    item.kind,
-                    item.size,
-                    item.mtime,
-                    item.mtime_ns,
-                    item.created_at,
-                    item.width,
-                    item.height,
-                    item.duration,
-                    item.thumb_key
-                ])?;
-            }
-        }
         let mut rows = Vec::with_capacity(items.len());
         {
-            let mut stmt = tx.prepare(SELECT_MEDIA_BY_PATH_SQL)?;
+            let mut stmt = tx.prepare(UPSERT_MEDIA_RETURNING_SQL)?;
             for item in items {
-                rows.push(stmt.query_row([&item.path], media_full_from_row)?);
+                rows.push(stmt.query_row(
+                    params![
+                        item.path,
+                        item.source,
+                        item.name,
+                        item.folder,
+                        item.kind,
+                        item.size,
+                        item.mtime,
+                        item.mtime_ns,
+                        item.created_at,
+                        item.width,
+                        item.height,
+                        item.duration,
+                        item.thumb_key,
+                        item.orientation
+                    ],
+                    media_full_from_row,
+                )?);
             }
         }
         tx.commit()?;

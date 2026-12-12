@@ -3,7 +3,7 @@ use crate::auth;
 use crate::config::ScanRootOption;
 use crate::db::MediaItem;
 use crate::db::MediaFull;
-use crate::db::{ArchiveEntryRow, ArchiveFull};
+use crate::db::{ArchiveEntryRow, ArchiveFull, DbStats};
 use crate::migrate;
 use crate::scan;
 use crate::state::{detect_ffmpeg, ffmpeg_cached_version, AppState};
@@ -370,6 +370,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{id}/delete", post(delete_media_item))
         .route("/api/scan", post(scan_start))
         .route("/api/scan/status", get(scan_status))
+        .route("/api/scan/summary", get(scan_summary))
         .route("/api/scan/cancel", post(scan_cancel))
         .route("/api/migrate/preview", post(migrate_preview))
         .route("/api/migrate/start", post(migrate_start))
@@ -2006,6 +2007,13 @@ async fn set_archive_entry_favorite(
     let dir = cfg.path(&state.base, &folder);
     let archive_path = archive.path.clone();
     let entry_idx = entry.idx;
+    // 打开压缩包阅读页时通常已经把条目解压到缓存；收藏优先直接复制缓存，
+    // 避免再从 ZIP 解压一遍大图，也避免和后台解压任务争抢同一个压缩包。
+    let cached_path = archive_cache::entry_path(
+        &archive_cache::cache_dir(&state, &archive),
+        entry_idx,
+        &entry.name,
+    );
     let display_name = Path::new(&entry.name)
         .file_name()
         .map(|value| value.to_string_lossy().to_string())
@@ -2014,10 +2022,22 @@ async fn set_archive_entry_favorite(
     let favorite_name = display_name.clone();
     let st = state.clone();
     let copy = tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
-        let bytes = thumbs::read_zip_entry(&archive_path, entry_idx)?;
         std::fs::create_dir_all(&dir)?;
         let dest = unique_target(&dir, &favorite_name);
-        std::fs::write(&dest, bytes)?;
+        let tmp = dest.with_extension(format!("{}.part", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let cached_ok = cached_path.is_file()
+            && std::fs::metadata(&cached_path)
+                .map(|meta| meta.len() > 0)
+                .unwrap_or(false)
+            && std::fs::copy(&cached_path, &tmp).is_ok();
+        if !cached_ok {
+            thumbs::extract_zip_entry(&archive_path, entry_idx, &tmp)?;
+        }
+        if let Err(err) = std::fs::rename(&tmp, &dest) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
         let copy_path = util::path_string(&dest);
         if let Err(err) = st.db.set_media_name_alias(&copy_path, &favorite_name) {
             let _ = std::fs::remove_file(&dest);
@@ -2648,7 +2668,16 @@ async fn scan_start(
 }
 
 async fn scan_status(State(state): State<AppState>) -> impl IntoResponse {
-    Json(json!(scan::status(&state)))
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (headers, Json(json!(scan::status(&state))))
+}
+
+/// 顶部扫描按钮使用：只返回进度判断字段，不包含队列和耗时明细。
+async fn scan_summary(State(state): State<AppState>) -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (headers, Json(scan::summary(&state)))
 }
 
 async fn scan_cancel(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
@@ -3409,6 +3438,13 @@ async fn ffmpeg_test(
 const CACHE_IMAGE_BYTES_META: &str = "cache_image_bytes";
 const CACHE_ARCHIVE_BYTES_META: &str = "cache_archive_bytes";
 const CACHE_MEASURED_AT_META: &str = "cache_measured_at";
+const DB_STATS_FILE_BYTES_META: &str = "db_stats_file_bytes";
+const DB_STATS_FREE_BYTES_META: &str = "db_stats_free_bytes";
+const DB_STATS_PAGE_SIZE_META: &str = "db_stats_page_size";
+const DB_STATS_PAGE_COUNT_META: &str = "db_stats_page_count";
+const DB_STATS_FREELIST_COUNT_META: &str = "db_stats_freelist_count";
+const DB_STATS_MEDIA_COUNT_META: &str = "db_stats_media_count";
+const DB_STATS_MEASURED_AT_META: &str = "db_stats_measured_at";
 
 fn cached_cache_bytes(state: &AppState, key: &str) -> u64 {
     state
@@ -3450,24 +3486,77 @@ fn cache_info_json(state: &AppState) -> JsonValue {
         // 只有统计过一次才展示数字，避免把“未统计”误显示成 0 MB。
         "known": measured_at.is_some(),
         "measured_at": measured_at,
-        "db": db_stats_json(state),
+        // 数据库大小同样不在设置页请求时实时查询，只返回上次统计值。
+        "db": cached_db_stats_json(state),
     })
 }
 
-fn db_stats_json(state: &AppState) -> JsonValue {
-    match state.db.stats(&state.base.join("gallery.db")) {
-        Ok(stats) => json!({
-            "file_bytes": stats.file_bytes,
-            "file_mb": mb(stats.file_bytes),
-            "free_bytes": stats.free_bytes,
-            "free_mb": mb(stats.free_bytes),
-            "page_size": stats.page_size,
-            "page_count": stats.page_count,
-            "freelist_count": stats.freelist_count,
-            "media_count": stats.media_count,
-        }),
-        Err(_) => JsonValue::Null,
-    }
+fn cached_db_u64(state: &AppState, key: &str) -> u64 {
+    state
+        .db
+        .get_meta(key)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn cached_db_i64(state: &AppState, key: &str) -> i64 {
+    state
+        .db
+        .get_meta(key)
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
+fn db_stats_measured_at(state: &AppState) -> Option<String> {
+    state
+        .db
+        .get_meta(DB_STATS_MEASURED_AT_META)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn store_db_stats(state: &AppState, stats: &DbStats) {
+    let _ = state
+        .db
+        .set_meta(DB_STATS_FILE_BYTES_META, &stats.file_bytes.to_string());
+    let _ = state
+        .db
+        .set_meta(DB_STATS_FREE_BYTES_META, &stats.free_bytes.to_string());
+    let _ = state
+        .db
+        .set_meta(DB_STATS_PAGE_SIZE_META, &stats.page_size.to_string());
+    let _ = state
+        .db
+        .set_meta(DB_STATS_PAGE_COUNT_META, &stats.page_count.to_string());
+    let _ = state.db.set_meta(
+        DB_STATS_FREELIST_COUNT_META,
+        &stats.freelist_count.to_string(),
+    );
+    let _ = state
+        .db
+        .set_meta(DB_STATS_MEDIA_COUNT_META, &stats.media_count.to_string());
+    let _ = state
+        .db
+        .set_meta(DB_STATS_MEASURED_AT_META, &util::now_local_string());
+}
+
+fn cached_db_stats_json(state: &AppState) -> JsonValue {
+    let Some(measured_at) = db_stats_measured_at(state) else {
+        return JsonValue::Null;
+    };
+    let file_bytes = cached_db_u64(state, DB_STATS_FILE_BYTES_META);
+    let free_bytes = cached_db_u64(state, DB_STATS_FREE_BYTES_META);
+    json!({
+        "file_bytes": file_bytes,
+        "file_mb": mb(file_bytes),
+        "free_bytes": free_bytes,
+        "free_mb": mb(free_bytes),
+        "page_size": cached_db_i64(state, DB_STATS_PAGE_SIZE_META),
+        "page_count": cached_db_i64(state, DB_STATS_PAGE_COUNT_META),
+        "freelist_count": cached_db_i64(state, DB_STATS_FREELIST_COUNT_META),
+        "media_count": cached_db_i64(state, DB_STATS_MEDIA_COUNT_META),
+        "known": true,
+        "measured_at": measured_at,
+    })
 }
 
 async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
@@ -3475,15 +3564,24 @@ async fn cache_info(State(state): State<AppState>) -> impl IntoResponse {
     Json(cache_info_json(&state))
 }
 
+async fn measure_db_stats(state: &AppState) -> Result<DbStats, ApiError> {
+    let st = state.clone();
+    let path = st.base.join("gallery.db");
+    tokio::task::spawn_blocking(move || st.db.stats(&path))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("读取数据库信息失败: {e}"),
+            )
+        })
+}
+
 async fn db_optimize(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
     ensure_db_idle(&state)?;
-    let path = state.base.join("gallery.db");
-    let before = state.db.stats(&path).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("读取数据库信息失败: {e}"),
-        )
-    })?;
+    let before = measure_db_stats(&state).await?;
+    store_db_stats(&state, &before);
     let started = Instant::now();
     let st = state.clone();
     tokio::task::spawn_blocking(move || st.db.optimize())
@@ -3495,12 +3593,8 @@ async fn db_optimize(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
                 format!("优化数据库失败: {e}"),
             )
         })?;
-    let after = state.db.stats(&path).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("读取数据库信息失败: {e}"),
-        )
-    })?;
+    let after = measure_db_stats(&state).await?;
+    store_db_stats(&state, &after);
     let freed = before.file_bytes.saturating_sub(after.file_bytes);
     Ok(Json(json!({
         "ok": true,
@@ -3511,7 +3605,7 @@ async fn db_optimize(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
         "freed_bytes": freed,
         "freed_mb": mb(freed),
         "duration_ms": started.elapsed().as_millis() as u64,
-        "db": db_stats_json(&state),
+        "db": cached_db_stats_json(&state),
     })))
 }
 
@@ -3524,8 +3618,13 @@ async fn cache_measure(
     State(state): State<AppState>,
     Json(payload): Json<CacheMeasurePayload>,
 ) -> ApiResult<Json<JsonValue>> {
-    ensure_cache_idle(&state)?;
-    match payload.target.trim().to_ascii_lowercase().as_str() {
+    let target = payload.target.trim().to_ascii_lowercase();
+    if target == "db" {
+        ensure_db_idle(&state)?;
+    } else {
+        ensure_cache_idle(&state)?;
+    }
+    match target.as_str() {
         "images" => {
             let st = state.clone();
             let image = tokio::task::spawn_blocking(move || thumbs::image_cache_size_bytes(&st))
@@ -3578,6 +3677,15 @@ async fn cache_measure(
                 "archive_mb": mb(archive_bytes),
                 "media_cleaned": media_cleaned,
                 "archives_cleaned": archives_cleaned,
+            })))
+        }
+        "db" => {
+            let stats = measure_db_stats(&state).await?;
+            store_db_stats(&state, &stats);
+            Ok(Json(json!({
+                "ok": true,
+                "target": "db",
+                "db": cached_db_stats_json(&state),
             })))
         }
         _ => Err(ApiError::new(
