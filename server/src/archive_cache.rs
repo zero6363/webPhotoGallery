@@ -5,8 +5,11 @@ use anyhow::{anyhow, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 const READY_MARKER: &str = ".ready";
+/// 解压被删除流程中止时返回的错误信息；外部据此判断要走"收尾"而不是报错。
+const CACHE_CANCELLED: &str = "压缩包已删除，解压已中止";
 /// 解压完成后记录文件数与字节数，之后轮询缓存状态只读这两个数字，
 /// 不再对缓存目录做 WalkDir + 逐文件 metadata。
 const STATS_MARKER: &str = ".stats";
@@ -177,6 +180,10 @@ pub fn ensure_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<A
         state.finish_archive_progress(archive.id, None);
         return Ok(cache_info(state, archive));
     }
+    // 压缩包已被删除、解压线程只是还没来得及退出：直接放弃，不再重建目录。
+    if state.archive_cache_cancel_requested(archive.id) {
+        return Err(anyhow!(CACHE_CANCELLED));
+    }
 
     let entries = state.db.archive_entries(archive.id, true);
     let bytes_total = entries
@@ -185,14 +192,70 @@ pub fn ensure_archive_cache(state: &AppState, archive: &ArchiveFull) -> Result<A
         .sum::<u64>();
     state.begin_archive_progress(archive.id, entries.len(), bytes_total);
     let result = extract_archive(state, archive, &dir);
-    if let Err(err) = &result {
-        let _ = state.db.set_archive_cache_ready(archive.id, false);
-        state.finish_archive_progress(archive.id, Some(err.to_string()));
-    } else {
-        let _ = state.db.set_archive_cache_ready(archive.id, true);
-        state.finish_archive_progress(archive.id, None);
+    match &result {
+        Err(err) if is_cancelled_error(err) => {
+            // 删除流程在等这条任务彻底退出；半成品目录由这里收掉，
+            // 否则会留下永远没人清理的孤儿缓存。
+            if dir.exists() {
+                let _ = thumbs::remove_dir_all_retry(&dir);
+            }
+            let _ = state.db.set_archive_cache_ready(archive.id, false);
+            state.finish_archive_progress(archive.id, Some(CACHE_CANCELLED.into()));
+        }
+        Err(err) => {
+            let _ = state.db.set_archive_cache_ready(archive.id, false);
+            state.finish_archive_progress(archive.id, Some(err.to_string()));
+        }
+        Ok(_) => {
+            let _ = state.db.set_archive_cache_ready(archive.id, true);
+            state.finish_archive_progress(archive.id, None);
+        }
     }
     result
+}
+
+fn is_cancelled_error(err: &anyhow::Error) -> bool {
+    err.to_string() == CACHE_CANCELLED
+}
+
+/// 删除压缩包前的收尾：把任务从队列摘掉；若它正在解压，就请求中止并等线程
+/// 释放压缩包句柄、收掉半成品目录。返回 true 表示可以安全删除缓存和源文件；
+/// false 表示等超时（单个超大条目仍在写盘），调用方应提示用户稍后重试。
+///
+/// 成功时**保留**取消标记，调用方删除完数据库记录后再 clear：这期间详情页
+/// 轮询不会把同一个压缩包重新排进解压队列，避免删完目录又被重建。
+pub fn cancel_pending_job(state: &AppState, id: i64, timeout: Duration) -> bool {
+    if let Ok(mut queue) = state.archive_cache_queue.lock() {
+        queue.retain(|queued| *queued != id);
+        let ids: Vec<i64> = queue.iter().copied().collect();
+        drop(queue);
+        state.set_archive_queue_positions(&ids);
+    }
+
+    let running = || {
+        state.archive_cache_active_id() == Some(id)
+            || state
+                .archive_progress_for(id)
+                .is_some_and(|progress| progress.running)
+    };
+    if !running() {
+        state.request_archive_cache_cancel(id);
+        state.remove_archive_progress(id);
+        return true;
+    }
+
+    state.request_archive_cache_cancel(id);
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+    while Instant::now() < deadline {
+        if !running() {
+            state.remove_archive_progress(id);
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // 超时后撤回取消请求，让解压继续正常完成（缓存仍可用），避免半途而废。
+    state.clear_archive_cache_cancel(id);
+    false
 }
 
 /// 把压缩包解压缓存加入全局串行队列。解压本身很重，允许多个压缩包
@@ -201,6 +264,10 @@ pub fn enqueue_archive_cache(state: &AppState, archive: &ArchiveFull) -> bool {
     if is_cached(state, archive) {
         let _ = state.db.set_archive_cache_ready(archive.id, true);
         state.finish_archive_progress(archive.id, None);
+        return false;
+    }
+    // 已被标记删除的压缩包不再排新任务，否则删除后又会重建缓存目录。
+    if state.archive_cache_cancel_requested(archive.id) {
         return false;
     }
     if state
@@ -240,7 +307,12 @@ fn archive_cache_worker(state: AppState) {
             let Ok(mut queue) = state.archive_cache_queue.lock() else {
                 return;
             };
-            queue.pop_front()
+            let id = queue.pop_front();
+            // 在队列锁内登记"当前任务"，删除流程拿到队列锁后不会误判成空闲。
+            if let Some(id) = id {
+                state.set_archive_cache_active(Some(id));
+            }
+            id
         };
         let Some(id) = id else {
             state
@@ -272,15 +344,20 @@ fn archive_cache_worker(state: AppState) {
         let archive = state.db.archive_by_id(id);
         match archive {
             Some(archive) => {
-                let dir = cache_dir(&state, &archive);
-                if is_ready(&dir) {
-                    state.finish_archive_progress(archive.id, None);
+                if state.archive_cache_cancel_requested(archive.id) {
+                    state.finish_archive_progress(archive.id, Some(CACHE_CANCELLED.into()));
                 } else {
-                    let _ = ensure_archive_cache(&state, &archive);
+                    let dir = cache_dir(&state, &archive);
+                    if is_ready(&dir) {
+                        state.finish_archive_progress(archive.id, None);
+                    } else {
+                        let _ = ensure_archive_cache(&state, &archive);
+                    }
                 }
             }
             None => state.finish_archive_progress(id, Some("压缩包已不存在".into())),
         }
+        state.set_archive_cache_active(None);
 
         let has_more = state
             .archive_cache_queue
@@ -367,6 +444,11 @@ fn extract_archive(
         let mut zip = crate::zip_read::ZipFile::open(Path::new(&archive.path))
             .with_context(|| format!("读取压缩包失败: {}", archive.path))?;
         for entry in &entries {
+            // 用户删除了压缩包：在每个条目边界退出，尽快把句柄放掉，
+            // 让删除流程能立刻移走源文件。
+            if state.archive_cache_cancel_requested(archive.id) {
+                return Err(anyhow!(CACHE_CANCELLED));
+            }
             state.update_archive_progress(archive.id, done, bytes_done, &entry.name);
             let dest = entry_path(dir, entry.index, &entry.name);
             let entry_bytes = entry.size.max(0) as u64;

@@ -232,6 +232,12 @@ pub struct AppState {
     pub archive_progress: Arc<Mutex<HashMap<i64, ArchiveProgress>>>,
     pub archive_cache_queue: Arc<Mutex<VecDeque<i64>>>,
     pub archive_cache_worker_running: Arc<AtomicBool>,
+    /// 解压线程当前正在处理的压缩包 id。删除压缩包时要等它退出，
+    /// 否则删除缓存目录与解压写入会互相踩：目录被删掉后又被重建，
+    /// 留下永远没人清理的孤儿缓存。
+    pub archive_cache_active: Arc<Mutex<Option<i64>>>,
+    /// 请求中止解压的压缩包 id 集合；解压循环在每个条目边界检查。
+    pub archive_cache_cancel: Arc<Mutex<HashSet<i64>>>,
     pub thumb_locks: Arc<Mutex<HashSet<String>>>,
     /// 同时只允许少量缩略图生成任务，避免一次滚动几十张图同时解码、
     /// 在机械盘上形成大量随机读。
@@ -286,6 +292,8 @@ impl AppState {
             archive_progress: Arc::new(Mutex::new(HashMap::new())),
             archive_cache_queue: Arc::new(Mutex::new(VecDeque::new())),
             archive_cache_worker_running: Arc::new(AtomicBool::new(false)),
+            archive_cache_active: Arc::new(Mutex::new(None)),
+            archive_cache_cancel: Arc::new(Mutex::new(HashSet::new())),
             thumb_locks: Arc::new(Mutex::new(HashSet::new())),
             thumb_gate: Arc::new(tokio::sync::Semaphore::new(thumb_permits)),
             ffmpeg: Arc::new(RwLock::new(ffmpeg)),
@@ -533,6 +541,44 @@ impl AppState {
                     progress.bytes_done = progress.bytes_total;
                 }
             }
+        }
+    }
+
+    /// 压缩包被删除后直接丢弃它的进度记录，避免同一个 id 复用时
+    /// 设置页仍显示上一个压缩包的排队/失败状态。
+    pub fn remove_archive_progress(&self, id: i64) {
+        if let Ok(mut map) = self.archive_progress.lock() {
+            map.remove(&id);
+        }
+    }
+
+    /// 解压线程当前处理的压缩包 id；没有任务时为 None。
+    pub fn archive_cache_active_id(&self) -> Option<i64> {
+        self.archive_cache_active.lock().ok().and_then(|active| *active)
+    }
+
+    pub fn set_archive_cache_active(&self, id: Option<i64>) {
+        if let Ok(mut active) = self.archive_cache_active.lock() {
+            *active = id;
+        }
+    }
+
+    pub fn request_archive_cache_cancel(&self, id: i64) {
+        if let Ok(mut cancel) = self.archive_cache_cancel.lock() {
+            cancel.insert(id);
+        }
+    }
+
+    pub fn archive_cache_cancel_requested(&self, id: i64) -> bool {
+        self.archive_cache_cancel
+            .lock()
+            .map(|cancel| cancel.contains(&id))
+            .unwrap_or(false)
+    }
+
+    pub fn clear_archive_cache_cancel(&self, id: i64) {
+        if let Ok(mut cancel) = self.archive_cache_cancel.lock() {
+            cancel.remove(&id);
         }
     }
 }

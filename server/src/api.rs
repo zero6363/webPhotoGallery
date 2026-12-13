@@ -2583,6 +2583,40 @@ async fn delete_archive_item(
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
 
+    // 如果它正在解压缓存，先中止并等解压线程退出：否则删除目录与解压写入
+    // 会互相重建，留下孤儿缓存；源压缩包也会因为句柄未释放而移动失败。
+    let st = state.clone();
+    let stop_id = id;
+    let stopped = tokio::task::spawn_blocking(move || {
+        archive_cache::cancel_pending_job(&st, stop_id, std::time::Duration::from_secs(20))
+    })
+    .await
+    .map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("停止压缩包解压任务失败: {err}"),
+        )
+    })?;
+    if !stopped {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "这个压缩包正在解压，暂时无法删除，请稍后再试",
+        ));
+    }
+
+    let result = delete_archive_files(state.clone(), id, archive).await;
+    // 删除流程结束（成功或失败）都要撤掉“禁止再排队”标记；
+    // 失败时压缩包还在，下一次打开必须能重新解压。
+    state.clear_archive_cache_cancel(id);
+    result
+}
+
+/// 删除压缩包的缓存与索引：清缓存目录、源文件移到删除目录、移除数据库记录。
+async fn delete_archive_files(
+    state: AppState,
+    id: i64,
+    archive: ArchiveFull,
+) -> ApiResult<Json<JsonValue>> {
     let st = state.clone();
     let cache_archive = archive.clone();
     let cache_bytes = tokio::task::spawn_blocking(move || {
@@ -2621,13 +2655,15 @@ async fn delete_archive_item(
     }
 
     let prefix = format!("archive:{}:", id);
-    run_db_blocking(state, move |state| {
+    run_db_blocking(state.clone(), move |state| {
         state.db.delete_archive(id)?;
         state.db.remove_collection_items_prefix(&prefix)?;
         state.refresh_scan_counts();
         Ok(())
     })
     .await?;
+    // 解压任务的进度记录也一起丢掉，避免 id 复用时设置页显示旧状态。
+    state.remove_archive_progress(id);
     Ok(Json(json!({"ok": true, "trash": trash, "cache_bytes": cache_bytes})))
 }
 
@@ -2664,6 +2700,41 @@ fn ensure_cache_idle(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// 针对单个压缩包：它自己正在解压/排队时不能删它的缓存目录。
+fn ensure_archive_cache_target_idle(state: &AppState, id: i64) -> Result<(), ApiError> {
+    if state.archive_cache_active_id() == Some(id)
+        || state
+            .archive_progress_for(id)
+            .is_some_and(|progress| progress.running || progress.queued)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "这个压缩包正在解压缓存，请等任务结束后再操作",
+        ));
+    }
+    Ok(())
+}
+
+/// 针对整个压缩包缓存目录：还有解压任务在跑时不能整体清空。
+fn ensure_archive_cache_all_idle(state: &AppState) -> Result<(), ApiError> {
+    if state.archive_cache_active_id().is_some()
+        || state
+            .archive_cache_worker_running
+            .load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .archive_cache_queue
+            .lock()
+            .map(|queue| !queue.is_empty())
+            .unwrap_or(true)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "压缩包正在解压缓存，请等任务结束后再清理",
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_db_idle(state: &AppState) -> Result<(), ApiError> {
     let busy = state
         .scan
@@ -2684,6 +2755,7 @@ async fn archive_cache_drop(
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult<Json<JsonValue>> {
     ensure_cache_idle(&state)?;
+    ensure_archive_cache_target_idle(&state, id)?;
     let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
@@ -2707,9 +2779,10 @@ async fn archive_reindex(
     let Some(archive) = state.db.archive_by_id_read(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
     };
-    if state
-        .archive_progress_for(id)
-        .is_some_and(|progress| progress.running || progress.queued)
+    if state.archive_cache_active_id() == Some(id)
+        || state
+            .archive_progress_for(id)
+            .is_some_and(|progress| progress.running || progress.queued)
     {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -2746,6 +2819,7 @@ async fn archive_reindex(
 
 async fn archive_cache_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
     ensure_cache_idle(&state)?;
+    ensure_archive_cache_all_idle(&state)?;
     let st = state.clone();
     let freed = tokio::task::spawn_blocking(move || archive_cache::clear_all(&st))
         .await
