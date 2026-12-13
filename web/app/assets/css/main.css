@@ -15821,11 +15821,30 @@ html.light .selection-bar {
     bottom: 16px;
     gap: 2px;
     padding: 6px 8px;
+    /* 两行布局：计数独占一行，操作按钮一行平分，保证文字标签可见 */
+    flex-wrap: wrap;
+    justify-content: center;
+    width: calc(100vw - 24px);
+    max-width: 420px;
+    row-gap: 2px;
   }
+  .selection-count {
+    flex: 1 0 100%;
+    justify-content: center;
+    padding: 2px 0 4px;
+    font-size: 12px;
+  }
+  .selection-count b { font-size: 15px; }
+  .selection-divider { display: none; }
   .selection-action {
-    min-width: 44px;
-    padding: 0 10px;
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 46px;
+    gap: 5px;
+    padding: 0 6px;
+    font-size: 13px;
   }
-  .selection-action span { display: none; }
-  .selection-count { padding: 0 4px; }
+  .selection-action svg { width: 16px; height: 16px; }
+  /* 不再隐藏文字：手机上也要看清每个操作 */
+  .selection-action span { display: inline; }
 }
