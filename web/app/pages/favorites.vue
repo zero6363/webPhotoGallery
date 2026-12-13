@@ -172,6 +172,8 @@ async function onDeleted(deletedId: number) {
 async function runBatchUnfavorite() {
   const ids = Array.from(selection.selected.value)
   if (!ids.length || batchBusy.value) return
+  // 全选取消收藏后，refreshCurrentPage 从 offset=0 取回剩余第一批（原下一页）。
+  const isFullSelection = ids.length >= items.value.length && items.value.length > 0
   const seq = items.value.map((x) => x.id)
   const topCard = document.querySelector<HTMLElement>('.main-panel .photo-card[data-photo-id]')
   const topId = topCard ? Number(topCard.dataset.photoId) : NaN
@@ -186,13 +188,22 @@ async function runBatchUnfavorite() {
     })
     await gallery.refreshCurrentPage()
     await nextTick()
-    const target = [topId, neighborId].find(
-      (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
-    ) ?? items.value[0]?.id
-    if (target) revealFavoriteCard(target)
+    const target = isFullSelection
+      ? items.value[0]?.id
+      : [topId, neighborId].find(
+          (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
+        ) ?? items.value[0]?.id
+    let landedNextPage = false
+    if (target) {
+      revealFavoriteCard(target)
+      landedNextPage = isFullSelection
+    }
     const failed = result.failed?.length || 0
+    const suffix = landedNextPage ? ' · 已定位到下一页' : ''
     showDeleteNotice(
-      failed ? `已取消收藏 ${result.succeeded} 项，失败 ${failed} 项` : `已取消收藏 ${result.succeeded} 项`
+      failed
+        ? `已取消收藏 ${result.succeeded} 项，失败 ${failed} 项${suffix}`
+        : `已取消收藏 ${result.succeeded} 项${suffix}`
     )
     selection.exit()
   } catch (e: any) {

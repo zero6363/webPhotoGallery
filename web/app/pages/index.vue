@@ -1429,7 +1429,10 @@ const batchActionLabels: Record<string, string> = {
 async function runBatch(action: 'favorite' | 'unfavorite' | 'delete' | 'move', path?: string) {
   const ids = Array.from(selection.selected.value)
   if (!ids.length || batchBusy.value) return
-  // 操作前记录视口顶部卡片及其相邻项，用 id 而非序号（删除后序号会漂移）。
+  // 全选判定：选中数等于已加载数。全选删除后 refreshCurrentPage 从 offset=0
+  // 取回的就是"剩余内容的第一批"（原下一页），此时应定位到新列表首项。
+  const isFullSelection = ids.length >= items.value.length && items.value.length > 0
+  // 非全选：记录视口顶部卡片及相邻项，用 id 而非序号（删除后序号会漂移）。
   const seq = items.value.map((x) => x.id)
   const topCard = topVisibleCard()
   const anchorId = topCard ? Number(topCard.dataset.photoId) : NaN
@@ -1445,12 +1448,17 @@ async function runBatch(action: 'favorite' | 'unfavorite' | 'delete' | 'move', p
     )
     // 收藏/取消收藏不改变列表项与顺序，保持原滚动位置即可；
     // 删除/移动会移除条目，才需要按锚点重新定位。
+    let landedNextPage = false
     if (action === 'delete' || action === 'move') {
       await gallery.refreshCurrentPage()
       await nextTick()
-      const target = [anchorId, neighborId].find(
-        (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
-      ) ?? items.value[0]?.id
+      // 全选后所有旧锚点都已失效：refreshCurrentPage 从 offset=0 取回的
+      // 就是剩余内容的第一批（原下一页），直接定位到它的第一项。
+      const target = isFullSelection
+        ? items.value[0]?.id
+        : [anchorId, neighborId].find(
+            (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
+          ) ?? items.value[0]?.id
       if (target) {
         await revealPhotoCard(target)
         const newIndex = items.value.findIndex((x) => x.id === target)
@@ -1458,13 +1466,18 @@ async function runBatch(action: 'favorite' | 'unfavorite' | 'delete' | 'move', p
           saveLastViewed(newIndex)
           writeAnchor({ id: target, index: (startPage.value - 1) * pageSize.value + newIndex })
         }
+        landedNextPage = isFullSelection
+      } else {
+        // 真的删空了：清掉锚点，避免残留"上次看到第 N 张"。
+        writeAnchor(null)
       }
     }
     const failed = result.failed?.length || 0
+    const suffix = landedNextPage ? ' · 已定位到下一页' : ''
     showPageNotice(
       failed
-        ? `已${batchActionLabels[action]} ${result.succeeded} 项，失败 ${failed} 项`
-        : `已${batchActionLabels[action]} ${result.succeeded} 项`
+        ? `已${batchActionLabels[action]} ${result.succeeded} 项，失败 ${failed} 项${suffix}`
+        : `已${batchActionLabels[action]} ${result.succeeded} 项${suffix}`
     )
     selection.exit()
   } catch (e: any) {

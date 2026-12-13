@@ -45,6 +45,32 @@ export function useSelection(options: SelectionOptions) {
     }
   }
 
+  /** 全选当前已加载的全部条目（Ctrl/Cmd + A）。返回是否实际选中了内容。 */
+  function selectAll(): boolean {
+    const items = options.items.value
+    if (!items.length) return false
+    active.value = true
+    cancelPress()
+    dragging = false
+    selected.value = new Set(items.map((x) => x.id))
+    anchorId.value = items[0]?.id ?? null
+    return true
+  }
+
+  /** Ctrl/Cmd + A 全选；输入框/可编辑区域内交给浏览器原生全选。 */
+  function onKeydown(event: KeyboardEvent) {
+    if (!(event.ctrlKey || event.metaKey)) return
+    if (event.key.toLowerCase() !== 'a') return
+    const target = event.target as HTMLElement | null
+    if (target) {
+      const tag = target.tagName?.toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || target.isContentEditable) return
+    }
+    if (!options.items.value.length) return
+    event.preventDefault()
+    selectAll()
+  }
+
   function exit() {
     active.value = false
     selected.value = new Set()
@@ -128,7 +154,13 @@ export function useSelection(options: SelectionOptions) {
     }, 0)
   }
 
-  onBeforeUnmount(cancelPress)
+  onMounted(() => {
+    if (import.meta.client) window.addEventListener('keydown', onKeydown)
+  })
+  onBeforeUnmount(() => {
+    if (import.meta.client) window.removeEventListener('keydown', onKeydown)
+    cancelPress()
+  })
 
   return {
     active,
@@ -139,6 +171,7 @@ export function useSelection(options: SelectionOptions) {
     isSelected,
     enter,
     exit,
+    selectAll,
     handleClick,
     beginPress,
     movePress,

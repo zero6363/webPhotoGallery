@@ -15744,9 +15744,9 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
   border: 0;
   border-radius: 10px;
   background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
   transition: background 150ms ease, color 150ms ease, transform 150ms ease;
@@ -15777,11 +15777,29 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
   cursor: not-allowed;
 }
 
-.selection-action.is-accent:hover:not(:disabled) { color: var(--accent); }
-.selection-action.is-danger:hover:not(:disabled) { color: var(--danger); }
-.selection-action.is-neutral:hover:not(:disabled) { color: var(--text); }
-.selection-action.is-done { color: var(--faint); }
-.selection-action.is-done:hover:not(:disabled) { color: var(--text); }
+/* 默认态即带功能色与柔和底：收藏=主色，删除=危险色，移动=常规高对比文字。
+   让每个操作在两主题下都能一眼区分，而不是全靠 hover。 */
+.selection-action.is-accent {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.selection-action.is-accent:hover:not(:disabled) {
+  background: var(--accent-line);
+}
+.selection-action.is-danger {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+.selection-action.is-danger:hover:not(:disabled) {
+  background: rgba(224, 120, 99, 0.22);
+}
+html.light .selection-action.is-danger:hover:not(:disabled) {
+  background: rgba(180, 69, 58, 0.18);
+}
+.selection-action.is-neutral { color: var(--text); }
+.selection-action.is-neutral:hover:not(:disabled) { background: var(--surface-2); }
+.selection-action.is-done { color: var(--muted); }
+.selection-action.is-done:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
 
 .selection-bar-enter-active,
 .selection-bar-leave-active {
