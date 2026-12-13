@@ -1198,6 +1198,35 @@ impl Db {
         Ok(())
     }
 
+    /// 移动媒体后同步更新路径、所在目录与文件名。thumb_key 由路径派生，
+    /// 调用方负责清理旧缩略图缓存；这里只维护索引字段。
+    pub fn set_media_path(&self, id: i64, path: &str, folder: &str, name: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET path = ?2, folder = ?3, name = ?4 WHERE id = ?1",
+            params![id, path, folder, name],
+        )?;
+        Ok(())
+    }
+
+    /// 媒体路径变化后，同步更新以旧路径为 key 的收藏/最近浏览关联。
+    pub fn rename_media_key(&self, old_key: &str, new_key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE OR IGNORE collection_items SET item_key = ?2 WHERE item_key = ?1",
+            params![old_key, new_key],
+        )?;
+        conn.execute(
+            "UPDATE OR IGNORE favorite_origins SET original_key = ?2 WHERE original_key = ?1",
+            params![old_key, new_key],
+        )?;
+        conn.execute(
+            "UPDATE OR IGNORE recent SET item_key = ?2 WHERE item_key = ?1",
+            params![old_key, new_key],
+        )?;
+        Ok(())
+    }
+
     pub fn remove_media_name_alias(&self, path: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 defineProps<{
-  name: 'heart' | 'external-link' | 'download' | 'trash' | 'x' | 'zoom-out' | 'zoom-in' | 'maximize' | 'chevron-left' | 'chevron-right' | 'chevron-up' | 'chevron-down' | 'menu' | 'loader' | 'info' | 'play' | 'pause' | 'repeat'
+  name: 'heart' | 'external-link' | 'download' | 'trash' | 'folder-input' | 'x' | 'zoom-out' | 'zoom-in' | 'maximize' | 'chevron-left' | 'chevron-right' | 'chevron-up' | 'chevron-down' | 'menu' | 'loader' | 'info' | 'play' | 'pause' | 'repeat'
 }>()
 </script>
 
@@ -37,6 +37,12 @@ defineProps<{
       <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
       <line x1="10" x2="10" y1="11" y2="17" />
       <line x1="14" x2="14" y1="11" y2="17" />
+    </template>
+    <template v-else-if="name === 'folder-input'">
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v2" />
+      <path d="M3 9h18a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+      <line x1="12" x2="12" y1="13" y2="18" />
+      <path d="m9.5 15.5 2.5 2.5 2.5-2.5" />
     </template>
     <template v-else-if="name === 'x'">
       <path d="M18 6 6 18" />

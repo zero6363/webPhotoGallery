@@ -404,6 +404,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{id}/file", get(media_file))
         .route("/api/media/{id}/favorite", post(set_media_favorite))
         .route("/api/media/{id}/delete", post(delete_media_item))
+        .route("/api/media/batch", post(batch_media))
         .route("/api/scan", post(scan_start))
         .route("/api/scan/status", get(scan_status))
         .route("/api/scan/summary", get(scan_summary))
@@ -3024,11 +3025,8 @@ fn move_to_dir(src: &Path, dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-async fn set_media_favorite(
-    State(state): State<AppState>,
-    AxumPath(id): AxumPath<i64>,
-    Json(payload): Json<FavoritePayload>,
-) -> ApiResult<Json<JsonValue>> {
+/// 收藏/取消收藏的核心逻辑，供单条路由与批量端点共用（单一真相源）。
+async fn apply_favorite(state: AppState, id: i64, favorite: bool) -> ApiResult<JsonValue> {
     let st = state.clone();
     let item = run_db_blocking(st, move |state| {
         state
@@ -3038,8 +3036,8 @@ async fn set_media_favorite(
     })
     .await?;
     if item.source == "favorite" {
-        if payload.favorite {
-            return Ok(Json(json!({"ok": true, "favorite": true})));
+        if favorite {
+            return Ok(json!({"ok": true, "favorite": true}));
         }
         let item_for_remove = item.clone();
         run_db_blocking(state.clone(), move |state| {
@@ -3055,10 +3053,10 @@ async fn set_media_favorite(
             Ok(())
         })
         .await?;
-        return Ok(Json(json!({"ok": true, "favorite": false})));
+        return Ok(json!({"ok": true, "favorite": false}));
     }
     let key = media_item_key(&item.path);
-    if !payload.favorite {
+    if !favorite {
         let key_for_remove = key.clone();
         run_db_blocking(state.clone(), move |state| {
             state.db.set_favorite(&key_for_remove, false)?;
@@ -3072,7 +3070,7 @@ async fn set_media_favorite(
             Ok(())
         })
         .await?;
-        return Ok(Json(json!({"ok": true, "favorite": false})));
+        return Ok(json!({"ok": true, "favorite": false}));
     }
     let key_for_check = key.clone();
     let favorite_exists = run_db_blocking(state.clone(), move |state| {
@@ -3080,7 +3078,7 @@ async fn set_media_favorite(
     })
     .await?;
     if favorite_exists {
-        return Ok(Json(json!({"ok": true, "favorite": true, "copy": null})));
+        return Ok(json!({"ok": true, "favorite": true, "copy": null}));
     }
     let src = PathBuf::from(&item.path);
     if !src.is_file() {
@@ -3144,17 +3142,23 @@ async fn set_media_favorite(
         Ok(())
     })
     .await?;
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "favorite": true,
         "copy": copy_path,
-    })))
+    }))
 }
 
-async fn delete_media_item(
+async fn set_media_favorite(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<i64>,
+    Json(payload): Json<FavoritePayload>,
 ) -> ApiResult<Json<JsonValue>> {
+    Ok(Json(apply_favorite(state, id, payload.favorite).await?))
+}
+
+/// 删除媒体（移动到删除目录）的核心逻辑，单条与批量共用。
+async fn apply_delete(state: AppState, id: i64) -> ApiResult<JsonValue> {
     let Some(item) = state.db.media_by_id(id) else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"));
     };
@@ -3184,9 +3188,111 @@ async fn delete_media_item(
         Ok(())
     })
     .await?;
-    Ok(Json(json!({
+    Ok(json!({
         "ok": true,
         "trash": util::path_string(&moved),
+    }))
+}
+
+async fn delete_media_item(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    Ok(Json(apply_delete(state, id).await?))
+}
+
+/// 移动媒体到指定目录的核心逻辑，只动主文件；实况的 companion 视频在缓存目录，
+/// 扫描阶段会重建，不需要单独处理。
+async fn apply_move(state: AppState, id: i64, target_raw: &str) -> ApiResult<JsonValue> {
+    let item = state
+        .db
+        .media_by_id(id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "媒体不存在"))?;
+    let src = PathBuf::from(&item.path);
+    if !src.is_file() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "源文件不存在，无法移动"));
+    }
+    let target_dir = cfg_target_dir(&state, target_raw.trim())?;
+    let name = item.name.clone();
+    let name_for_db = name.clone();
+    let name_for_resp = name.clone();
+    let target_for_move = target_dir.clone();
+    let moved = tokio::task::spawn_blocking(move || move_to_dir(&src, &target_for_move, &name))
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    let new_path = util::path_string(&moved);
+    let folder = Path::new(&new_path)
+        .parent()
+        .map(|p| util::path_string(p))
+        .unwrap_or_default();
+    let old_key = media_item_key(&item.path);
+    let new_key = media_item_key(&new_path);
+    let thumb_key = item.thumb_key.clone();
+    let new_path_for_db = new_path.clone();
+    let folder_for_db = folder.clone();
+    run_db_blocking(state, move |state| {
+        state
+            .db
+            .set_media_path(id, &new_path_for_db, &folder_for_db, &name_for_db)?;
+        state.db.rename_media_key(&old_key, &new_key)?;
+        thumbs::drop_cache_for_key(state, &thumb_key);
+        state.refresh_scan_counts();
+        Ok(())
+    })
+    .await?;
+    Ok(json!({ "ok": true, "path": new_path, "name": name_for_resp }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchMediaPayload {
+    ids: Vec<i64>,
+    action: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// 批量操作：逐条复用单条核心逻辑，部分失败不回滚，返回成功数与失败明细。
+async fn batch_media(
+    State(state): State<AppState>,
+    Json(payload): Json<BatchMediaPayload>,
+) -> ApiResult<Json<JsonValue>> {
+    const MAX_BATCH: usize = 500;
+    if payload.ids.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "未选择任何图片"));
+    }
+    if payload.ids.len() > MAX_BATCH {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("一次最多处理 {MAX_BATCH} 项"),
+        ));
+    }
+    let action = payload.action.trim();
+    if !matches!(action, "favorite" | "unfavorite" | "delete" | "move") {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "不支持的批量操作"));
+    }
+    if action == "move" && payload.path.as_deref().unwrap_or("").trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "请选择目标目录"));
+    }
+    let mut succeeded = 0usize;
+    let mut failed: Vec<JsonValue> = Vec::new();
+    for id in payload.ids {
+        let result = match action {
+            "favorite" => apply_favorite(state.clone(), id, true).await,
+            "unfavorite" => apply_favorite(state.clone(), id, false).await,
+            "delete" => apply_delete(state.clone(), id).await,
+            "move" => apply_move(state.clone(), id, payload.path.as_deref().unwrap_or("")).await,
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(_) => succeeded += 1,
+            Err(e) => failed.push(json!({ "id": id, "message": e.message })),
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "succeeded": succeeded,
+        "failed": failed
     })))
 }
 

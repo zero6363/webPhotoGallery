@@ -27,6 +27,7 @@ const emit = defineEmits<{
   navigate: [delta: number]
   favorite: [item: PhotoItem, value: boolean]
   deleted: [id: number]
+  move: [item: PhotoItem]
 }>()
 
 const gallery = useGallery()
@@ -908,6 +909,16 @@ onBeforeUnmount(() => {
             </a>
             <template v-if="!deleteIsUnfavorite">
               <span class="lightbox-bar-sep" aria-hidden="true" />
+              <button
+                type="button"
+                class="lightbox-btn"
+                :disabled="busy"
+                title="移动图片"
+                aria-label="移动图片"
+                @click="current && emit('move', current)"
+              >
+                <LightboxIcon name="folder-input" />
+              </button>
               <button
                 type="button"
                 class="lightbox-btn is-danger"

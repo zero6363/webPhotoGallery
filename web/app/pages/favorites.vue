@@ -5,6 +5,7 @@ useHead({ title: '收藏目录 · 相屿' })
 
 const gallery = useFavoriteGallery()
 const shared = useGallery()
+const api = useApi()
 const { imageLayout } = useImageLayout()
 const { items, total, loading, hasMore, search, sort, dir, page, startPage, pageSize, pageCount } = gallery
 const { columns: sharedColumns } = shared
@@ -18,6 +19,10 @@ const { generation } = useScan()
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 const bootError = ref('')
+// 多选：仅提供"取消收藏"批量动作（灯箱不显示移动按钮）。
+const selection = useSelection({ items })
+const { active: selectActive, selected: selectedIds } = selection
+const batchBusy = ref(false)
 const mainEl = ref<HTMLElement | null>(null)
 const lightboxNavBusy = ref(false)
 const loadedCount = computed(() => items.value.length)
@@ -163,6 +168,51 @@ async function onDeleted(deletedId: number) {
   }
 }
 
+/** 批量取消收藏：走后端删除收藏副本，完成后按相邻 id 恢复视口。 */
+async function runBatchUnfavorite() {
+  const ids = Array.from(selection.selected.value)
+  if (!ids.length || batchBusy.value) return
+  const seq = items.value.map((x) => x.id)
+  const topCard = document.querySelector<HTMLElement>('.main-panel .photo-card[data-photo-id]')
+  const topId = topCard ? Number(topCard.dataset.photoId) : NaN
+  const idx = Number.isInteger(topId) ? seq.indexOf(topId) : -1
+  const neighborId = idx >= 0 ? seq[idx + 1] ?? seq[idx - 1] : null
+
+  batchBusy.value = true
+  try {
+    const result = await api<{ succeeded: number; failed: unknown[] }>('/api/media/batch', {
+      method: 'POST',
+      body: { ids, action: 'unfavorite' }
+    })
+    await gallery.refreshCurrentPage()
+    await nextTick()
+    const target = [topId, neighborId].find(
+      (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
+    ) ?? items.value[0]?.id
+    if (target) revealFavoriteCard(target)
+    const failed = result.failed?.length || 0
+    showDeleteNotice(
+      failed ? `已取消收藏 ${result.succeeded} 项，失败 ${failed} 项` : `已取消收藏 ${result.succeeded} 项`
+    )
+    selection.exit()
+  } catch (e: any) {
+    showDeleteNotice(e?.data?.message || e?.message || '取消收藏失败')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+/** 卡片点击：仅选择模式处理；修饰键点击进入多选，普通点击交给 @open。 */
+function onCardClick(id: number, event: MouseEvent) {
+  if (!selectActive.value) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      selection.enter(id)
+    }
+    return
+  }
+  selection.handleClick(id, event)
+}
+
 function onFavoriteChanged(item: PhotoItem, value: boolean) {
   if (value) return
   const index = items.value.findIndex((entry) => entry.id === item.id)
@@ -255,10 +305,16 @@ onBeforeUnmount(() => {
         :items="items"
         :loading="loading"
         :columns="displayColumns"
+        :select-mode="selectActive"
+        :selected-ids="selectedIds"
         :empty-action="true"
         :empty-title="emptyTitle"
         :empty-hint="emptyHint"
         @open="openAt"
+        @card-click="onCardClick"
+        @press-start="(id: number, ev: PointerEvent) => selection.beginPress(id, ev)"
+        @press-move="(ev: PointerEvent) => selection.movePress(ev)"
+        @press-end="selection.endPress()"
       >
         <template #empty-action>
           <UButton v-if="search" color="neutral" variant="outline" icon="i-lucide-x" class="empty-action" @click="search = ''">
@@ -294,6 +350,14 @@ onBeforeUnmount(() => {
       @navigate="navigateLightbox"
       @favorite="onFavoriteChanged"
       @deleted="onDeleted"
+    />
+
+    <SelectionBar
+      :count="selection.count.value"
+      :actions="['unfavorite']"
+      :busy="batchBusy"
+      @unfavorite="runBatchUnfavorite"
+      @done="selection.exit()"
     />
   </div>
 </template>

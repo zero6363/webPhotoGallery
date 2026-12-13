@@ -30,6 +30,13 @@ const timelineSpanOptions: { value: TimelineSpan; label: string }[] = [
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 const bootError = ref('')
+// 多选：长按 / 拖动 / Ctrl-Shift 点击，动作由 SelectionBar 派发。
+const selection = useSelection({ items })
+const { active: selectActive, selected: selectedIds } = selection
+const batchBusy = ref(false)
+const batchConfirmOpen = ref(false)
+const batchMoveOpen = ref(false)
+const moveSource = ref<'batch' | 'lightbox'>('batch')
 const mainEl = ref<HTMLElement | null>(null)
 let mainScrollBoundEl: HTMLElement | null = null
 const lightboxNavBusy = ref(false)
@@ -1410,6 +1417,136 @@ async function onDeleted(deletedId: number) {
   }
 }
 
+// ===== 多选批量操作 =====
+const batchActionLabels: Record<string, string> = {
+  favorite: '收藏',
+  unfavorite: '取消收藏',
+  delete: '删除',
+  move: '移动'
+}
+
+/** 执行批量动作，完成后按操作前的视口锚点恢复位置（锚点被删则用相邻项）。 */
+async function runBatch(action: 'favorite' | 'unfavorite' | 'delete' | 'move', path?: string) {
+  const ids = Array.from(selection.selected.value)
+  if (!ids.length || batchBusy.value) return
+  // 操作前记录视口顶部卡片及其相邻项，用 id 而非序号（删除后序号会漂移）。
+  const seq = items.value.map((x) => x.id)
+  const topCard = topVisibleCard()
+  const anchorId = topCard ? Number(topCard.dataset.photoId) : NaN
+  const anchorIdx = Number.isInteger(anchorId) ? seq.indexOf(anchorId) : -1
+  const neighborId = anchorIdx >= 0 ? seq[anchorIdx + 1] ?? seq[anchorIdx - 1] : null
+
+  batchBusy.value = true
+  listSavingEnabled.value = false
+  try {
+    const result = await api<{ ok: boolean; succeeded: number; failed: Array<{ id: number; message: string }> }>(
+      '/api/media/batch',
+      { method: 'POST', body: { ids, action, ...(path ? { path } : {}) } }
+    )
+    // 收藏/取消收藏不改变列表项与顺序，保持原滚动位置即可；
+    // 删除/移动会移除条目，才需要按锚点重新定位。
+    if (action === 'delete' || action === 'move') {
+      await gallery.refreshCurrentPage()
+      await nextTick()
+      const target = [anchorId, neighborId].find(
+        (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
+      ) ?? items.value[0]?.id
+      if (target) {
+        await revealPhotoCard(target)
+        const newIndex = items.value.findIndex((x) => x.id === target)
+        if (newIndex >= 0) {
+          saveLastViewed(newIndex)
+          writeAnchor({ id: target, index: (startPage.value - 1) * pageSize.value + newIndex })
+        }
+      }
+    }
+    const failed = result.failed?.length || 0
+    showPageNotice(
+      failed
+        ? `已${batchActionLabels[action]} ${result.succeeded} 项，失败 ${failed} 项`
+        : `已${batchActionLabels[action]} ${result.succeeded} 项`
+    )
+    selection.exit()
+  } catch (e: any) {
+    showPageNotice(e?.data?.message || e?.message || '批量操作失败')
+  } finally {
+    batchBusy.value = false
+    primeListTracking(800)
+  }
+}
+
+/** 选择栏动作入口：删除弹确认，移动弹目录选择，其余直接执行。 */
+function onBatchAction(action: 'favorite' | 'unfavorite' | 'delete' | 'move') {
+  if (action === 'delete') batchConfirmOpen.value = true
+  else if (action === 'move') {
+    moveSource.value = 'batch'
+    batchMoveOpen.value = true
+  } else void runBatch(action)
+}
+
+function confirmBatchDelete() {
+  batchConfirmOpen.value = false
+  void runBatch('delete')
+}
+
+/** 移动确认：批量用选中集合，灯箱用当前图片的单条 id。 */
+async function confirmBatchMove(path: string) {
+  batchMoveOpen.value = false
+  if (!path) return
+  if (moveSource.value === 'lightbox') {
+    const item = items.value[lightboxIndex.value]
+    if (!item) return
+    batchBusy.value = true
+    listSavingEnabled.value = false
+    try {
+      await api('/api/media/batch', {
+        method: 'POST',
+        body: { ids: [item.id], action: 'move', path }
+      })
+      // 复用删除恢复的跳过标志，避免灯箱关闭时 watch 用旧索引重复定位。
+      pendingDeleteRestoreId = item.id
+      await gallery.refreshCurrentPage()
+      await nextTick()
+      const seq = items.value.map((x) => x.id)
+      const idx = seq.indexOf(item.id)
+      const neighbor = idx >= 0 ? seq[idx + 1] ?? seq[idx - 1] : null
+      const target = neighbor ?? items.value[0]?.id
+      if (target) {
+        await revealPhotoCard(target)
+        writeAnchor({ id: target, index: (startPage.value - 1) * pageSize.value + seq.indexOf(target) })
+      }
+      showPageNotice('图片已移动')
+    } catch (e: any) {
+      showPageNotice(e?.data?.message || e?.message || '移动失败')
+    } finally {
+      batchBusy.value = false
+      pendingDeleteRestoreId = null
+      primeListTracking(800)
+    }
+    return
+  }
+  void runBatch('move', path)
+}
+
+/** 灯箱里点"移动图片"：打开目录选择，按单张移动处理。 */
+function openMoveCurrent() {
+  moveSource.value = 'lightbox'
+  batchMoveOpen.value = true
+}
+
+/** 卡片点击：仅选择模式处理（含长按后的 click 抑制）；普通点击交给 PhotoGrid 的 @open。 */
+function onCardClick(id: number, event: MouseEvent) {
+  if (!selectActive.value) {
+    // 普通点击交给 @open 打开灯箱；修饰键点击则进入多选。
+    if (event.ctrlKey || event.metaKey || event.shiftKey) {
+      selection.enter(id)
+      event.stopPropagation()
+    }
+    return
+  }
+  selection.handleClick(id, event)
+}
+
 /**
  * 主内容区可能由外层 AppShell 后插入，页面 onMounted 时还不一定拿得到。
  * 绑定做成幂等，拿到元素后补一次即可，避免滚动监听丢失。
@@ -1779,10 +1916,16 @@ onBeforeUnmount(() => {
       :columns="columns"
       :start-index="(startPage - 1) * pageSize"
       :resume-target="resumeTargetGlobal"
+      :select-mode="selectActive"
+      :selected-ids="selectedIds"
       :empty-title="emptyTitle"
       :empty-hint="emptyHint"
       :empty-action="showEmptyAction"
       @open="openGridAt"
+      @card-click="onCardClick"
+      @press-start="(id: number, ev: PointerEvent) => selection.beginPress(id, ev)"
+      @press-move="(ev: PointerEvent) => selection.movePress(ev)"
+      @press-end="selection.endPress()"
     >
       <template #empty-action>
         <UButton v-if="showEmptyScan" color="primary" variant="solid" icon="i-lucide-scan-line" class="empty-action" @click="openModal">
@@ -1821,6 +1964,36 @@ onBeforeUnmount(() => {
       @navigate="navigateLightbox"
       @favorite="onFavoriteChanged"
       @deleted="onDeleted"
+      @move="openMoveCurrent"
+    />
+
+    <SelectionBar
+      :count="selection.count.value"
+      :actions="['favorite', 'delete', 'move']"
+      :busy="batchBusy"
+      @favorite="onBatchAction('favorite')"
+      @delete="onBatchAction('delete')"
+      @move="onBatchAction('move')"
+      @done="selection.exit()"
+    />
+
+    <ConfirmDialog
+      :open="batchConfirmOpen"
+      title="删除所选图片？"
+      :message="`选中的 ${selection.count.value} 张图片会移动到删除目录，可在该目录找回。`"
+      confirm-label="移动到删除目录"
+      danger
+      :busy="batchBusy"
+      @cancel="batchConfirmOpen = false"
+      @confirm="confirmBatchDelete"
+    />
+
+    <DirectoryPicker
+      :open="batchMoveOpen"
+      title="移动图片到文件夹"
+      hint="选择已存在的文件夹，选中的图片会移动过去"
+      @close="batchMoveOpen = false"
+      @select="confirmBatchMove"
     />
   </div>
 </template>

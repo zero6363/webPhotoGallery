@@ -11,9 +11,19 @@ const props = defineProps<{
   startIndex?: number
   /** 需要高亮的全局序号；null 表示不高亮。 */
   resumeTarget?: number | null
+  /** 多选模式：开启后卡片显示勾选态，点击走 select 而非 open。 */
+  selectMode?: boolean
+  /** 当前选中的图片 id 集合。 */
+  selectedIds?: Set<number>
 }>()
 
-defineEmits<{ open: [index: number] }>()
+const emit = defineEmits<{
+  open: [index: number]
+  'card-click': [id: number, event: MouseEvent]
+  'press-start': [id: number, event: PointerEvent]
+  'press-move': [event: PointerEvent]
+  'press-end': []
+}>()
 
 const { imageLayout, layoutClass } = useImageLayout()
 const { clientConfig } = useGallery()
@@ -81,7 +91,9 @@ function photoMemo(item: PhotoItem | undefined, index: number) {
     item?.size,
     item?.mtime,
     props.startIndex,
-    props.resumeTarget
+    props.resumeTarget,
+    props.selectMode,
+    props.selectedIds?.has(item?.id || -1)
   ]
 }
 
@@ -278,8 +290,14 @@ onBeforeUnmount(() => {
             :data-photo-id="itemAt(index)?.id"
             :data-photo-index="index"
             :data-global-index="(startIndex || 0) + index"
+            :select-mode="selectMode"
+            :selected="selectedIds?.has(itemAt(index)?.id || -1) || false"
             :class="{ 'is-resume-target': resumeTarget !== null && (startIndex || 0) + index === resumeTarget }"
             @open="$emit('open', index)"
+            @card-click="(id, ev) => emit('card-click', id, ev)"
+            @press-start="(id, ev) => emit('press-start', id, ev)"
+            @press-move="(ev) => emit('press-move', ev)"
+            @press-end="emit('press-end')"
             @ratio="setPhotoRatio(itemAt(index), $event)"
           />
         </template>
@@ -294,8 +312,14 @@ onBeforeUnmount(() => {
           :data-photo-id="item.id"
           :data-photo-index="index"
           :data-global-index="(startIndex || 0) + index"
+          :select-mode="selectMode"
+          :selected="selectedIds?.has(item.id) || false"
           :class="{ 'is-resume-target': resumeTarget !== null && (startIndex || 0) + index === resumeTarget }"
           @open="$emit('open', index)"
+          @card-click="(id, ev) => emit('card-click', id, ev)"
+          @press-start="(id, ev) => emit('press-start', id, ev)"
+          @press-move="(ev) => emit('press-move', ev)"
+          @press-end="emit('press-end')"
         />
       </template>
     </div>

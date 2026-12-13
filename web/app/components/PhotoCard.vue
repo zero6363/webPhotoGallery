@@ -1,6 +1,27 @@
 <script setup lang="ts">
-const props = defineProps<{ item: PhotoItem; priority?: boolean }>()
-const emit = defineEmits<{ open: []; ratio: [ratio: number] }>()
+const props = withDefaults(
+  defineProps<{
+    item: PhotoItem
+    priority?: boolean
+    selectMode?: boolean
+    selected?: boolean
+  }>(),
+  { priority: false, selectMode: false, selected: false }
+)
+const emit = defineEmits<{
+  open: []
+  ratio: [ratio: number]
+  'card-click': [id: number, event: MouseEvent]
+  'press-start': [id: number, event: PointerEvent]
+  'press-move': [event: PointerEvent]
+  'press-end': []
+}>()
+
+function onClick(event: MouseEvent) {
+  emit('card-click', props.item.id, event)
+  // 修饰键点击进入多选，不打开灯箱；选择模式下由页面决定。
+  if (!props.selectMode && !event.ctrlKey && !event.metaKey && !event.shiftKey) emit('open')
+}
 
 const gallery = useGallery()
 const cardDisplay = useCardDisplay()
@@ -119,7 +140,22 @@ const hasInfo = computed(() => showName.value || Boolean(meta.value))
 </script>
 
 <template>
-  <button type="button" class="photo-card" :title="showName ? item.name : undefined" @click="$emit('open')">
+  <button
+    type="button"
+    class="photo-card"
+    :class="{ 'is-select-mode': selectMode, 'is-selected': selected }"
+    :title="showName ? item.name : undefined"
+    :aria-pressed="selectMode ? selected : undefined"
+    @click="onClick"
+    @dragstart.prevent
+    @pointerdown="emit('press-start', item.id, $event)"
+    @pointermove="emit('press-move', $event)"
+    @pointerup="emit('press-end')"
+    @pointercancel="emit('press-end')"
+  >
+    <span v-if="selectMode" class="photo-select-mark" aria-hidden="true">
+      <UIcon :name="selected ? 'i-lucide-check' : 'i-lucide-circle'" />
+    </span>
     <div class="photo-frame" :class="{ 'is-fallback': failed }" :style="frameStyle">
       <div v-if="!loaded && !failed" class="photo-skeleton" />
       <img
