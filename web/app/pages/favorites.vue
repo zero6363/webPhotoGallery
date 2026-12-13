@@ -64,8 +64,7 @@ const listQuery = useListQuery({
     q: search.value.trim() || undefined,
     sort: sort.value !== 'mtime' ? sort.value : undefined,
     dir: dir.value !== 'desc' ? dir.value : undefined,
-    page: browsePage.value > 1 ? browsePage.value : undefined,
-    size: browsePage.value > 1 ? pageSize.value : undefined
+    page: browsePage.value > 1 ? browsePage.value : undefined
   }),
   apply: (q) => {
     const nextSearch = queryText(q, 'q', '')

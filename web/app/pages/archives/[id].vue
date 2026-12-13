@@ -367,7 +367,7 @@ function readInitialReaderPage(): number {
 watch(page, (value) => {
   if (!readerQueryReady.value) return
   const pageNo = Math.max(1, Math.trunc(value) || 1)
-  const query = pageNo > 1 ? { page: String(pageNo), size: String(readerPageSize.value) } : {}
+  const query = pageNo > 1 ? { page: String(pageNo) } : {}
   void router.replace({ query })
 })
 
@@ -683,7 +683,7 @@ onMounted(async () => {
     void router.replace({
       query:
         currentPageNo > 1
-          ? { page: String(currentPageNo), size: String(readerPageSize.value) }
+          ? { page: String(currentPageNo) }
           : {}
     })
   } catch {

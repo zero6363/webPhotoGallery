@@ -85,11 +85,12 @@ const genericLoadPaused = computed(
 
 /**
  * 筛选与页码写入 URL：刷新/分享后能回到同一视图。
- * page 用“工具栏显示的浏览页”（pagedPage），不是分页窗口的起始页。
+ * page 用分页窗口最后加载的页（gallery.page），与收藏/压缩包列表保持一致；
+ * 滚动只追加窗口，不因视口回到顶部把页码改回 1。
  */
 const listQuery = useListQuery({
   read: () => {
-    const browsePage = displayMode.value === 'timeline' ? 1 : pagedPage.value
+    const browsePage = displayMode.value === 'timeline' ? 1 : page.value
     return {
       view: view.value !== 'all' ? view.value : undefined,
       mode: displayMode.value !== 'grid' ? displayMode.value : undefined,
@@ -99,7 +100,6 @@ const listQuery = useListQuery({
       sort: sort.value !== 'mtime' ? sort.value : undefined,
       dir: dir.value !== 'desc' ? dir.value : undefined,
       page: browsePage > 1 ? browsePage : undefined,
-      size: browsePage > 1 ? pageSize.value : undefined,
       span:
         displayMode.value === 'timeline' && timelineSpan.value !== 'day'
           ? timelineSpan.value
@@ -1873,7 +1873,7 @@ onBeforeUnmount(() => {
         :sort="sort"
         :dir="dir"
         :columns="columns"
-        :page="pagedPage"
+        :page="page"
         :page-count="pageCount"
         :page-size="pageSize"
         :total="total"
