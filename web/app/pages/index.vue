@@ -90,9 +90,9 @@ const genericLoadPaused = computed(
  */
 const listQuery = useListQuery({
   read: () => {
-    // 用 startPage（用户停留的起始页）而非 page（含自动补页后的末页），
-    // 否则触底自动加载会把 URL 的 page 一直往前推。
-    const browsePage = displayMode.value === 'timeline' ? 1 : startPage.value
+    // 记录已加载到的最后一页，保证刷新后能回到"翻到的页"；
+    // 触底自动加载下一页时 page 会同步前进，URL 也跟着保留进度。
+    const browsePage = displayMode.value === 'timeline' ? 1 : page.value
     return {
       view: view.value !== 'all' ? view.value : undefined,
       mode: displayMode.value !== 'grid' ? displayMode.value : undefined,

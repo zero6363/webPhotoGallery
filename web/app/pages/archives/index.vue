@@ -54,8 +54,8 @@ const listQuery = useListQuery({
     q: search.value.trim() || undefined,
     sort: sort.value !== 'mtime' ? sort.value : undefined,
     dir: dir.value !== 'desc' ? dir.value : undefined,
-    // 用 startPage 记录用户停留页，避免自动补页把 page 推高。
-    page: startPage.value > 1 ? startPage.value : undefined
+    // 用 toolbar 的浏览页（已加载到的最后一页），刷新后能回到翻到的页。
+    page: browsePage.value > 1 ? browsePage.value : undefined
   }),
   apply: (q) => {
     const nextFolder = queryText(q, 'folder', '')

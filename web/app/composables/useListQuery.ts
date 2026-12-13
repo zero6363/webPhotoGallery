@@ -86,8 +86,6 @@ export function useListQuery(options: UseListQueryOptions) {
   const route = useRoute()
   const router = useRouter()
   const ready = ref(false)
-  let applying = false
-  let pending = false
   let timer: ReturnType<typeof setTimeout> | null = null
   let lastWritten = ''
 
@@ -96,51 +94,40 @@ export function useListQuery(options: UseListQueryOptions) {
   }
 
   function applyInitial() {
-    applying = true
-    try {
-      const changed = options.apply(readQuery())
-      lastWritten = signature(readQuery())
-      return Boolean(changed)
-    } finally {
-      applying = false
-    }
+    const changed = options.apply(readQuery())
+    lastWritten = signature(readQuery())
+    return Boolean(changed)
   }
 
+  /** 把查询参数拼成完整地址，供 history.replaceState 同步写。 */
+  function buildLocation(query: Record<string, string>): string {
+    const search = new URLSearchParams(query).toString()
+    return `${window.location.pathname}${search ? `?${search}` : ''}${window.location.hash}`
+  }
+
+  /**
+   * 同步写入地址栏。用 history.replaceState 而不是 router.replace：
+   * 后者在同地址重复替换时 promise 可能不 resolve，会把调度永久卡住，
+   * 导致触底加载后页码再也写不进 URL。这里纯同步，无异步竞态。
+   * lastWritten 负责去重，不再依赖 route.query 的响应式回写。
+   */
   function writeNow() {
-    if (!ready.value) return
-    if (applying) {
-      pending = true
-      return
-    }
+    if (!ready.value || !import.meta.client) return
     const next = cleanState(options.read())
     const sig = signature(next)
     if (sig === lastWritten) return
-    if (signature(readQuery()) === sig) {
-      lastWritten = sig
-      return
-    }
     lastWritten = sig
-    applying = true
-    void router
-      .replace({ query: next })
-      .catch(() => {
-        // 地址栏同步失败不影响列表本身。
-      })
-      .finally(() => {
-        applying = false
-        if (pending) {
-          pending = false
-          writeNow()
-        }
-      })
+    try {
+      window.history.replaceState(window.history.state, '', buildLocation(next))
+    } catch {
+      // 地址栏写入失败不影响列表本身。
+    }
+    // 让 Nuxt 的 route.query 同步跟上（不触发导航），供依赖它的逻辑读取。
+    void router.replace({ query: next, hash: window.location.hash }).catch(() => {})
   }
 
   function schedule() {
-    if (!ready.value) return
-    if (applying) {
-      pending = true
-      return
-    }
+    if (!ready.value || !import.meta.client) return
     if (timer) clearTimeout(timer)
     timer = setTimeout(writeNow, options.delay ?? 350)
   }
@@ -157,6 +144,9 @@ export function useListQuery(options: UseListQueryOptions) {
   function start() {
     ready.value = true
     lastWritten = signature(readQuery())
+    // 初始化期间（首次 load、视口补页）状态可能已经推进（例如已加载到第 2 页），
+    // 但那时 ready=false 不写地址栏；这里补写一次，保证刷新能停在已加载的页。
+    writeNow()
   }
 
   function stop() {
