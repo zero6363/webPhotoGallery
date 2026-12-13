@@ -306,7 +306,7 @@ onBeforeUnmount(() => {
         <PhotoCard
           v-for="(item, index) in items"
           :key="item.id"
-          v-memo="[item.id, index, item.is_favorite, item.thumb_key, item.name, item.size, item.mtime, startIndex, resumeTarget]"
+          v-memo="[item.id, index, item.is_favorite, item.thumb_key, item.name, item.size, item.mtime, startIndex, resumeTarget, selectMode, selectedIds?.has(item.id)]"
           :item="item"
           :priority="index < 6"
           :data-photo-id="item.id"

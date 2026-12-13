@@ -104,7 +104,7 @@ export function useArchiveGallery() {
     }
   }
 
-  const { items, total, loading, hasMore, page, pageCount, load, reload, loadPage, loadMore } =
+  const { items, total, loading, hasMore, page, startPage, pageCount, load, reload, loadPage, loadMore, refreshWindow } =
     usePagedList<ArchiveItem>({
       key: 'archive',
       pageSize,
@@ -116,7 +116,7 @@ export function useArchiveGallery() {
         const value = sort.value === 'name' ? last.name : sort.value === 'size' ? last.size : last.mtime
         return { value, id: last.id }
       },
-      request: ({ offset, limit, cursor }) =>
+      request: ({ offset, limit, cursor, countRows }) =>
         api<{
           featured?: ArchiveItem | null
           items: ArchiveItem[]
@@ -135,7 +135,7 @@ export function useArchiveGallery() {
             limit,
             cursor_value: cursor?.value,
             cursor_id: cursor?.id,
-            count: cursor || offset > 0 ? 0 : 1
+            count: cursor ? 0 : countRows || offset === 0 ? 1 : 0
           }
         }),
       onData: (data, ctx) => {
@@ -171,14 +171,11 @@ export function useArchiveGallery() {
   }
 
   /**
-   * 原地取回"当前已加载的全部条目"。与 loadPage 不同：从 offset=0 取，
-   * 不会因 page 停在末页而只剩末尾几条，也不会把多页列表重置成单页。
-   * 用于删除压缩包后返回列表时保住用户原本看到的列表范围。
+   * 原地取回当前窗口（默认从窗口第一页开始），强制 COUNT(*)。
+   * 删除压缩包后返回列表时保住用户原本看到的范围，不再从 offset=0 重置。
    */
-  async function refreshLoaded() {
-    const count = Math.max(items.value.length, pageSize.value)
-    page.value = 1
-    await load(true, count, 0)
+  async function refreshLoaded(start = startPage.value, size = items.value.length) {
+    await refreshWindow(start, Math.max(size, pageSize.value))
   }
 
   return {
@@ -194,6 +191,7 @@ export function useArchiveGallery() {
     loading,
     hasMore,
     page,
+    startPage,
     pageSize,
     pageCount,
     recentArchiveId,
@@ -202,6 +200,8 @@ export function useArchiveGallery() {
     loadMore,
     reload,
     refreshLoaded,
+    refreshWindow,
+    ensureConfig,
     setFolder,
     setTreeMode,
     setSort,

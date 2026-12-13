@@ -23,6 +23,8 @@ export interface PagedListOptions<T> {
     limit: number
     reset: boolean
     cursor?: Record<string, string | number>
+    /** 本次需要服务端精确返回 total（COUNT(*)）。 */
+    countRows?: boolean
   }) => Promise<PagedPayload<T>>
   /** 请求成功且未被更新的请求取代时调用，用于处理接口里的额外字段。 */
   onData?: (data: PagedPayload<T>, ctx: { reset: boolean }) => void
@@ -61,7 +63,12 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
   })
   let seq = 0
 
-  async function load(reset = true, limitOverride?: number, offsetOverride?: number) {
+  async function load(
+    reset = true,
+    limitOverride?: number,
+    offsetOverride?: number,
+    opts?: { countRows?: boolean }
+  ) {
     const my = ++seq
     if (!reset && (!hasMore.value || loading.value)) return
     loading.value = true
@@ -74,9 +81,18 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
         ? offsetOverride
         : reset
           ? (page.value - 1) * options.pageSize.value
-          : page.value * options.pageSize.value
+          // 用窗口起点 + 已加载条数续取，不能简单用 page * pageSize：
+          // refreshWindow 取回的非整页窗口（如删完后只剩 19 条）会跳过一条。
+          : (startPage.value - 1) * options.pageSize.value + items.value.length
       const cursor = reset ? undefined : options.cursor?.(items.value)
-      const data = await options.request({ page: page.value, offset, limit, reset, cursor })
+      const data = await options.request({
+        page: page.value,
+        offset,
+        limit,
+        reset,
+        cursor,
+        countRows: opts?.countRows
+      })
       // 请求期间又发起了新请求，丢弃这次结果，避免旧数据覆盖新页码。
       if (my !== seq) return
       if (reset) {
@@ -110,6 +126,85 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
     await load(false)
   }
 
+  /**
+   * 以 start 为窗口起点，取回约 size 条（至少一页），强制 COUNT(*) 拿最新总数。
+   * 服务端单次 limit 上限 500，窗口更大时分块串行取回，避免锚点落在 500 条之后。
+   *
+   * 结束后 page 指向“窗口内最后加载的页”，保证后续 loadMore 从正确的 offset 续取；
+   * 工具栏要显示“浏览页”时由页面单独维护（首页是 pagedPage，收藏/压缩包是 browsePage）。
+   */
+  async function refreshWindow(start: number, size?: number) {
+    const my = ++seq
+    const target = Math.max(1, Math.trunc(start) || 1)
+    const wants = Math.max(
+      options.pageSize.value,
+      Math.trunc(size ?? items.value.length) || options.pageSize.value
+    )
+    const baseOffset = (target - 1) * options.pageSize.value
+    const previousPage = page.value
+    const previousStart = startPage.value
+    loading.value = true
+    try {
+      await options.beforeLoad?.()
+      const collected: T[] = []
+      let firstPayload: PagedPayload<T> | null = null
+      let lastPayload: PagedPayload<T> | null = null
+      let serverTotal = -1
+      let offset = baseOffset
+      let first = true
+      while (collected.length < wants) {
+        const limit = Math.min(500, wants - collected.length)
+        const data = await options.request({
+          page: target,
+          offset,
+          limit,
+          reset: first,
+          countRows: first
+        })
+        if (my !== seq) return
+        if (first) {
+          firstPayload = data
+          serverTotal = data.total
+          first = false
+        }
+        lastPayload = data
+        collected.push(...data.items)
+        if (!data.items.length || data.items.length < limit) break
+        offset += data.items.length
+      }
+      items.value = collected
+      startPage.value = target
+      // page 保持为“已加载到的最后一页”，仅供页码展示/夹取；
+      // loadMore 的续取偏移用窗口起点 + items.length，兼容非整页窗口。
+      page.value = target + Math.max(0, Math.ceil(collected.length / options.pageSize.value) - 1)
+      if (serverTotal >= 0) total.value = serverTotal
+      const consumed = baseOffset + collected.length
+      hasMore.value =
+        typeof lastPayload?.has_more === 'boolean'
+          ? lastPayload.has_more
+          : serverTotal >= 0
+            ? consumed < serverTotal
+            : collected.length >= wants
+      options.onData?.(
+        {
+          ...(firstPayload ?? { items: collected, total: serverTotal }),
+          items: collected,
+          total: serverTotal,
+          has_more: hasMore.value
+        },
+        { reset: true }
+      )
+    } catch (error) {
+      if (my === seq) {
+        page.value = previousPage
+        startPage.value = previousStart
+      }
+      throw error
+    } finally {
+      if (my === seq) loading.value = false
+    }
+  }
+
   return {
     items,
     total,
@@ -122,6 +217,7 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
     load,
     reload,
     loadPage,
-    loadMore
+    loadMore,
+    refreshWindow
   }
 }

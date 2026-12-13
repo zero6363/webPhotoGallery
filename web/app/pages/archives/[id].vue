@@ -9,6 +9,7 @@ import type {
 useHead({ title: '压缩包网格 · 相屿' })
 
 const route = useRoute()
+const router = useRouter()
 const api = useApi()
 const gallery = useGallery()
 const { imageLayout, layoutClass } = useImageLayout()
@@ -39,6 +40,7 @@ const {
   loadPage: loadReaderPage,
   loadMore: loadReaderMore,
   reload: reloadReader,
+  reloadAt: reloadReaderAt,
   setSort: setReaderSort,
   toggleDir: toggleReaderDir
 } = reader
@@ -85,6 +87,7 @@ const resumeTargetGlobal = ref<number | null>(null)
 let restoreToken = 0
 const resumeAt = ref<number | null>(null)
 const suspendAutoLoad = ref(true)
+const readerQueryReady = ref(false)
 
 // 与其他四个列表一致：1-16 列都由用户决定，不再按视口偷偷降级。
 const maxColumns = 16
@@ -312,7 +315,7 @@ async function deleteArchive() {
   }
 }
 
-async function load() {
+async function load(initialPage = 1) {
   loading.value = true
   error.value = ''
   reindexError.value = ''
@@ -327,7 +330,11 @@ async function load() {
     })
     archive.value = data
     primeCacheProgress(data)
-    await reloadReader()
+    const targetPage = Math.max(1, Math.trunc(initialPage) || 1)
+    page.value = targetPage
+    await reloadReaderAt(targetPage)
+    // URL 页码超出实际页数时回到最后一页。
+    if (page.value > pageCount.value) await reloadReaderAt(pageCount.value)
     const last = data.progress?.last_index
     if (typeof last === 'number' && typeof data.resume_position === 'number') {
       resumeAt.value = Math.max(0, data.resume_position)
@@ -339,6 +346,30 @@ async function load() {
     loading.value = false
   }
 }
+
+function queryValue(value: unknown): string {
+  if (Array.isArray(value)) return String(value[0] ?? '')
+  return value === undefined || value === null ? '' : String(value)
+}
+
+/** 从 URL 读取目标页；size 与当前每页数量不同时按全局 offset 换算。 */
+function readInitialReaderPage(): number {
+  const rawPage = Number.parseInt(queryValue(route.query.page), 10)
+  let target = Number.isFinite(rawPage) ? Math.max(1, rawPage) : 1
+  const rawSize = Number.parseInt(queryValue(route.query.size), 10)
+  const size = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : readerPageSize.value
+  if (size !== readerPageSize.value) {
+    target = Math.floor(((target - 1) * size) / Math.max(1, readerPageSize.value)) + 1
+  }
+  return target
+}
+
+watch(page, (value) => {
+  if (!readerQueryReady.value) return
+  const pageNo = Math.max(1, Math.trunc(value) || 1)
+  const query = pageNo > 1 ? { page: String(pageNo), size: String(readerPageSize.value) } : {}
+  void router.replace({ query })
+})
 
 async function reindexArchive() {
   if (reindexing.value) return
@@ -634,8 +665,12 @@ onMounted(async () => {
   mainEl.value?.scrollTo({ top: 0 })
   try {
     await gallery.ensureConfig()
-    await load()
-    if (route.query.resume && resumeAt.value !== null) {
+    const initialPage = readInitialReaderPage()
+    await load(initialPage)
+    // URL 指定页码时以页码为准，不再提示“上次看到第 N 张”。
+    if (initialPage > 1) resumeAt.value = null
+    // ?page= 优先于 ?resume=；只在没有指定页码时恢复上次阅读位置。
+    if (initialPage <= 1 && route.query.resume && resumeAt.value !== null) {
       await nextTick()
       await resume()
     } else if (resumeAt.value === null) {
@@ -643,6 +678,14 @@ onMounted(async () => {
         suspendAutoLoad.value = false
       }, 600)
     }
+    readerQueryReady.value = true
+    const currentPageNo = Math.max(1, page.value)
+    void router.replace({
+      query:
+        currentPageNo > 1
+          ? { page: String(currentPageNo), size: String(readerPageSize.value) }
+          : {}
+    })
   } catch {
     error.value = '无法读取压缩包信息，请确认服务已启动。'
     loading.value = false

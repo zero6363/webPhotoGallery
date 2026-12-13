@@ -8,8 +8,10 @@ export interface SelectionOptions {
 }
 
 /**
- * 图库多选状态与手势：长按进入、按住拖动连续选、Ctrl/Cmd 切换、Shift 区间选。
- * 每个页面独立创建实例；批量操作完成后由页面负责 exit()。
+ * 图库多选状态与手势：长按进入选择模式，之后单击切换选中。
+ *
+ * 拖动只用于滚动，不再连续加选：移动端和 PC 上“长按后拖动”都很容易误触。
+ * 选择模式内不渲染常驻勾选圈，只有已选卡片显示对勾角标。
  */
 export function useSelection(options: SelectionOptions) {
   const active = ref(false)
@@ -21,9 +23,11 @@ export function useSelection(options: SelectionOptions) {
   const hasSelection = computed(() => count.value > 0)
 
   let pressTimer: ReturnType<typeof setTimeout> | null = null
+  let suppressTimer: ReturnType<typeof setTimeout> | null = null
   let pressStart = { x: 0, y: 0 }
-  let dragging = false
+  let pressPointerId: number | null = null
   let suppressClick = false
+  let suppressId: number | null = null
 
   function isSelected(id: number) {
     return selected.value.has(id)
@@ -51,7 +55,6 @@ export function useSelection(options: SelectionOptions) {
     if (!items.length) return false
     active.value = true
     cancelPress()
-    dragging = false
     selected.value = new Set(items.map((x) => x.id))
     anchorId.value = items[0]?.id ?? null
     return true
@@ -76,14 +79,22 @@ export function useSelection(options: SelectionOptions) {
     selected.value = new Set()
     anchorId.value = null
     cancelPress()
-    dragging = false
+    suppressClick = false
+    suppressId = null
+    if (suppressTimer) clearTimeout(suppressTimer)
+    suppressTimer = null
   }
 
   /** 单击处理：返回 true 表示本次点击已被选择逻辑消费，调用方不应打开灯箱。 */
   function handleClick(id: number, event: MouseEvent): boolean {
-    if (consumeClick()) return true
+    if (consumeClick(id)) {
+      // 长按刚触发时 selectMode 可能还没传到卡片；阻止默认行为，
+      // PhotoCard 会据此跳过 open，避免误开灯箱。
+      event.preventDefault()
+      return true
+    }
     if (!active.value) return false
-    const mode = event.shiftKey ? 'range' : event.ctrlKey || event.metaKey ? 'toggle' : 'toggle'
+    const mode = event.shiftKey ? 'range' : 'toggle'
     if (mode === 'range' && anchorId.value !== null) {
       const items = options.items.value
       const from = items.findIndex((x) => x.id === anchorId.value)
@@ -93,6 +104,7 @@ export function useSelection(options: SelectionOptions) {
         const [lo, hi] = from < to ? [from, to] : [to, from]
         for (let i = lo; i <= hi; i += 1) next.add(items[i].id)
         selected.value = next
+        anchorId.value = id
         return true
       }
     }
@@ -105,61 +117,102 @@ export function useSelection(options: SelectionOptions) {
     return true
   }
 
-  function consumeClick(): boolean {
+  /** 长按触发的 click 只抑制同一张卡片，避免误吞紧接着的下一张卡点击。 */
+  function consumeClick(id?: number): boolean {
     if (!suppressClick) return false
+    if (id !== undefined && suppressId !== null && id !== suppressId) return false
     suppressClick = false
+    suppressId = null
+    if (suppressTimer) clearTimeout(suppressTimer)
+    suppressTimer = null
     return true
   }
 
   function cancelPress() {
     if (pressTimer) clearTimeout(pressTimer)
     pressTimer = null
+    pressPointerId = null
   }
 
-  /** 卡片 pointerdown 时调用；450ms 未移动则进入多选。 */
+  /** 长按触发后若没有等来 click（例如手指滑走触发滚动），稍后自动解除抑制。 */
+  function scheduleSuppressClear() {
+    if (!suppressClick) return
+    if (suppressTimer) clearTimeout(suppressTimer)
+    suppressTimer = setTimeout(() => {
+      suppressTimer = null
+      suppressClick = false
+      suppressId = null
+    }, 450)
+  }
+
+  /** 卡片 pointerdown：开始 450ms 长按计时；选择模式内不再启动。 */
   function beginPress(id: number, event: PointerEvent) {
-    if (event.button !== 0 && event.pointerType === 'mouse') return
+    if (active.value) return
+    // 只响应主指针；鼠标只响应左键。触控笔/手指的 button 可能是 0 或 -1。
+    if (event.pointerType === 'mouse' && event.button !== 0) return
+    if (pressPointerId !== null && pressPointerId !== event.pointerId) return
     pressStart = { x: event.clientX, y: event.clientY }
     cancelPress()
-    if (active.value) {
-      // 已进入多选：按住即开始连续框选，不必再等长按。
-      dragging = true
-      return
-    }
-    dragging = false
+    pressPointerId = event.pointerId
     pressTimer = setTimeout(() => {
       pressTimer = null
-      dragging = true
+      pressPointerId = null
       suppressClick = true
+      suppressId = id
       enter(id)
     }, options.longPressMs ?? 450)
   }
 
-  /** pointermove：位移超阈值取消长按；已进入多选则连续勾选经过的卡片。 */
+  /**
+   * pointermove：位移超过 10px 即取消长按，拖动交给浏览器原生滚动。
+   * 不在这里做任何加选。
+   */
   function movePress(event: PointerEvent) {
+    if (pressPointerId === null || event.pointerId !== pressPointerId) return
     const dist = Math.hypot(event.clientX - pressStart.x, event.clientY - pressStart.y)
     if (dist > 10) cancelPress()
-    if (!active.value || !dragging) return
-    const el = document.elementFromPoint(event.clientX, event.clientY)
-    const card = el?.closest<HTMLElement>('[data-photo-id]')
-    if (!card) return
-    const id = Number(card.dataset.photoId)
-    if (Number.isInteger(id) && id > 0) add(id)
+    // 鼠标按住拖出卡片时按钮已松开，视为取消。
+    if (event.pointerType === 'mouse' && event.buttons === 0) cancelPress()
   }
 
   function endPress() {
     cancelPress()
-    window.setTimeout(() => {
-      dragging = false
-    }, 0)
+    scheduleSuppressClear()
+  }
+
+  function onScroll() {
+    cancelPress()
+    scheduleSuppressClear()
+  }
+
+  function onBlur() {
+    cancelPress()
+    scheduleSuppressClear()
+  }
+
+  function onVisibilityChange() {
+    if (document.hidden) {
+      cancelPress()
+      scheduleSuppressClear()
+    }
   }
 
   onMounted(() => {
-    if (import.meta.client) window.addEventListener('keydown', onKeydown)
+    if (!import.meta.client) return
+    window.addEventListener('keydown', onKeydown)
+    window.addEventListener('blur', onBlur)
+    // capture 监听所有滚动容器（含 .main-panel），长按后一滚动就取消。
+    window.addEventListener('scroll', onScroll, { capture: true, passive: true })
+    document.addEventListener('visibilitychange', onVisibilityChange)
   })
   onBeforeUnmount(() => {
-    if (import.meta.client) window.removeEventListener('keydown', onKeydown)
+    if (!import.meta.client) return
+    window.removeEventListener('keydown', onKeydown)
+    window.removeEventListener('blur', onBlur)
+    window.removeEventListener('scroll', onScroll, { capture: true })
+    document.removeEventListener('visibilitychange', onVisibilityChange)
     cancelPress()
+    if (suppressTimer) clearTimeout(suppressTimer)
   })
 
   return {

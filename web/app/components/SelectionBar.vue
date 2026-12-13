@@ -6,10 +6,13 @@ const props = withDefaults(
     /** 允许的动作，顺序固定：收藏 / 删除 / 移动。 */
     actions?: Array<'favorite' | 'unfavorite' | 'delete' | 'move'>
     busy?: boolean
+    /** 已选但不在当前已加载列表里的条目数（用于提示批量范围）。 */
+    hidden?: number
   }>(),
   {
     actions: () => ['favorite', 'delete', 'move'],
-    busy: false
+    busy: false,
+    hidden: 0
   }
 )
 
@@ -44,6 +47,7 @@ const actionLabels = {
     <div v-if="count > 0" class="selection-bar" role="toolbar" aria-label="批量操作">
       <span class="selection-count" aria-live="polite">
         <b>{{ count }}</b> 项已选
+        <span v-if="hidden > 0" class="selection-hidden">（含其他页 {{ hidden }} 项）</span>
       </span>
       <span class="selection-divider" aria-hidden="true" />
       <button

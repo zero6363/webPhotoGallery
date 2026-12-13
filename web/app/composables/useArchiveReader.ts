@@ -27,7 +27,7 @@ export function useArchiveReader(archiveId: () => number) {
     usePagedList<ArchiveEntry>({
       pageSize,
       beforeLoad: () => shared.ensureConfig(),
-      request: ({ offset, limit }) =>
+      request: ({ offset, limit, countRows }) =>
         api<{ items: ArchiveEntry[]; total: number; has_more: boolean }>(
           `/api/archives/${archiveId()}/entries`,
           {
@@ -38,11 +38,17 @@ export function useArchiveReader(archiveId: () => number) {
               offset,
               limit,
               // 只有首屏/跳页需要总数；触底加载下一页时省掉 COUNT(*)。
-              count: offset === 0 ? 1 : 0
+              count: countRows || offset === 0 ? 1 : 0
             }
           }
         )
     })
+
+  /** 按指定页首次加载（不经过 loadPage 的 pageCount 夹取），并强制取总数。 */
+  async function reloadAt(target: number) {
+    page.value = Math.max(1, Math.trunc(target) || 1)
+    await load(true, undefined, undefined, { countRows: true })
+  }
 
   function setSort(next: string) {
     sort.value = normalizeSort(next)
@@ -70,6 +76,7 @@ export function useArchiveReader(archiveId: () => number) {
     dir,
     load,
     reload,
+    reloadAt,
     loadPage,
     loadMore,
     setSort,

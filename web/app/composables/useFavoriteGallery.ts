@@ -25,7 +25,7 @@ export function useFavoriteGallery() {
     }
   }
 
-  const { items, total, loading, page, startPage, pageCount, hasMore, load, reload, loadPage, loadMore } =
+  const { items, total, loading, page, startPage, pageCount, hasMore, load, reload, loadPage, loadMore, refreshWindow } =
     usePagedList<PhotoItem>({
       key: 'favorites',
       pageSize,
@@ -44,7 +44,7 @@ export function useFavoriteGallery() {
                 : last.mtime
         return { value, id: last.id }
       },
-      request: ({ offset, limit, cursor }) =>
+      request: ({ offset, limit, cursor, countRows }) =>
         api<{ items: PhotoItem[]; total: number; has_more: boolean }>('/api/photos', {
           query: {
             source: 'favorite',
@@ -55,16 +55,13 @@ export function useFavoriteGallery() {
             limit,
             cursor_value: cursor?.value,
             cursor_id: cursor?.id,
-            count: cursor ? 0 : offset === 0 ? 1 : 0
+            count: cursor ? 0 : countRows || offset === 0 ? 1 : 0
           }
         })
     })
 
-  async function refreshCurrentPage() {
-    // 从第一条取回已加载的全部条目，避免末页 offset 导致刷新后只剩末尾几项；
-    // items 从 0 开始，page/startPage 同步归位。
-    page.value = 1
-    await load(true, Math.max(items.value.length, pageSize.value), 0)
+  async function refreshCurrentPage(start = startPage.value, size = items.value.length) {
+    await refreshWindow(start, Math.max(size, pageSize.value))
   }
 
   async function setSort(next: string) {
@@ -96,6 +93,8 @@ export function useFavoriteGallery() {
     loadPage,
     loadMore,
     refreshCurrentPage,
+    refreshWindow,
+    ensureConfig,
     setSort,
     toggleDir
   }

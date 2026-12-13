@@ -9,7 +9,15 @@ const { imageLayout } = useImageLayout()
 const { pageSize, columns: galleryColumns } = gallery
 // 压缩包列表使用自己的列数，不再改动文件夹图库的列数。
 const columns = useListColumns('archive.columns', () => galleryColumns.value || 5)
-const { folder, treeMode, search, sort, dir, items, featured, total, regularTotal, loading, hasMore, page, pageCount, loadPage, loadMore } = archives
+const { folder, treeMode, search, sort, dir, items, featured, total, regularTotal, loading, hasMore, page, startPage, pageCount, loadPage, loadMore } = archives
+// Toolbar 显示“浏览页”；page 是分页窗口最后加载的页，供 loadMore 续取。
+const browsePage = ref(page.value)
+const bootstrapping = ref(true)
+
+async function loadMoreArchives() {
+  await loadMore()
+  browsePage.value = page.value
+}
 const maxColumns = 16
 const mainEl = ref<HTMLElement | null>(null)
 const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
@@ -34,8 +42,64 @@ useLoadMoreOnScroll({
   loading,
   count: computed(() => items.value.length),
   trigger: columns,
-  loadMore,
+  loadMore: loadMoreArchives,
   threshold: 520
+})
+
+/** 目录/搜索/排序/页码写入 URL，刷新后回到同一批压缩包。 */
+const listQuery = useListQuery({
+  read: () => ({
+    folder: folder.value || undefined,
+    tree: treeMode.value ? undefined : '0',
+    q: search.value.trim() || undefined,
+    sort: sort.value !== 'mtime' ? sort.value : undefined,
+    dir: dir.value !== 'desc' ? dir.value : undefined,
+    page: browsePage.value > 1 ? browsePage.value : undefined,
+    size: browsePage.value > 1 ? pageSize.value : undefined
+  }),
+  apply: (q) => {
+    const nextFolder = queryText(q, 'folder', '')
+    const nextTree = queryInt(q, 'tree', 0, 1, 1) === 1
+    const nextSearch = queryText(q, 'q', '')
+    const nextSort = q.sort
+      ? queryEnum(q, 'sort', ['mtime', 'name', 'size'] as const, sort.value)
+      : sort.value
+    const nextDir = q.dir
+      ? queryEnum(q, 'dir', ['asc', 'desc'] as const, dir.value)
+      : dir.value
+    const urlSize = queryInt(q, 'size', 1, 500, pageSize.value)
+    let nextPage = queryInt(q, 'page', 1, 100000, 1)
+    if (urlSize !== pageSize.value) {
+      nextPage = Math.floor(((nextPage - 1) * urlSize) / Math.max(1, pageSize.value)) + 1
+    }
+    let changed = false
+    if (folder.value !== nextFolder) {
+      folder.value = nextFolder
+      changed = true
+    }
+    if (treeMode.value !== nextTree) {
+      treeMode.value = nextTree
+      changed = true
+    }
+    if (search.value !== nextSearch) {
+      search.value = nextSearch
+      changed = true
+    }
+    if (sort.value !== nextSort) {
+      sort.value = nextSort
+      changed = true
+    }
+    if (dir.value !== nextDir) {
+      dir.value = nextDir
+      changed = true
+    }
+    if (page.value !== nextPage) {
+      page.value = nextPage
+      changed = true
+    }
+    browsePage.value = nextPage
+    return changed
+  }
 })
 
 function markCoverFailed(id: number) {
@@ -182,6 +246,8 @@ const ARCHIVE_RETURN_TTL = 5 * 60 * 1000
 interface ArchiveReturnState {
   id: number
   page: number
+  /** 列表窗口的起始页；用于按原窗口刷新，而不是从第 1 页重取。 */
+  startPage?: number
   scrollTop: number
   savedAt: number
   // 相邻压缩包 id：打开时记录，若打开后被删除，返回时用相邻项定位。
@@ -206,7 +272,8 @@ function rememberArchiveOpen(archive: ArchiveItem | null) {
       ARCHIVE_RETURN_KEY,
       JSON.stringify({
         id: archive.id,
-        page: page.value,
+        page: browsePage.value,
+        startPage: startPage.value,
         scrollTop: mainEl.value?.scrollTop ?? 0,
         savedAt: Date.now(),
         nextId,
@@ -238,6 +305,10 @@ function takeArchiveReturn(): ArchiveReturnState | null {
     return {
       id: saved.id,
       page: saved.page,
+      startPage:
+        typeof saved.startPage === 'number' && saved.startPage > 0
+          ? saved.startPage
+          : saved.page,
       scrollTop: saved.scrollTop,
       savedAt: saved.savedAt,
       nextId: typeof saved.nextId === 'number' ? saved.nextId : null,
@@ -255,14 +326,19 @@ async function restoreArchiveFocus() {
   const saved = takeArchiveReturn()
   if (!saved) return
 
-  // 原地取回打开时已加载的全部条目：loadPage(saved.page) 会把多页列表重置成
-  // 单页，删除后总数变化还会导致列表几乎为空。refreshLoaded 从 offset=0 取回。
+  // 按原窗口取回打开时已加载的条目；删除后总数变化也不会把列表清空。
+  const windowStart = Math.max(1, saved.startPage ?? saved.page)
+  const windowSize = Math.max(saved.loaded ?? pageSize.value, pageSize.value)
   if (saved.loaded) {
-    await archives.refreshLoaded()
+    await archives.refreshWindow(windowStart, windowSize)
+    if (!items.value.length && total.value > 0 && windowStart > 1) {
+      await archives.refreshWindow(pageCount.value, windowSize)
+    }
   } else {
     await loadPage(Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value))
   }
   await nextTick()
+  browsePage.value = Math.min(Math.max(1, saved.page), pageCount.value)
 
   // 目标 id 可能已被删除：按 nextId → prevId → 绝对 scrollTop 兜底定位。
   const candidates = [saved.id, saved.nextId, saved.prevId].filter(
@@ -301,41 +377,67 @@ async function restoreArchiveFocus() {
   }
 }
 
-function changeSort(next: string) {
-  archives.setSort(next)
+async function changeSort(next: string) {
+  await archives.setSort(next)
+  browsePage.value = page.value
 }
 
-function toggleSortDir() {
-  archives.toggleDir()
+async function onJumpPage(target: number) {
+  await loadPage(target)
+  browsePage.value = page.value
 }
 
-function clearFolder() {
-  archives.setFolder('')
+async function toggleSortDir() {
+  await archives.toggleDir()
+  browsePage.value = page.value
+}
+
+async function clearFolder() {
+  await archives.setFolder('')
+  browsePage.value = page.value
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null
 watch(search, () => {
   if (timer) clearTimeout(timer)
-  timer = setTimeout(() => archives.reload(), 260)
+  if (bootstrapping.value) return
+  timer = setTimeout(async () => {
+    await archives.reload()
+    browsePage.value = page.value
+  }, 260)
 })
 
-watch(generation, () => {
-  archives.reload()
+watch(generation, async () => {
+  if (bootstrapping.value) return
+  await archives.reload()
+  browsePage.value = page.value
 })
 
 onMounted(async () => {
+  bootstrapping.value = true
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
   try {
-    // 有待恢复的打开状态时，直接交给 restoreArchiveFocus 一次性取回正确列表，
-    // 避免先用旧 page 加载、再被覆盖造成请求浪费与列表闪烁。
+    // 先拿设置默认排序，再应用 URL。有待恢复的打开状态时，由它决定列表窗口。
+    await archives.ensureConfig()
     const hasReturn = import.meta.client && Boolean(sessionStorage.getItem(ARCHIVE_RETURN_KEY))
     if (hasReturn) {
       await restoreArchiveFocus()
     } else {
-      await archives.load()
+      listQuery.applyInitial()
+      const initialPage = Math.max(1, page.value)
+      await archives.load(true, undefined, undefined, { countRows: initialPage > 1 })
+      if (page.value > pageCount.value) {
+        page.value = pageCount.value
+        await archives.load(true)
+      }
+      browsePage.value = page.value
     }
   } catch {
     bootError.value = '无法读取压缩包索引，请确认服务已启动并完成扫描。'
+  } finally {
+    await nextTick()
+    bootstrapping.value = false
+    listQuery.start()
   }
 })
 onBeforeUnmount(() => {
@@ -380,7 +482,7 @@ onBeforeUnmount(() => {
         :sort="sort"
         :dir="dir"
         :columns="columns"
-        :page="page"
+        :page="browsePage"
         :page-count="pageCount"
         :page-size="pageSize"
         :total="regularTotal"
@@ -394,8 +496,8 @@ onBeforeUnmount(() => {
         @update:columns="columns = $event"
         @sort="changeSort"
         @toggle-dir="toggleSortDir"
-        @jump="loadPage"
-        @load-more="loadMore()"
+        @jump="onJumpPage"
+        @load-more="loadMoreArchives()"
       />
       <span v-if="archiveNotice" class="gallery-page-notice" role="status">{{ archiveNotice }}</span>
     </div>

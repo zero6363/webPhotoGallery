@@ -1113,6 +1113,7 @@ html.light .back-to-top:hover {
   text-align: left;
   cursor: zoom-in;
   break-inside: avoid;
+  -webkit-touch-callout: none;
   transition:
     transform 180ms ease,
     border-color 180ms ease,
@@ -15725,6 +15726,11 @@ html.light .update-dialog-actions .ghost-btn:hover:not(:disabled) {
   font-size: 16px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
+}
+
+.selection-hidden {
+  color: var(--muted);
+  font-size: 11px;
 }
 
 .selection-divider {

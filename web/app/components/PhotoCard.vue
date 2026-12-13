@@ -19,6 +19,9 @@ const emit = defineEmits<{
 
 function onClick(event: MouseEvent) {
   emit('card-click', props.item.id, event)
+  // 长按刚触发时 selectMode 可能还没传到卡片：页面消费点击后会
+  // preventDefault，这里据此跳过 open，避免误开灯箱。
+  if (event.defaultPrevented) return
   // 修饰键点击进入多选，不打开灯箱；选择模式下由页面决定。
   if (!props.selectMode && !event.ctrlKey && !event.metaKey && !event.shiftKey) emit('open')
 }
@@ -148,13 +151,15 @@ const hasInfo = computed(() => showName.value || Boolean(meta.value))
     :aria-pressed="selectMode ? selected : undefined"
     @click="onClick"
     @dragstart.prevent
+    @contextmenu.prevent
     @pointerdown="emit('press-start', item.id, $event)"
     @pointermove="emit('press-move', $event)"
     @pointerup="emit('press-end')"
     @pointercancel="emit('press-end')"
+    @pointerleave="emit('press-end')"
   >
-    <span v-if="selectMode" class="photo-select-mark" aria-hidden="true">
-      <UIcon :name="selected ? 'i-lucide-check' : 'i-lucide-circle'" />
+    <span v-if="selectMode && selected" class="photo-select-mark" aria-hidden="true">
+      <UIcon name="i-lucide-check" />
     </span>
     <div class="photo-frame" :class="{ 'is-fallback': failed }" :style="frameStyle">
       <div v-if="!loaded && !failed" class="photo-skeleton" />

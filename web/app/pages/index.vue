@@ -2,6 +2,7 @@
 import type { GalleryMediaFilter, PhotoItem } from '~/composables/useGallery'
 import type { TimelineSpan } from '~/utils/format'
 import { formatTimelineGroupLabel, timelineGroupKey, timelineGroupStart } from '~/utils/format'
+import { chunkIds } from '~/utils/batch'
 
 useHead({ title: '文件夹图库 · 相屿' })
 
@@ -30,9 +31,19 @@ const timelineSpanOptions: { value: TimelineSpan; label: string }[] = [
 const lightboxOpen = ref(false)
 const lightboxIndex = ref(0)
 const bootError = ref('')
+// 首屏恢复 URL 期间，页面已有的 watch 会重置页码/触发二次加载，需要暂时让路。
+const bootstrapping = ref(true)
 // 多选：长按 / 拖动 / Ctrl-Shift 点击，动作由 SelectionBar 派发。
 const selection = useSelection({ items })
 const { active: selectActive, selected: selectedIds } = selection
+// 选中项可能包含加载更多后又被刷新掉的条目；提示批量操作的实际范围。
+const hiddenSelectedCount = computed(() => {
+  if (!selectActive.value) return 0
+  const visible = new Set(items.value.map((item) => item.id))
+  let hidden = 0
+  for (const id of selectedIds.value) if (!visible.has(id)) hidden += 1
+  return hidden
+})
 const batchBusy = ref(false)
 const batchConfirmOpen = ref(false)
 const batchMoveOpen = ref(false)
@@ -71,6 +82,109 @@ const loadedCount = computed(() => items.value.length)
 const genericLoadPaused = computed(
   () => suspendAutoLoad.value || displayMode.value === 'timeline' || lightboxOpen.value
 )
+
+/**
+ * 筛选与页码写入 URL：刷新/分享后能回到同一视图。
+ * page 用“工具栏显示的浏览页”（pagedPage），不是分页窗口的起始页。
+ */
+const listQuery = useListQuery({
+  read: () => {
+    const browsePage = displayMode.value === 'timeline' ? 1 : pagedPage.value
+    return {
+      view: view.value !== 'all' ? view.value : undefined,
+      mode: displayMode.value !== 'grid' ? displayMode.value : undefined,
+      folder: folder.value || undefined,
+      tree: treeMode.value ? undefined : '0',
+      q: search.value.trim() || undefined,
+      sort: sort.value !== 'mtime' ? sort.value : undefined,
+      dir: dir.value !== 'desc' ? dir.value : undefined,
+      page: browsePage > 1 ? browsePage : undefined,
+      size: browsePage > 1 ? pageSize.value : undefined,
+      span:
+        displayMode.value === 'timeline' && timelineSpan.value !== 'day'
+          ? timelineSpan.value
+          : undefined,
+      hour:
+        displayMode.value === 'timeline' &&
+        timelineSpan.value === 'day' &&
+        timelineHourDetail.value
+          ? '1'
+          : undefined
+    }
+  },
+  apply: (q) => {
+    const nextView = queryEnum(
+      q,
+      'view',
+      ['all', 'image', 'video', 'live', 'favorite', 'groups'] as const,
+      'all'
+    )
+    const nextMode = queryEnum(q, 'mode', ['grid', 'timeline'] as const, 'grid')
+    const nextFolder = queryText(q, 'folder', '')
+    const nextTree = queryInt(q, 'tree', 0, 1, 1) === 1
+    const nextSearch = queryText(q, 'q', '')
+    // size 与当前每页数量不同时，按全局 offset 换算页码，保证刷新后停在同一批图片。
+    const urlSize = queryInt(q, 'size', 1, 500, pageSize.value)
+    let nextPage = queryInt(q, 'page', 1, 100000, 1)
+    if (urlSize !== pageSize.value) {
+      nextPage = Math.floor(((nextPage - 1) * urlSize) / Math.max(1, pageSize.value)) + 1
+    }
+    const nextSpan = q.span
+      ? queryEnum(q, 'span', ['day', 'week', 'month', 'year'] as const, timelineSpan.value)
+      : timelineSpan.value
+    const nextHour = q.hour ? queryInt(q, 'hour', 0, 1, 0) === 1 : timelineHourDetail.value
+    const nextSort = q.sort
+      ? queryEnum(q, 'sort', ['mtime', 'created_at', 'name', 'size'] as const, sort.value)
+      : sort.value
+    const nextDir = q.dir
+      ? queryEnum(q, 'dir', ['asc', 'desc'] as const, dir.value)
+      : dir.value
+
+    let changed = false
+    if (view.value !== nextView) {
+      view.value = nextView
+      changed = true
+    }
+    if (displayMode.value !== nextMode) {
+      displayMode.value = nextMode
+      changed = true
+    }
+    if (folder.value !== nextFolder) {
+      folder.value = nextFolder
+      changed = true
+    }
+    if (treeMode.value !== nextTree) {
+      treeMode.value = nextTree
+      changed = true
+    }
+    if (search.value !== nextSearch) {
+      search.value = nextSearch
+      changed = true
+    }
+    if (sort.value !== nextSort) {
+      sort.value = nextSort
+      changed = true
+    }
+    if (dir.value !== nextDir) {
+      dir.value = nextDir
+      changed = true
+    }
+    if (timelineSpan.value !== nextSpan) {
+      timelineSpan.value = nextSpan
+      changed = true
+    }
+    if (timelineHourDetail.value !== nextHour) {
+      timelineHourDetail.value = nextHour
+      changed = true
+    }
+    const targetPage = nextMode === 'timeline' ? 1 : Math.max(1, nextPage)
+    if (page.value !== targetPage) {
+      page.value = targetPage
+      changed = true
+    }
+    return changed
+  }
+})
 
 useLoadMoreOnScroll({
   container: mainEl,
@@ -867,17 +981,16 @@ watch([timelineSpan, timelineHourDetail], async () => {
   } catch {
     // 本地偏好不可用时不影响浏览
   }
-  if (displayMode.value === 'timeline') {
+  if (displayMode.value === 'timeline' && !bootstrapping.value) {
     await gallery.loadTimelineWindow('')
     await refreshTimelineBuckets()
   }
 })
-
-
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 watch(search, () => {
   if (searchTimer) clearTimeout(searchTimer)
+  if (bootstrapping.value) return
   listSavingEnabled.value = false
   pageInput.value = '1'
   currentPage.value = 1
@@ -905,6 +1018,7 @@ watch([displayMode, view, timelineGroups], async () => {
 })
 
 watch([displayMode, view, folder, treeMode], () => {
+  if (bootstrapping.value) return
   resetTimelineCollapse()
   if (displayMode.value === 'timeline') void refreshTimelineBuckets()
   mainEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
@@ -919,6 +1033,7 @@ watch([displayMode, view, folder, treeMode], () => {
 })
 
 watch([sort, dir], () => {
+  if (bootstrapping.value) return
   resetTimelineCollapse()
   pageInput.value = '1'
   currentPage.value = 1
@@ -1260,6 +1375,53 @@ async function resumeList() {
   }
 }
 
+/**
+ * 删除/移动后按原窗口刷新：从 windowStart 取回原来的条目数量，不回第 1 页。
+ * 优先用原视口锚点，其次相邻项，最后窗口首项；页码按锚点实际落在的页回写。
+ */
+async function refreshGridAfterRemoval(options: {
+  windowStart: number
+  windowSize: number
+  candidates: Array<number | null | undefined>
+}) {
+  const start = Math.max(1, options.windowStart)
+  await gallery.refreshWindow(start, Math.max(options.windowSize, pageSize.value))
+  // 原窗口起点已被删空（末页变短）时，退到新的最后一页再取一次。
+  if (!items.value.length && total.value > 0 && start > 1) {
+    await gallery.refreshWindow(pageCount.value, Math.max(options.windowSize, pageSize.value))
+  }
+  await nextTick()
+  const existing = new Set(items.value.map((x) => x.id))
+  const target =
+    options.candidates.find(
+      (id): id is number => typeof id === 'number' && id > 0 && existing.has(id)
+    ) ?? items.value[0]?.id ?? null
+  if (target === null) {
+    writeAnchor(null)
+    pagedPage.value = 1
+    currentPage.value = 1
+    pageInput.value = '1'
+    return null
+  }
+  await revealPhotoCard(target)
+  const index = items.value.findIndex((x) => x.id === target)
+  if (index >= 0) {
+    const targetPage = Math.min(
+      pageCount.value,
+      Math.max(1, startPage.value + Math.floor(index / Math.max(1, pageSize.value)))
+    )
+    pagedPage.value = targetPage
+    currentPage.value = targetPage
+    pageInput.value = String(targetPage)
+    saveLastViewed(index)
+    writeAnchor({
+      id: target,
+      index: (startPage.value - 1) * pageSize.value + index
+    })
+  }
+  return target
+}
+
 async function revealPhotoCard(id: number): Promise<boolean> {
   const index = items.value.findIndex((item) => item.id === id)
   if (index < 0) return false
@@ -1335,6 +1497,9 @@ async function navigateLightbox(delta: number) {
     try {
       await gallery.loadPage(startPage.value - 1)
       await nextTick()
+      pagedPage.value = gallery.page.value
+      currentPage.value = gallery.page.value
+      pageInput.value = String(gallery.page.value)
       lightboxIndex.value = Math.max(0, items.value.length - 1)
     } catch {
       // 加载失败时保留当前图片，用户可以再次尝试
@@ -1372,8 +1537,17 @@ function openInGroup(groupItems: PhotoItem[], groupIndex: number) {
 
 async function onFavoriteChanged(_item: PhotoItem, value: boolean) {
   if (view.value === 'favorite' && !value) {
+    const windowStart = startPage.value
+    const windowSize = items.value.length
     lightboxOpen.value = false
-    await gallery.refreshCurrentPage()
+    await gallery.refreshCurrentPage(windowStart, windowSize)
+    // 末页只有一张时，取消收藏会把该页删空；退回新的最后一页再取一次。
+    if (!items.value.length && total.value > 0 && windowStart > 1) {
+      await gallery.refreshWindow(pageCount.value, windowSize)
+    }
+    pagedPage.value = Math.min(pagedPage.value, pageCount.value)
+    currentPage.value = pagedPage.value
+    pageInput.value = String(pagedPage.value)
   }
 }
 
@@ -1385,31 +1559,19 @@ async function onDeleted(deletedId: number) {
     (idx >= 0 ? items.value[idx + 1]?.id : undefined) ??
     (idx >= 0 ? items.value[idx - 1]?.id : undefined) ??
     null
+  const windowStart = startPage.value
+  const windowSize = items.value.length
   pendingDeleteRestoreId = anchorId
   // 刷新期间冻结位置写入，防止滚动事件把删前的旧位置覆盖回去。
   listSavingEnabled.value = false
 
   try {
-    await gallery.refreshCurrentPage()
-    await nextTick()
-
-    if (anchorId !== null) {
-      await revealPhotoCard(anchorId)
-      const newIndex = items.value.findIndex((x) => x.id === anchorId)
-      if (newIndex >= 0) saveLastViewed(newIndex)
-      writeAnchor({ id: anchorId, index: (startPage.value - 1) * pageSize.value + newIndex })
-      showPageNotice('已删除 · 已定位到相邻图片')
-    } else {
-      // 删除的是最后一张：定位到新的末项或展示空列表提示。
-      if (items.value.length) {
-        const last = items.value[items.value.length - 1]
-        await revealPhotoCard(last.id)
-        writeAnchor({ id: last.id, index: (startPage.value - 1) * pageSize.value + items.value.length - 1 })
-      } else {
-        writeAnchor(null)
-      }
-      showPageNotice('已删除')
-    }
+    const target = await refreshGridAfterRemoval({
+      windowStart,
+      windowSize,
+      candidates: [anchorId]
+    })
+    showPageNotice(target !== null ? '已删除 · 已定位到相邻图片' : '已删除')
   } finally {
     // 让定位滚动稳定后再恢复滚动监听写入。
     pendingDeleteRestoreId = null
@@ -1429,10 +1591,9 @@ const batchActionLabels: Record<string, string> = {
 async function runBatch(action: 'favorite' | 'unfavorite' | 'delete' | 'move', path?: string) {
   const ids = Array.from(selection.selected.value)
   if (!ids.length || batchBusy.value) return
-  // 全选判定：选中数等于已加载数。全选删除后 refreshCurrentPage 从 offset=0
-  // 取回的就是"剩余内容的第一批"（原下一页），此时应定位到新列表首项。
-  const isFullSelection = ids.length >= items.value.length && items.value.length > 0
-  // 非全选：记录视口顶部卡片及相邻项，用 id 而非序号（删除后序号会漂移）。
+  // 删除/移动会改变列表，先记录原窗口与视口锚点；收藏类动作保持原位即可。
+  const windowStart = startPage.value
+  const windowSize = items.value.length
   const seq = items.value.map((x) => x.id)
   const topCard = topVisibleCard()
   const anchorId = topCard ? Number(topCard.dataset.photoId) : NaN
@@ -1442,42 +1603,44 @@ async function runBatch(action: 'favorite' | 'unfavorite' | 'delete' | 'move', p
   batchBusy.value = true
   listSavingEnabled.value = false
   try {
-    const result = await api<{ ok: boolean; succeeded: number; failed: Array<{ id: number; message: string }> }>(
-      '/api/media/batch',
-      { method: 'POST', body: { ids, action, ...(path ? { path } : {}) } }
-    )
-    // 收藏/取消收藏不改变列表项与顺序，保持原滚动位置即可；
-    // 删除/移动会移除条目，才需要按锚点重新定位。
-    let landedNextPage = false
-    if (action === 'delete' || action === 'move') {
-      await gallery.refreshCurrentPage()
-      await nextTick()
-      // 全选后所有旧锚点都已失效：refreshCurrentPage 从 offset=0 取回的
-      // 就是剩余内容的第一批（原下一页），直接定位到它的第一项。
-      const target = isFullSelection
-        ? items.value[0]?.id
-        : [anchorId, neighborId].find(
-            (id) => typeof id === 'number' && id > 0 && items.value.some((x) => x.id === id)
-          ) ?? items.value[0]?.id
-      if (target) {
-        await revealPhotoCard(target)
-        const newIndex = items.value.findIndex((x) => x.id === target)
-        if (newIndex >= 0) {
-          saveLastViewed(newIndex)
-          writeAnchor({ id: target, index: (startPage.value - 1) * pageSize.value + newIndex })
+    // 服务端单次上限 500：Ctrl+A 全选一整页可能远超上限，必须分块串行。
+    let succeeded = 0
+    let failed = 0
+    let failureMessage = ''
+    for (const chunk of chunkIds(ids)) {
+      try {
+        const result = await api<{
+          ok: boolean
+          succeeded: number
+          failed: Array<{ id: number; message: string }>
+        }>('/api/media/batch', {
+          method: 'POST',
+          body: { ids: chunk, action, ...(path ? { path } : {}) }
+        })
+        succeeded += result.succeeded || 0
+        failed += result.failed?.length || 0
+        if (result.failed?.length && !failureMessage) {
+          failureMessage = result.failed[0]?.message || ''
         }
-        landedNextPage = isFullSelection
-      } else {
-        // 真的删空了：清掉锚点，避免残留"上次看到第 N 张"。
-        writeAnchor(null)
+      } catch (e: any) {
+        failed += chunk.length
+        if (!failureMessage) failureMessage = e?.data?.message || e?.message || ''
+        break
       }
     }
-    const failed = result.failed?.length || 0
-    const suffix = landedNextPage ? ' · 已定位到下一页' : ''
+
+    if (action === 'delete' || action === 'move') {
+      await refreshGridAfterRemoval({
+        windowStart,
+        windowSize,
+        candidates: [anchorId, neighborId]
+      })
+    }
+    const suffix = failureMessage ? `（${failureMessage}）` : ''
     showPageNotice(
       failed
-        ? `已${batchActionLabels[action]} ${result.succeeded} 项，失败 ${failed} 项${suffix}`
-        : `已${batchActionLabels[action]} ${result.succeeded} 项${suffix}`
+        ? `已${batchActionLabels[action]} ${succeeded} 项，失败 ${failed} 项${suffix}`
+        : `已${batchActionLabels[action]} ${succeeded} 项`
     )
     selection.exit()
   } catch (e: any) {
@@ -1509,6 +1672,10 @@ async function confirmBatchMove(path: string) {
   if (moveSource.value === 'lightbox') {
     const item = items.value[lightboxIndex.value]
     if (!item) return
+    const windowStart = startPage.value
+    const windowSize = items.value.length
+    const idx = items.value.findIndex((x) => x.id === item.id)
+    const neighbor = idx >= 0 ? items.value[idx + 1]?.id ?? items.value[idx - 1]?.id : null
     batchBusy.value = true
     listSavingEnabled.value = false
     try {
@@ -1518,16 +1685,11 @@ async function confirmBatchMove(path: string) {
       })
       // 复用删除恢复的跳过标志，避免灯箱关闭时 watch 用旧索引重复定位。
       pendingDeleteRestoreId = item.id
-      await gallery.refreshCurrentPage()
-      await nextTick()
-      const seq = items.value.map((x) => x.id)
-      const idx = seq.indexOf(item.id)
-      const neighbor = idx >= 0 ? seq[idx + 1] ?? seq[idx - 1] : null
-      const target = neighbor ?? items.value[0]?.id
-      if (target) {
-        await revealPhotoCard(target)
-        writeAnchor({ id: target, index: (startPage.value - 1) * pageSize.value + seq.indexOf(target) })
-      }
+      await refreshGridAfterRemoval({
+        windowStart,
+        windowSize,
+        candidates: [neighbor]
+      })
       showPageNotice('图片已移动')
     } catch (e: any) {
       showPageNotice(e?.data?.message || e?.message || '移动失败')
@@ -1549,15 +1711,13 @@ function openMoveCurrent() {
 
 /** 卡片点击：仅选择模式处理（含长按后的 click 抑制）；普通点击交给 PhotoGrid 的 @open。 */
 function onCardClick(id: number, event: MouseEvent) {
-  if (!selectActive.value) {
-    // 普通点击交给 @open 打开灯箱；修饰键点击则进入多选。
-    if (event.ctrlKey || event.metaKey || event.shiftKey) {
-      selection.enter(id)
-      event.stopPropagation()
-    }
-    return
+  // 先走选择逻辑：既能消费长按后的 click，也能在 active 已置位但
+  // computed 尚未刷新时阻止灯箱打开。
+  if (selection.handleClick(id, event)) return
+  if (!selectActive.value && (event.ctrlKey || event.metaKey || event.shiftKey)) {
+    selection.enter(id)
+    event.stopPropagation()
   }
-  selection.handleClick(id, event)
 }
 
 /**
@@ -1588,6 +1748,7 @@ function unbindMainScrollListeners() {
 }
 
 onMounted(async () => {
+  bootstrapping.value = true
   try {
     const savedSpan = localStorage.getItem('gallery.timeline.span') as TimelineSpan | null
     if (savedSpan && timelineSpanOptions.some(option => option.value === savedSpan)) {
@@ -1601,8 +1762,19 @@ onMounted(async () => {
   bindMainScrollListeners()
   mainEl.value?.scrollTo({ top: 0 })
   try {
+    // 先拿到设置页默认排序，再应用 URL；否则 URL 里的 sort 会被默认值覆盖。
     await gallery.ensureConfig(true)
-    await gallery.reload()
+    listQuery.applyInitial()
+    const initialPage = displayMode.value === 'timeline' ? 1 : Math.max(1, page.value)
+    await gallery.load(true, undefined, undefined, { countRows: initialPage > 1 })
+    // URL 页码超出实际页数时回到最后一页（如批量删除后从旧链接刷新）。
+    if (displayMode.value !== 'timeline' && page.value > pageCount.value) {
+      page.value = pageCount.value
+      await gallery.load(true)
+    }
+    pagedPage.value = displayMode.value === 'timeline' ? 1 : page.value
+    currentPage.value = pagedPage.value
+    pageInput.value = String(pagedPage.value)
     if (displayMode.value === 'timeline') await refreshTimelineBuckets()
     await nextTick()
     // 外层布局此时一定已插入，补绑一次，避免首帧查询不到 .main-panel。
@@ -1613,6 +1785,10 @@ onMounted(async () => {
     scheduleTimelineActiveUpdate()
   } catch {
     bootError.value = '无法连接本地图库服务，请确认后端已启动后刷新页面。'
+  } finally {
+    await nextTick()
+    bootstrapping.value = false
+    listQuery.start()
   }
 })
 
@@ -1982,6 +2158,7 @@ onBeforeUnmount(() => {
 
     <SelectionBar
       :count="selection.count.value"
+      :hidden="hiddenSelectedCount"
       :actions="['favorite', 'delete', 'move']"
       :busy="batchBusy"
       @favorite="onBatchAction('favorite')"

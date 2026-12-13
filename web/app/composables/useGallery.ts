@@ -175,7 +175,7 @@ export function useGallery() {
               : last.mtime
       return { value, id: last.id }
     },
-    request: ({ offset, limit, cursor }) =>
+    request: ({ offset, limit, cursor, countRows }) =>
       api<{ items: PhotoItem[]; total: number; has_more: boolean }>('/api/photos', {
         query: {
           view: view.value,
@@ -198,11 +198,11 @@ export function useGallery() {
           cursor_value: cursor?.value,
           cursor_id: cursor?.id,
           // 只有第一页需要精确总数；后续翻页用 limit+1 判断 has_more。
-          count: cursor ? 0 : offset === 0 ? 1 : 0
+          count: cursor ? 0 : countRows || offset === 0 ? 1 : 0
         }
       })
   })
-  const { items, total, loading, hasMore, page, startPage, pageCount, load, reload, loadPage, loadMore } =
+  const { items, total, loading, hasMore, page, startPage, pageCount, load, reload, loadPage, loadMore, refreshWindow } =
     paged
 
   if (import.meta.client && !configSyncReady) {
@@ -361,13 +361,12 @@ export function useGallery() {
     })
   }
 
-  async function refreshCurrentPage() {
-    // 从第一条取回"当前已加载的全部条目"，保持用户看到的列表范围不变。
-    // 不能用 (page-1)*pageSize 作 offset：触底加载后 page 停在末页，会导致
-    // 刷新只剩末尾几项、视口跳走。items 从 0 开始，page/startPage 也须归位，
-    // 否则 data-photo-index 的全局序号会错位。
-    page.value = 1
-    await load(true, Math.max(items.value.length, pageSize.value), 0)
+  /**
+   * 原地刷新“当前窗口”：从窗口第一页取回相同数量，强制 COUNT(*)，
+   * 批量删除/移动后不回第 1 页。窗口起点由页面传 startPage 决定。
+   */
+  async function refreshCurrentPage(start = startPage.value, size = items.value.length) {
+    await refreshWindow(start, Math.max(size, pageSize.value))
   }
 
   async function setView(next: GalleryView) {
@@ -460,6 +459,7 @@ export function useGallery() {
     loadPage,
     reload,
     refreshCurrentPage,
+    refreshWindow,
     loadMore,
     setTimelineExclude,
     countTimelineRange,
