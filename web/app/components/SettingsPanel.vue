@@ -1187,7 +1187,8 @@ function applyPicked(path: string) {
 }
 
 watch(passwordEnabled, (value) => {
-  clearPassword.value = !value
+  // 只有原本已设置密码时，关闭开关才代表“清除密码”；未设置密码时开→关不应留下脏状态。
+  clearPassword.value = !!settings.value?.password_required && !value
   if (!value) newPassword.value = ''
 })
 
@@ -2367,7 +2368,7 @@ onBeforeUnmount(() => {
               <span v-else>尚未统计占用。点击“清空缩略图缓存”时会先统计大小，确认后再清理。</span>
             </div>
             <button type="button" class="ghost-btn is-danger" :disabled="clearingImages || measuringImages || scanBusy" @click="requestClearImageCache">
-              <UIcon :name="clearingImages || measuringImages ? 'i-lucide-loader-circle' : 'i-lucide-image-x'" :class="{ 'animate-spin': clearingImages || measuringImages }" />
+              <UIcon :name="clearingImages || measuringImages ? 'i-lucide-loader-circle' : 'i-lucide-image-off'" :class="{ 'animate-spin': clearingImages || measuringImages }" />
               {{ measuringImages ? '正在统计…' : '清空缩略图缓存' }}
             </button>
           </div>

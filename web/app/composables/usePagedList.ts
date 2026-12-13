@@ -131,7 +131,7 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
    * 服务端单次 limit 上限 500，窗口更大时分块串行取回，避免锚点落在 500 条之后。
    *
    * 结束后 page 指向“窗口内最后加载的页”，保证后续 loadMore 从正确的 offset 续取；
-   * 工具栏要显示“浏览页”时由页面单独维护（首页是 pagedPage，收藏/压缩包是 browsePage）。
+   * 文件夹图库、收藏页和压缩包库的工具栏/URL 都直接使用这一页码。
    */
   async function refreshWindow(start: number, size?: number) {
     const my = ++seq

@@ -9,8 +9,7 @@ const shared = useGallery()
 const api = useApi()
 const { imageLayout } = useImageLayout()
 const { items, total, loading, hasMore, search, sort, dir, page, startPage, pageSize, pageCount } = gallery
-// Toolbar 显示“浏览页”；page 仍是分页窗口最后加载的页，供 loadMore 续取。
-const browsePage = ref(page.value)
+// 与文件夹图库一致：page 是分页窗口最后加载的页，工具栏与 URL 都直接使用它。
 const bootstrapping = ref(true)
 const { columns: sharedColumns } = shared
 const maxColumns = 16
@@ -64,7 +63,7 @@ const listQuery = useListQuery({
     q: search.value.trim() || undefined,
     sort: sort.value !== 'mtime' ? sort.value : undefined,
     dir: dir.value !== 'desc' ? dir.value : undefined,
-    page: browsePage.value > 1 ? browsePage.value : undefined
+    page: page.value > 1 ? page.value : undefined
   }),
   apply: (q) => {
     const nextSearch = queryText(q, 'q', '')
@@ -96,7 +95,6 @@ const listQuery = useListQuery({
       page.value = nextPage
       changed = true
     }
-    browsePage.value = nextPage
     return changed
   }
 })
@@ -122,7 +120,6 @@ watch(search, () => {
   if (bootstrapping.value) return
   searchTimer = setTimeout(async () => {
     await gallery.reload()
-    browsePage.value = gallery.page.value
     mainEl.value?.scrollTo({ top: 0 })
   }, 260)
 })
@@ -130,28 +127,23 @@ watch(search, () => {
 watch(generation, async () => {
   if (bootstrapping.value) return
   await gallery.reload()
-  browsePage.value = gallery.page.value
   await shared.ensureConfig(true)
 })
 
 async function onSortChange(next: string) {
   await gallery.setSort(next)
-  browsePage.value = gallery.page.value
 }
 
 async function onToggleDir() {
   await gallery.toggleDir()
-  browsePage.value = gallery.page.value
 }
 
 async function onJumpPage(target: number) {
   await gallery.loadPage(target)
-  browsePage.value = gallery.page.value
 }
 
 async function onLoadMore() {
   await gallery.loadMore()
-  browsePage.value = gallery.page.value
 }
 
 function openAt(index: number) {
@@ -210,17 +202,10 @@ async function refreshFavoritesAfterRemoval(options: {
       (id): id is number => typeof id === 'number' && id > 0 && existing.has(id)
     ) ?? items.value[0]?.id ?? null
   if (target === null) {
-    browsePage.value = 1
+    page.value = 1
     return null
   }
   revealFavoriteCard(target)
-  const index = items.value.findIndex((x) => x.id === target)
-  if (index >= 0) {
-    browsePage.value = Math.min(
-      pageCount.value,
-      Math.max(1, startPage.value + Math.floor(index / Math.max(1, pageSize.value)))
-    )
-  }
   return target
 }
 
@@ -362,7 +347,7 @@ async function onFavoriteChanged(item: PhotoItem, value: boolean) {
   const neighborId = items.value[index + 1]?.id ?? items.value[index - 1]?.id ?? null
   items.value.splice(index, 1)
   total.value = Math.max(0, total.value - 1)
-  browsePage.value = Math.min(browsePage.value, pageCount.value)
+  page.value = Math.min(page.value, pageCount.value)
   if (!items.value.length) {
     lightboxOpen.value = false
     // 单张取消收藏也可能删空末页；和批量取消收藏一样退回新的最后一页，
@@ -374,7 +359,7 @@ async function onFavoriteChanged(item: PhotoItem, value: boolean) {
         candidates: [neighborId]
       })
     } else {
-      browsePage.value = 1
+      page.value = 1
     }
     return
   }
@@ -395,7 +380,6 @@ onMounted(async () => {
       page.value = pageCount.value
       await gallery.load(true)
     }
-    browsePage.value = page.value
   } catch {
     bootError.value = '无法读取收藏目录，请确认图库服务已启动。'
   } finally {
@@ -440,7 +424,7 @@ onBeforeUnmount(() => {
         :sort="sort"
         :dir="dir"
         :columns="columns"
-        :page="browsePage"
+        :page="page"
         :page-count="pageCount"
         :page-size="pageSize"
         :total="total"
