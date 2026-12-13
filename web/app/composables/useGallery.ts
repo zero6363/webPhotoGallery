@@ -151,6 +151,10 @@ export function useGallery() {
   const timelineWindowTo = useState<string>('gallery.timelineWindowTo', () => '')
   const clientConfig = useState<ClientConfig>('app.clientConfig', () => ({ ...DEFAULT_CONFIG }))
   const configLoaded = useState<boolean>('app.clientConfig.loaded', () => false)
+  // 默认排序只应用一次：ensureConfig 会被多个调用方并发触发，force=true 还会绕过
+  // in-flight 去重；若每个 task 都用 firstLoad 判定，晚完成的 task 会把 URL 里已
+  // 应用的 sort/dir 覆盖回服务端默认。用一次性闸门与请求次数解耦。
+  const sortDefaultsApplied = useState<boolean>('app.sortDefaultsApplied', () => false)
   const pageSize = computed(() => clientConfig.value.page_size || DEFAULT_CONFIG.page_size)
   const columns = useListColumns('gallery.columns', initialColumns)
 
@@ -251,7 +255,10 @@ export function useGallery() {
         if (!['none', 'fade'].includes(clientConfig.value.slideshow_animation)) {
           clientConfig.value.slideshow_animation = DEFAULT_CONFIG.slideshow_animation
         }
-        if (firstLoad) {
+        // 默认排序只在"首次成功拿到配置且尚未应用过"时写入一次；
+        // 之后的并发/force 重新加载一律不再覆盖，避免冲掉 URL 已应用的排序。
+        if (firstLoad && !sortDefaultsApplied.value) {
+          sortDefaultsApplied.value = true
           if (['mtime', 'created_at', 'name', 'size'].includes(clientConfig.value.sort_key)) {
             sort.value = clientConfig.value.sort_key
           }

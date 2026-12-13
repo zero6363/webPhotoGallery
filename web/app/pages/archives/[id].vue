@@ -364,11 +364,31 @@ function readInitialReaderPage(): number {
   return target
 }
 
-watch(page, (value) => {
-  if (!readerQueryReady.value) return
-  const pageNo = Math.max(1, Math.trunc(value) || 1)
-  const query = pageNo > 1 ? { page: String(pageNo) } : {}
+/** 从 URL 读取排序并应用；URL 优先于 localStorage，保证刷新/分享能还原。 */
+function applyInitialReaderQuery() {
+  const rawSort = queryValue(route.query.sort)
+  if (rawSort === 'mtime' || rawSort === 'name' || rawSort === 'size') {
+    readerSort.value = rawSort
+  }
+  const rawDir = queryValue(route.query.dir)
+  if (rawDir === 'asc' || rawDir === 'desc') {
+    readerDir.value = rawDir
+  }
+}
+
+/** 把页码与排序统一写回地址栏；默认值不写，保持 URL 干净。 */
+function writeReaderQuery() {
+  const query: Record<string, string> = {}
+  const pageNo = Math.max(1, Math.trunc(page.value) || 1)
+  if (pageNo > 1) query.page = String(pageNo)
+  if (readerSort.value !== 'mtime') query.sort = readerSort.value
+  if (readerDir.value !== 'desc') query.dir = readerDir.value
   void router.replace({ query })
+}
+
+watch([page, readerSort, readerDir], () => {
+  if (!readerQueryReady.value) return
+  writeReaderQuery()
 })
 
 async function reindexArchive() {
@@ -665,6 +685,8 @@ onMounted(async () => {
   mainEl.value?.scrollTo({ top: 0 })
   try {
     await gallery.ensureConfig()
+    // 排序必须在首次加载前应用，否则会用 localStorage 的旧排序取一页再重排。
+    applyInitialReaderQuery()
     const initialPage = readInitialReaderPage()
     await load(initialPage)
     // URL 指定页码时以页码为准，不再提示“上次看到第 N 张”。
@@ -679,13 +701,7 @@ onMounted(async () => {
       }, 600)
     }
     readerQueryReady.value = true
-    const currentPageNo = Math.max(1, page.value)
-    void router.replace({
-      query:
-        currentPageNo > 1
-          ? { page: String(currentPageNo) }
-          : {}
-    })
+    writeReaderQuery()
   } catch {
     error.value = '无法读取压缩包信息，请确认服务已启动。'
     loading.value = false
