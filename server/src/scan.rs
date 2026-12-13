@@ -286,6 +286,14 @@ pub fn purge_scope_changes(
 }
 
 fn append_scan_warning(status: &mut ScanStatus, message: String) {
+    // 明细逐条保存，最新插到最前，最多保留 200 条，避免超大库扫描时无限增长。
+    if !status.warnings.iter().any(|item| item == &message) {
+        status.warnings.insert(0, message.clone());
+        if status.warnings.len() > 200 {
+            status.warnings.truncate(200);
+        }
+    }
+    // 兼容旧字段：拼接纯文本供旧前端与日志使用。
     if status.warning.is_empty() {
         status.warning = message;
     } else if status.warning.len() < 1200 && !status.warning.contains(&message) {
@@ -531,6 +539,7 @@ fn scan_queue_worker(state: AppState) {
             s.thumb_skipped = false;
             s.thumb_lazy = false;
             s.warning.clear();
+            s.warnings.clear();
             s.current.clear();
             s.message = format!("正在收集文件…（{}）", scope);
             s.started_at = Some(util::now_local_string());

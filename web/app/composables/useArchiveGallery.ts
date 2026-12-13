@@ -170,6 +170,17 @@ export function useArchiveGallery() {
     return load(true)
   }
 
+  /**
+   * 原地取回"当前已加载的全部条目"。与 loadPage 不同：从 offset=0 取，
+   * 不会因 page 停在末页而只剩末尾几条，也不会把多页列表重置成单页。
+   * 用于删除压缩包后返回列表时保住用户原本看到的列表范围。
+   */
+  async function refreshLoaded() {
+    const count = Math.max(items.value.length, pageSize.value)
+    page.value = 1
+    await load(true, count, 0)
+  }
+
   return {
     folder,
     treeMode,
@@ -190,6 +201,7 @@ export function useArchiveGallery() {
     loadPage,
     loadMore,
     reload,
+    refreshLoaded,
     setFolder,
     setTreeMode,
     setSort,

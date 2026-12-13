@@ -41,6 +41,9 @@ const closeButton = ref<HTMLButtonElement | null>(null)
 const collapseButton = ref<HTMLButtonElement | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
 const zoom = ref(1)
+// 双击缩放档位：适应屏幕 → 放大 → 原图 100% → 适应屏幕。
+type ZoomStep = 'fit' | 'zoomed' | 'original' | 'custom'
+const zoomStep = ref<ZoomStep>('fit')
 const panX = ref(0)
 const panY = ref(0)
 const panning = ref(false)
@@ -79,6 +82,13 @@ const ext = computed(() => {
   const name = current.value?.name || ''
   const dot = name.lastIndexOf('.')
   return dot >= 0 ? name.slice(dot + 1).toUpperCase() : 'IMAGE'
+})
+const aspectRatio = computed(() => aspectRatioText(current.value?.width, current.value?.height))
+// 包内图片位置：压缩包完整路径 + 条目名，明确这张图来自哪个包、包内叫什么。
+const entryPath = computed(() => {
+  const name = current.value?.name || ''
+  const base = (props.archivePath || '').replace(/[\\/]+$/, '')
+  return base ? `${base}\\${name}` : name
 })
 const modifiedText = computed(() => {
   const value = Number(current.value?.mtime || 0)
@@ -169,6 +179,7 @@ function fitToScreen() {
   if (!current.value || !naturalWidth.value || !naturalHeight.value) return
   fitScale.value = calculateFitScale()
   zoom.value = fitScale.value
+  zoomStep.value = 'fit'
   panX.value = 0
   panY.value = 0
   panning.value = false
@@ -176,6 +187,7 @@ function fitToScreen() {
 
 function resetView() {
   zoom.value = fitScale.value > 0 ? fitScale.value : 1
+  zoomStep.value = 'fit'
   panX.value = 0
   panY.value = 0
   panning.value = false
@@ -185,9 +197,10 @@ function clampZoom(next: number) {
   return Math.min(4, Math.max(minZoom.value, next))
 }
 
-function setZoom(next: number) {
+function setZoom(next: number, step: ZoomStep = 'custom') {
   if (!current.value) return
   zoom.value = clampZoom(next)
+  zoomStep.value = step
   if (zoom.value <= minZoom.value + 0.001) {
     panX.value = 0
     panY.value = 0
@@ -219,11 +232,23 @@ function onImageError() {
   failed.value = true
 }
 
-function toggleZoom() {
+// 双击三态：适应屏幕 → 放大 → 原图 100% → 适应屏幕。
+function zoomedScale() {
   const fit = fitScale.value || 1
-  if (Math.abs(zoom.value - fit) < 0.01) {
-    setZoom(fit >= 2 ? 4 : Math.min(4, Math.max(1, fit * 2)))
+  return Math.min(4, Math.max(2, fit * 2))
+}
+
+function toggleZoom() {
+  if (!naturalWidth.value || !naturalHeight.value) return
+  panX.value = 0
+  panY.value = 0
+  panning.value = false
+  if (zoomStep.value === 'fit') {
+    setZoom(zoomedScale(), 'zoomed')
+  } else if (zoomStep.value === 'zoomed') {
+    setZoom(1, 'original')
   } else {
+    // 'original' 档或手动缩放的 'custom' 中间态：回到适应屏幕。
     fitToScreen()
   }
 }
@@ -454,7 +479,7 @@ function onKey(event: KeyboardEvent) {
     fitToScreen()
   } else if (event.key === '1') {
     event.preventDefault()
-    setZoom(1)
+    setZoom(1, 'original')
   }
 }
 
@@ -565,7 +590,7 @@ onBeforeUnmount(() => {
             <button type="button" class="lightbox-zoom-btn" title="缩小 (-)" aria-label="缩小" @click="zoomBy(-0.25)">
               <LightboxIcon name="zoom-out" />
             </button>
-            <button type="button" class="lightbox-zoom-value" title="查看 100%" aria-label="查看 100%" @click="setZoom(1)">
+            <button type="button" class="lightbox-zoom-value" title="查看 100%" aria-label="查看 100%" @click="setZoom(1, 'original')">
               {{ zoomPercent }}%
             </button>
             <button type="button" class="lightbox-zoom-btn" title="放大 (+)" aria-label="放大" @click="zoomBy(0.25)">
@@ -725,6 +750,10 @@ onBeforeUnmount(() => {
               <dt>尺寸</dt>
               <dd>{{ current.width && current.height ? `${current.width} × ${current.height}` : '未知' }}</dd>
             </div>
+            <div v-if="aspectRatio">
+              <dt>宽高比</dt>
+              <dd>{{ aspectRatio }}</dd>
+            </div>
             <div>
               <dt>大小</dt>
               <dd>{{ formatBytes(current.size) }}</dd>
@@ -745,13 +774,17 @@ onBeforeUnmount(() => {
               <dt>所在目录</dt>
               <dd :title="archivePath">{{ archivePath }}</dd>
             </div>
+            <div v-if="entryPath">
+              <dt>图片位置</dt>
+              <dd class="lightbox-info-path" :title="entryPath">{{ entryPath }}</dd>
+            </div>
           </dl>
 
           <a :href="downloadUrl" class="archive-viewer-download">
             <UIcon name="i-lucide-download" />
             下载原图
           </a>
-          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击切换缩放，点击空白关闭</p>
+          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击依次切换 适应屏幕 → 放大 → 原图大小，点击空白关闭</p>
         </aside>
       </div>
 

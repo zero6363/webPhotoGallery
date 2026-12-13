@@ -98,6 +98,9 @@ pub struct ScanStatus {
     /// 关闭“扫描预生成缩略图”时，本次扫描只建索引，缩略图在浏览时按需生成。
     pub thumb_lazy: bool,
     pub warning: String,
+    /// 扫描期间的告警/失败明细，逐条保存（最新在前），供前端以列表展示。
+    /// warning 字段仍保留拼接后的纯文本，兼容旧版前端与日志。
+    pub warnings: Vec<String>,
 }
 
 impl Default for ScanStatus {
@@ -146,6 +149,7 @@ impl Default for ScanStatus {
             thumb_skipped: false,
             thumb_lazy: false,
             warning: String::new(),
+            warnings: Vec::new(),
         }
     }
 }

@@ -362,7 +362,12 @@ export function useGallery() {
   }
 
   async function refreshCurrentPage() {
-    await load(true, Math.max(items.value.length, pageSize.value))
+    // 从第一条取回"当前已加载的全部条目"，保持用户看到的列表范围不变。
+    // 不能用 (page-1)*pageSize 作 offset：触底加载后 page 停在末页，会导致
+    // 刷新只剩末尾几项、视口跳走。items 从 0 开始，page/startPage 也须归位，
+    // 否则 data-photo-index 的全局序号会错位。
+    page.value = 1
+    await load(true, Math.max(items.value.length, pageSize.value), 0)
   }
 
   async function setView(next: GalleryView) {

@@ -53,6 +53,10 @@ const suspendAutoLoad = ref(false)
 const listSavingEnabled = ref(false)
 const LIST_POSITION_PREFIX = 'gallery.list.position.'
 const LIST_LAST_VIEW_PREFIX = 'gallery.list.last-view.'
+// 稳定锚点：用图片 id 记录视口顶部卡片，避免删除/插入后序号漂移导致定位错乱。
+// 值为 { id, index } 的 JSON；index 仅用于生成"上次看到第 N 张"的展示文案。
+const LIST_ANCHOR_PREFIX = 'gallery.list.anchor.'
+type ListAnchor = { id: number; index: number }
 let listSaveTimer: ReturnType<typeof setTimeout> | null = null
 let listEnableTimer: ReturnType<typeof setTimeout> | null = null
 const displayItems = computed(() => items.value)
@@ -964,6 +968,31 @@ function readLastViewed() {
   return Number.isInteger(value) && value >= 0 ? value : null
 }
 
+function readAnchor(): ListAnchor | null {
+  if (!import.meta.client) return null
+  const raw = localStorage.getItem(LIST_ANCHOR_PREFIX + listPositionKey.value)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<ListAnchor>
+    if (Number.isInteger(parsed.id) && (parsed.id as number) > 0 && Number.isInteger(parsed.index)) {
+      return { id: parsed.id as number, index: parsed.index as number }
+    }
+  } catch {
+    // 旧数据或损坏数据忽略，回退到序号定位。
+  }
+  return null
+}
+
+function writeAnchor(anchor: ListAnchor | null) {
+  if (!import.meta.client) return
+  const key = LIST_ANCHOR_PREFIX + listPositionKey.value
+  if (!anchor) {
+    localStorage.removeItem(key)
+    return
+  }
+  localStorage.setItem(key, JSON.stringify(anchor))
+}
+
 function saveLastViewed(index: number) {
   if (!import.meta.client || !Number.isInteger(index) || index < 0) return
   if (displayMode.value === 'timeline' || search.value.trim()) return
@@ -976,7 +1005,8 @@ function syncResumePoint() {
     resumeAt.value = null
     return
   }
-  resumeAt.value = readLastViewed() ?? readSavedPosition()
+  // 锚点优先：id 稳定，索引只用于展示文案。序号兜底兼容旧数据。
+  resumeAt.value = readAnchor()?.index ?? readLastViewed() ?? readSavedPosition()
 }
 
 function topVisiblePhotoIndex() {
@@ -1017,6 +1047,26 @@ function updatePageFromScroll() {
   if (currentPage.value !== next) currentPage.value = next
 }
 
+function topVisibleCard(): HTMLElement | null {
+  const container = mainEl.value
+  if (!container) return null
+  const cards = Array.from(
+    container.querySelectorAll<HTMLElement>('.photo-grid .photo-card[data-photo-index]')
+  )
+  if (!cards.length) return null
+  const top = container.getBoundingClientRect().top
+  let best: { card: HTMLElement; distance: number } | null = null
+  for (const card of cards) {
+    const rect = card.getBoundingClientRect()
+    if (rect.bottom <= top + 8) continue
+    const distance = Math.abs(rect.top - top)
+    if (!best || distance < best.distance - 1) {
+      best = { card, distance }
+    }
+  }
+  return best?.card ?? null
+}
+
 function captureListPosition() {
   if (!import.meta.client || !listSavingEnabled.value) return
   if (displayMode.value === 'timeline' || search.value.trim()) return
@@ -1024,6 +1074,12 @@ function captureListPosition() {
   if (index === null) return
   const globalIndex = (startPage.value - 1) * pageSize.value + index
   localStorage.setItem(LIST_POSITION_PREFIX + listPositionKey.value, String(globalIndex))
+  // 同时写稳定锚点：优先用卡片上的 data-photo-id。
+  const card = topVisibleCard()
+  const anchorId = card ? Number(card.dataset.photoId) : NaN
+  if (Number.isInteger(anchorId) && anchorId > 0) {
+    writeAnchor({ id: anchorId, index: globalIndex })
+  }
   updatePageFromScroll()
 }
 
@@ -1176,6 +1232,16 @@ async function revealFolderGlobal(global: number): Promise<boolean> {
 
 async function resumeList() {
   if (resumeAt.value === null) return
+  // 优先按稳定 id 定位：删除/插入后序号会漂移，但图片 id 不变。
+  const anchor = readAnchor()
+  if (anchor) {
+    const found = await revealPhotoCard(anchor.id)
+    if (found) {
+      resumeAt.value = null
+      primeListTracking(800)
+      return
+    }
+  }
   const target = Math.max(
     0,
     Math.min(resumeAt.value, Math.max(total.value - 1, 0))
@@ -1187,14 +1253,15 @@ async function resumeList() {
   }
 }
 
-async function revealPhotoCard(id: number) {
+async function revealPhotoCard(id: number): Promise<boolean> {
   const index = items.value.findIndex((item) => item.id === id)
-  if (index < 0) return
+  if (index < 0) return false
 
   if (displayMode.value !== 'timeline') {
     const global = (startPage.value - 1) * pageSize.value + index
-    if (await revealFolderGlobal(global)) scheduleTimelineActiveUpdate()
-    return
+    const ok = await revealFolderGlobal(global)
+    if (ok) scheduleTimelineActiveUpdate()
+    return ok
   }
 
   const findCard = () =>
@@ -1222,17 +1289,24 @@ async function revealPhotoCard(id: number) {
       suspendAutoLoad.value = false
     }, 600)
   }
-  if (!card) return
+  if (!card) return false
 
   jumpToCard(card, 'center')
   card.classList.add('is-resume-target')
   window.setTimeout(() => card?.classList.remove('is-resume-target'), 1800)
   card.focus({ preventScroll: true })
   scheduleTimelineActiveUpdate()
+  return true
 }
+
+// 删除场景的恢复锚点：由 onDeleted 在刷新前设置（被删项的相邻图片 id）。
+// watch(lightboxOpen) 看到它会跳过通用定位，避免与删除恢复时序竞争。
+let pendingDeleteRestoreId: number | null = null
 
 watch(lightboxOpen, (open, wasOpen) => {
   if (open || !wasOpen) return
+  // 删除导致的关闭由 onDeleted 全权负责恢复视口，这里不要再按旧索引定位。
+  if (pendingDeleteRestoreId !== null) return
   const id = items.value[lightboxIndex.value]?.id
   if (id === undefined) return
   // 等灯箱把焦点还给 opener 之后再滚动，避免又被拉回最初打开的位置。
@@ -1296,8 +1370,44 @@ async function onFavoriteChanged(_item: PhotoItem, value: boolean) {
   }
 }
 
-async function onDeleted() {
-  await gallery.refreshCurrentPage()
+async function onDeleted(deletedId: number) {
+  // 删除前先算出"删掉后仍留在原视口位置"的相邻图片：优先下一张，其次上一张。
+  // 用 id 而非索引作为锚点，刷新后列表前移也不会认错目标。
+  const idx = items.value.findIndex((x) => x.id === deletedId)
+  const anchorId =
+    (idx >= 0 ? items.value[idx + 1]?.id : undefined) ??
+    (idx >= 0 ? items.value[idx - 1]?.id : undefined) ??
+    null
+  pendingDeleteRestoreId = anchorId
+  // 刷新期间冻结位置写入，防止滚动事件把删前的旧位置覆盖回去。
+  listSavingEnabled.value = false
+
+  try {
+    await gallery.refreshCurrentPage()
+    await nextTick()
+
+    if (anchorId !== null) {
+      await revealPhotoCard(anchorId)
+      const newIndex = items.value.findIndex((x) => x.id === anchorId)
+      if (newIndex >= 0) saveLastViewed(newIndex)
+      writeAnchor({ id: anchorId, index: (startPage.value - 1) * pageSize.value + newIndex })
+      showPageNotice('已删除 · 已定位到相邻图片')
+    } else {
+      // 删除的是最后一张：定位到新的末项或展示空列表提示。
+      if (items.value.length) {
+        const last = items.value[items.value.length - 1]
+        await revealPhotoCard(last.id)
+        writeAnchor({ id: last.id, index: (startPage.value - 1) * pageSize.value + items.value.length - 1 })
+      } else {
+        writeAnchor(null)
+      }
+      showPageNotice('已删除')
+    }
+  } finally {
+    // 让定位滚动稳定后再恢复滚动监听写入。
+    pendingDeleteRestoreId = null
+    primeListTracking(800)
+  }
 }
 
 /**

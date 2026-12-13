@@ -61,7 +61,10 @@ export function useFavoriteGallery() {
     })
 
   async function refreshCurrentPage() {
-    await load(true, Math.max(items.value.length, pageSize.value))
+    // 从第一条取回已加载的全部条目，避免末页 offset 导致刷新后只剩末尾几项；
+    // items 从 0 开始，page/startPage 同步归位。
+    page.value = 1
+    await load(true, Math.max(items.value.length, pageSize.value), 0)
   }
 
   async function setSort(next: string) {

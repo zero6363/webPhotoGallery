@@ -47,6 +47,9 @@ const videoSpeed = ref(1)
 const videoSpeedOptions = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
 const videoListLoop = ref(false)
 const zoom = ref(1)
+// 双击缩放的当前档位：适应屏幕 → 放大 → 原图 100% → 适应屏幕。
+type ZoomStep = 'fit' | 'zoomed' | 'original' | 'custom'
+const zoomStep = ref<ZoomStep>('fit')
 const panX = ref(0)
 const panY = ref(0)
 const panning = ref(false)
@@ -80,6 +83,16 @@ const ext = computed(() => {
   const dot = name.lastIndexOf('.')
   return dot >= 0 ? name.slice(dot + 1).toUpperCase() : 'IMAGE'
 })
+
+// 图片完整位置：所在文件夹 + 文件名，方便在详情里直接看到源文件在哪。
+const fullPath = computed(() => {
+  const item = current.value
+  if (!item) return ''
+  const folder = (item.folder || '').replace(/[\\/]+$/, '')
+  return folder ? `${folder}\\${item.name}` : item.name
+})
+// 宽高比：优先常见比例（4:3、16:9…），数据缺失时返回空串（模板里隐藏该行）。
+const aspectRatio = computed(() => aspectRatioText(current.value?.width, current.value?.height))
 const totalCount = computed(() => props.total ?? props.items.length)
 const globalIndex = computed(() => props.start + props.index + 1)
 const hasMultiple = computed(() => totalCount.value > 1)
@@ -203,6 +216,7 @@ function fitToScreen() {
   pendingHundred.value = false
   fitScale.value = calculateFitScale()
   zoom.value = fitScale.value
+  zoomStep.value = 'fit'
   panX.value = 0
   panY.value = 0
   panning.value = false
@@ -211,6 +225,7 @@ function fitToScreen() {
 function resetView() {
   pendingHundred.value = false
   zoom.value = fitScale.value > 0 ? fitScale.value : 1
+  zoomStep.value = 'fit'
   panX.value = 0
   panY.value = 0
   panning.value = false
@@ -226,9 +241,10 @@ function clampZoom(next: number) {
   return Math.min(4, Math.max(minZoom.value, next))
 }
 
-function setZoom(next: number) {
+function setZoom(next: number, step: ZoomStep = 'custom') {
   if (!isImage.value) return
   zoom.value = clampZoom(next)
+  zoomStep.value = step
   if (zoom.value <= minZoom.value + 0.001) {
     panX.value = 0
     panY.value = 0
@@ -238,7 +254,7 @@ function setZoom(next: number) {
 function goToHundred() {
   if (!isImage.value) return
   if (!loaded.value) pendingHundred.value = true
-  setZoom(1)
+  setZoom(1, 'original')
 }
 
 function onImageLoad(event: Event) {
@@ -250,6 +266,7 @@ function onImageLoad(event: Event) {
   if (pendingHundred.value) {
     pendingHundred.value = false
     zoom.value = 1
+    zoomStep.value = 'original'
     panX.value = 0
     panY.value = 0
   } else {
@@ -275,11 +292,26 @@ function onBackdropClick() {
   close()
 }
 
-function toggleZoom() {
+// 双击三态：适应屏幕 → 放大 → 原图 100% → 适应屏幕。
+// 放大档至少 2 倍，保证与“适应”“原图”都能区分；fit 可能 >1（小图放大适应），
+// 此时放大档仍更大，原图档仍是 1，循环顺序不变。
+function zoomedScale() {
   const fit = fitScale.value || 1
-  if (Math.abs(zoom.value - fit) < 0.01) {
-    setZoom(fit >= MAX_FIT_SCALE - 0.01 ? 4 : Math.min(4, Math.max(1, fit * 2)))
+  return Math.min(4, Math.max(2, fit * 2))
+}
+
+function toggleZoom() {
+  if (!isImage.value || !naturalWidth.value || !naturalHeight.value) return
+  // 切档时清掉平移，避免从放大的偏移状态缩回后画面跑偏。
+  panX.value = 0
+  panY.value = 0
+  panning.value = false
+  if (zoomStep.value === 'fit') {
+    setZoom(zoomedScale(), 'zoomed')
+  } else if (zoomStep.value === 'zoomed') {
+    setZoom(1, 'original')
   } else {
+    // 'original' 档，或滚轮/按钮缩放出的 'custom' 中间态：回到适应屏幕。
     fitToScreen()
   }
 }
@@ -608,8 +640,8 @@ function onVideoEnded() {
 
 const keyHintText = computed(() =>
   isMobileSwipe()
-    ? '上下滑动切换 · 双指缩放 · 双击切换缩放'
-    : '滚轮或 ← → 切换 · Ctrl + 滚轮缩放 · 双击切换 100%'
+    ? '上下滑动切换 · 双指缩放 · 双击：适应 → 放大 → 原图'
+    : '滚轮或 ← → 切换 · Ctrl + 滚轮缩放 · 双击：适应 → 放大 → 原图'
 )
 
 function clearKeyHint() {
@@ -1020,6 +1052,10 @@ onBeforeUnmount(() => {
               <dt>尺寸</dt>
               <dd>{{ current.width && current.height ? `${current.width} × ${current.height}` : '未知' }}</dd>
             </div>
+            <div v-if="aspectRatio">
+              <dt>宽高比</dt>
+              <dd>{{ aspectRatio }}</dd>
+            </div>
             <div v-if="showSize">
               <dt>大小</dt>
               <dd>{{ formatBytes(current.size) }}</dd>
@@ -1031,6 +1067,10 @@ onBeforeUnmount(() => {
             <div v-if="showFolder">
               <dt>文件位置</dt>
               <dd class="lightbox-info-path" :title="current.folder">{{ current.folder || '根目录' }}</dd>
+            </div>
+            <div v-if="showFolder && fullPath">
+              <dt>完整路径</dt>
+              <dd class="lightbox-info-path" :title="fullPath">{{ fullPath }}</dd>
             </div>
             <div v-if="showMtime">
               <dt>修改时间</dt>
@@ -1050,7 +1090,7 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-download" />
             下载原图
           </a>
-          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换、双指缩放；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击切换缩放，点击空白关闭</p>
+          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换、双指缩放；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击依次切换 适应屏幕 → 放大 → 原图大小，点击空白关闭</p>
         </aside>
         </div>
 

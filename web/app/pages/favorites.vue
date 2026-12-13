@@ -21,6 +21,17 @@ const bootError = ref('')
 const mainEl = ref<HTMLElement | null>(null)
 const lightboxNavBusy = ref(false)
 const loadedCount = computed(() => items.value.length)
+const deleteNotice = ref('')
+let deleteNoticeTimer: ReturnType<typeof setTimeout> | null = null
+function showDeleteNotice(message: string) {
+  deleteNotice.value = message
+  if (deleteNoticeTimer) clearTimeout(deleteNoticeTimer)
+  deleteNoticeTimer = setTimeout(() => {
+    deleteNotice.value = ''
+  }, 2600)
+}
+// 删除场景的恢复锚点（相邻图片 id）；watch(lightboxOpen) 看到它会跳过通用定位。
+let pendingDeleteRestoreId: number | null = null
 
 useLoadMoreOnScroll({
   container: mainEl,
@@ -65,20 +76,26 @@ function openAt(index: number) {
   lightboxOpen.value = true
 }
 
+function revealFavoriteCard(id: number) {
+  const card = mainEl.value?.querySelector<HTMLElement>(
+    `.photo-grid .photo-card[data-photo-id="${id}"]`
+  )
+  if (!card) return false
+  card.scrollIntoView({ block: 'center' })
+  card.classList.add('is-resume-target')
+  window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
+  card.focus({ preventScroll: true })
+  return true
+}
+
 watch(lightboxOpen, (open, wasOpen) => {
   if (open || !wasOpen) return
+  // 删除导致的关闭由 onDeleted 负责恢复，避免按旧索引定位到错误卡片。
+  if (pendingDeleteRestoreId !== null) return
   const id = items.value[lightboxIndex.value]?.id
   if (id === undefined) return
-  window.setTimeout(() => {
-    const card = mainEl.value?.querySelector<HTMLElement>(
-      `.photo-grid .photo-card[data-photo-id="${id}"]`
-    )
-    if (!card) return
-    card.scrollIntoView({ block: 'center' })
-    card.classList.add('is-resume-target')
-    window.setTimeout(() => card.classList.remove('is-resume-target'), 1800)
-    card.focus({ preventScroll: true })
-  }, 120)
+  // 等灯箱把焦点还给 opener 之后再滚动，避免又被拉回最初打开的位置。
+  window.setTimeout(() => revealFavoriteCard(id), 120)
 })
 
 async function navigateLightbox(delta: number) {
@@ -122,8 +139,28 @@ async function navigateLightbox(delta: number) {
   lightboxIndex.value = Math.max(0, Math.min(next, items.value.length - 1))
 }
 
-async function onDeleted() {
-  await gallery.refreshCurrentPage()
+async function onDeleted(deletedId: number) {
+  const idx = items.value.findIndex((x) => x.id === deletedId)
+  const anchorId =
+    (idx >= 0 ? items.value[idx + 1]?.id : undefined) ??
+    (idx >= 0 ? items.value[idx - 1]?.id : undefined) ??
+    null
+  pendingDeleteRestoreId = anchorId
+  try {
+    await gallery.refreshCurrentPage()
+    await nextTick()
+    if (anchorId !== null) {
+      revealFavoriteCard(anchorId)
+      showDeleteNotice('已取消收藏 · 已定位到相邻图片')
+    } else if (items.value.length) {
+      revealFavoriteCard(items.value[items.value.length - 1].id)
+      showDeleteNotice('已取消收藏')
+    } else {
+      showDeleteNotice('已取消收藏')
+    }
+  } finally {
+    pendingDeleteRestoreId = null
+  }
 }
 
 function onFavoriteChanged(item: PhotoItem, value: boolean) {
@@ -204,6 +241,7 @@ onBeforeUnmount(() => {
         @jump="gallery.loadPage"
         @load-more="gallery.loadMore()"
       />
+      <span v-if="deleteNotice" class="gallery-page-notice" role="status">{{ deleteNotice }}</span>
     </div>
 
     <div v-if="bootError" class="notice-error">

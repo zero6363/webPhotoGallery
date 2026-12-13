@@ -61,16 +61,20 @@ export function usePagedList<T>(options: PagedListOptions<T>) {
   })
   let seq = 0
 
-  async function load(reset = true, limitOverride?: number) {
+  async function load(reset = true, limitOverride?: number, offsetOverride?: number) {
     const my = ++seq
     if (!reset && (!hasMore.value || loading.value)) return
     loading.value = true
     try {
       await options.beforeLoad?.()
       const limit = limitOverride ?? options.pageSize.value
-      const offset = reset
-        ? (page.value - 1) * options.pageSize.value
-        : page.value * options.pageSize.value
+      // reset 时默认从当前页起点取；offsetOverride 用于"原地刷新已加载的全部条目"
+      // （如删除后取回 items.length 项），避免 page 停在末页时只刷新到末尾几项。
+      const offset = offsetOverride !== undefined
+        ? offsetOverride
+        : reset
+          ? (page.value - 1) * options.pageSize.value
+          : page.value * options.pageSize.value
       const cursor = reset ? undefined : options.cursor?.(items.value)
       const data = await options.request({ page: page.value, offset, limit, reset, cursor })
       // 请求期间又发起了新请求，丢弃这次结果，避免旧数据覆盖新页码。

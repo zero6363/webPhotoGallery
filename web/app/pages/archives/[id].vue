@@ -664,7 +664,10 @@ onBeforeUnmount(() => {
     @pointerdown.passive="releaseAutoLoad"
   >
     <div class="detail-crumb">
-      <NuxtLink to="/archives"><UIcon name="i-lucide-arrow-left" /> 压缩包图库</NuxtLink>
+      <NuxtLink to="/archives">
+        <span class="detail-crumb-back-icon"><UIcon name="i-lucide-arrow-left" /></span>
+        <span>压缩包图库</span>
+      </NuxtLink>
       <div v-if="archive" class="detail-crumb-actions">
         <button
           type="button"
@@ -676,15 +679,6 @@ onBeforeUnmount(() => {
           移动压缩包
         </button>
         <button
-          type="button"
-          class="archive-delete-btn"
-          :disabled="deletingArchive"
-          @click="confirmDeleteArchive = true"
-        >
-          <UIcon name="i-lucide-trash-2" />
-          删除压缩包
-        </button>
-        <button
           v-if="cacheReady"
           type="button"
           class="archive-delete-btn is-cache"
@@ -693,6 +687,15 @@ onBeforeUnmount(() => {
         >
           <UIcon :name="droppingCache ? 'i-lucide-loader-circle' : 'i-lucide-trash-2'" :class="{ 'animate-spin': droppingCache }" />
           删除缓存
+        </button>
+        <button
+          type="button"
+          class="archive-delete-btn is-danger"
+          :disabled="deletingArchive"
+          @click="confirmDeleteArchive = true"
+        >
+          <UIcon name="i-lucide-trash-2" />
+          删除压缩包
         </button>
       </div>
       <details v-if="archive" ref="detailMenu" class="detail-more">

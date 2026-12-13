@@ -15,6 +15,15 @@ const mainEl = ref<HTMLElement | null>(null)
 const isPreviewable = (archive: ArchiveItem) => archive.indexed && (archive.image_count || 0) > 0
 const { generation, openModal } = useScan()
 const bootError = ref('')
+const archiveNotice = ref('')
+let archiveNoticeTimer: ReturnType<typeof setTimeout> | null = null
+function showArchiveNotice(message: string) {
+  archiveNotice.value = message
+  if (archiveNoticeTimer) clearTimeout(archiveNoticeTimer)
+  archiveNoticeTimer = setTimeout(() => {
+    archiveNotice.value = ''
+  }, 2600)
+}
 const coverFailed = ref<Record<number, boolean>>({})
 const coverRatios = ref<Record<number, number>>({})
 const coverLoaded = ref<Record<number, boolean>>({})
@@ -175,10 +184,23 @@ interface ArchiveReturnState {
   page: number
   scrollTop: number
   savedAt: number
+  // 相邻压缩包 id：打开时记录，若打开后被删除，返回时用相邻项定位。
+  // nextId 优先（占据被删项原来的位置），prevId 兜底。
+  nextId?: number | null
+  prevId?: number | null
+  // 打开时已加载的条目数，返回时按此数量原地取回，避免单页刷新把列表清空。
+  loaded?: number
 }
 
 function rememberArchiveOpen(archive: ArchiveItem | null) {
   if (!import.meta.client || !archive) return
+  // 从当前可见列表算出相邻项（featured 也在同一序列里）。
+  const seq: number[] = []
+  if (featuredArchive.value) seq.push(featuredArchive.value.id)
+  for (const a of gridItems.value) seq.push(a.id)
+  const idx = seq.indexOf(archive.id)
+  const nextId = idx >= 0 && idx < seq.length - 1 ? seq[idx + 1] : null
+  const prevId = idx > 0 ? seq[idx - 1] : null
   try {
     sessionStorage.setItem(
       ARCHIVE_RETURN_KEY,
@@ -186,7 +208,10 @@ function rememberArchiveOpen(archive: ArchiveItem | null) {
         id: archive.id,
         page: page.value,
         scrollTop: mainEl.value?.scrollTop ?? 0,
-        savedAt: Date.now()
+        savedAt: Date.now(),
+        nextId,
+        prevId,
+        loaded: gridItems.value.length
       } satisfies ArchiveReturnState)
     )
   } catch {
@@ -214,7 +239,10 @@ function takeArchiveReturn(): ArchiveReturnState | null {
       id: saved.id,
       page: saved.page,
       scrollTop: saved.scrollTop,
-      savedAt: saved.savedAt
+      savedAt: saved.savedAt,
+      nextId: typeof saved.nextId === 'number' ? saved.nextId : null,
+      prevId: typeof saved.prevId === 'number' ? saved.prevId : null,
+      loaded: typeof saved.loaded === 'number' && saved.loaded > 0 ? saved.loaded : undefined
     }
   } catch {
     return null
@@ -227,13 +255,30 @@ async function restoreArchiveFocus() {
   const saved = takeArchiveReturn()
   if (!saved) return
 
-  await loadPage(Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value))
+  // 原地取回打开时已加载的全部条目：loadPage(saved.page) 会把多页列表重置成
+  // 单页，删除后总数变化还会导致列表几乎为空。refreshLoaded 从 offset=0 取回。
+  if (saved.loaded) {
+    await archives.refreshLoaded()
+  } else {
+    await loadPage(Math.min(Math.max(Math.trunc(saved.page), 1), pageCount.value))
+  }
   await nextTick()
+
+  // 目标 id 可能已被删除：按 nextId → prevId → 绝对 scrollTop 兜底定位。
+  const candidates = [saved.id, saved.nextId, saved.prevId].filter(
+    (id): id is number => typeof id === 'number' && id > 0
+  )
   let target: HTMLElement | null = null
+  let hitDeleted = false
   for (let attempt = 0; attempt < 20 && !target; attempt += 1) {
-    target = container.querySelector<HTMLElement>(
-      `[data-archive-id="${saved.id}"]`
-    )
+    for (const id of candidates) {
+      const el = container.querySelector<HTMLElement>(`[data-archive-id="${id}"]`)
+      if (el) {
+        target = el
+        hitDeleted = id !== saved.id
+        break
+      }
+    }
     if (!target) {
       await new Promise<void>((resolve) => setTimeout(resolve, 40))
     }
@@ -249,6 +294,11 @@ async function restoreArchiveFocus() {
     0,
     container.scrollTop + targetRect.top - containerRect.top - 12
   )
+  if (hitDeleted) {
+    target.classList.add('is-resume-target')
+    window.setTimeout(() => target?.classList.remove('is-resume-target'), 1800)
+    showArchiveNotice('压缩包已删除 · 已定位到相邻项')
+  }
 }
 
 function changeSort(next: string) {
@@ -276,8 +326,14 @@ watch(generation, () => {
 onMounted(async () => {
   mainEl.value = document.querySelector('.main-panel') as HTMLElement | null
   try {
-    await archives.load()
-    await restoreArchiveFocus()
+    // 有待恢复的打开状态时，直接交给 restoreArchiveFocus 一次性取回正确列表，
+    // 避免先用旧 page 加载、再被覆盖造成请求浪费与列表闪烁。
+    const hasReturn = import.meta.client && Boolean(sessionStorage.getItem(ARCHIVE_RETURN_KEY))
+    if (hasReturn) {
+      await restoreArchiveFocus()
+    } else {
+      await archives.load()
+    }
   } catch {
     bootError.value = '无法读取压缩包索引，请确认服务已启动并完成扫描。'
   }
@@ -341,6 +397,7 @@ onBeforeUnmount(() => {
         @jump="loadPage"
         @load-more="loadMore()"
       />
+      <span v-if="archiveNotice" class="gallery-page-notice" role="status">{{ archiveNotice }}</span>
     </div>
 
     <div v-if="folder" class="folder-chip-row">

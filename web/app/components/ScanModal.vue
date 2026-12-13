@@ -74,6 +74,18 @@ const phaseText = computed(() => {
 })
 
 const scopeText = computed(() => status.value.scope || '整个图库')
+
+// 失败明细：后端 warnings 已是最新在前；旧版后端只给拼接的 warning 字符串，
+// 这里做兼容，把它当成单条展示。
+const warningList = computed<string[]>(() => {
+  const list = status.value.warnings
+  if (Array.isArray(list) && list.length) return list
+  return status.value.warning ? [status.value.warning] : []
+})
+const showAllWarnings = ref(false)
+const visibleWarnings = computed(() =>
+  showAllWarnings.value ? warningList.value : warningList.value.slice(0, 3)
+)
 </script>
 
 <template>
@@ -146,10 +158,31 @@ const scopeText = computed(() => status.value.scope || '整个图库')
           <UIcon name="i-lucide-triangle-alert" />
           <span>检测到视频，但当前没有可用的 ffmpeg。视频封面会在扫描时生成失败，请到设置 → 视频与 ffmpeg 配置 ffmpeg 路径。</span>
         </p>
-        <p v-if="status.warning" class="scan-warning">
-          <UIcon name="i-lucide-info" />
-          <span>{{ status.warning }}</span>
-        </p>
+        <details v-if="warningList.length" class="scan-warning-list" open>
+          <summary class="scan-warning-summary">
+            <span class="scan-warning-head-icon"><UIcon name="i-lucide-triangle-alert" /></span>
+            <span class="scan-warning-title">失败明细</span>
+            <span class="scan-warning-count">{{ warningList.length }}</span>
+            <UIcon name="i-lucide-chevron-down" class="scan-warning-chevron" />
+          </summary>
+          <div class="scan-warning-body">
+            <ul class="scan-warning-items">
+              <li v-for="(item, i) in visibleWarnings" :key="i" class="scan-warning-item">
+                <span class="scan-warning-index">{{ String(i + 1).padStart(2, '0') }}</span>
+                <span class="scan-warning-text">{{ item }}</span>
+              </li>
+            </ul>
+            <button
+              v-if="warningList.length > 3"
+              type="button"
+              class="scan-warning-toggle"
+              @click="showAllWarnings = !showAllWarnings"
+            >
+              {{ showAllWarnings ? '收起' : `查看全部 ${warningList.length} 条` }}
+              <UIcon :name="showAllWarnings ? 'i-lucide-chevron-up' : 'i-lucide-chevron-down'" />
+            </button>
+          </div>
+        </details>
 
         <div v-if="pendingCount > 0 && status.queue.length" class="scan-queue">
           <span class="scan-queue-label">等待队列</span>

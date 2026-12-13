@@ -201,6 +201,23 @@ export function formatDuration(seconds: number | null | undefined) {
   return `${m}:${String(sec).padStart(2, '0')}`
 }
 
+/** 图片宽高比：优先匹配常见比例（4:3、3:2、16:9…），否则用化简比。 */
+export function aspectRatioText(width: number | null | undefined, height: number | null | undefined) {
+  const w = Number(width || 0)
+  const h = Number(height || 0)
+  if (w <= 0 || h <= 0) return ''
+  const common: Array<[number, number]> = [
+    [1, 1], [4, 3], [3, 2], [16, 9], [16, 10], [5, 4], [3, 4], [2, 3], [9, 16], [10, 16], [4, 5]
+  ]
+  const ratio = w / h
+  for (const [cw, ch] of common) {
+    if (Math.abs(ratio - cw / ch) / (cw / ch) < 0.02) return `${cw}:${ch}`
+  }
+  const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a)
+  const g = gcd(Math.round(w), Math.round(h))
+  return `${Math.round(w) / g}:${Math.round(h) / g}`
+}
+
 export function fileName(path: string | null | undefined) {
   if (!path) return ''
   const parts = path.split(/[\\/]/)
