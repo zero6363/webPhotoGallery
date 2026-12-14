@@ -40,8 +40,9 @@ const rootRef = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const collapseButton = ref<HTMLButtonElement | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
+const mediaRef = ref<HTMLElement | null>(null)
 const zoom = ref(1)
-// 双击缩放档位：适应屏幕 → 放大 → 原图 100% → 适应屏幕。
+// 双击缩放档位：适应屏幕 → 中间档 → 原图 100% → 适应屏幕。
 type ZoomStep = 'fit' | 'zoomed' | 'original' | 'custom'
 const zoomStep = ref<ZoomStep>('fit')
 const panX = ref(0)
@@ -57,6 +58,17 @@ let wheelLockedUntil = 0
 let touchStart: { x: number; y: number } | null = null
 let pinchStart: { distance: number; zoom: number } | null = null
 let panStart = { x: 0, y: 0, panX: 0, panY: 0 }
+let panPending = false
+let panMoved = false
+let panPointerId = -1
+let suppressClickUntil = 0
+let lastTapAt = 0
+let lastTapPos = { x: 0, y: 0 }
+let lastTouchToggleAt = 0
+let touchOnImage = false
+const BLANK_CLICK_MS = 350
+let blankClickTimer: ReturnType<typeof setTimeout> | null = null
+let suppressBlankClickUntil = 0
 
 const current = computed(() => props.entries[props.index] || null)
 const displayName = computed(() => fileName(current.value?.name || ''))
@@ -142,6 +154,7 @@ const slideshowNoAnimation = computed(
 )
 
 function close() {
+  cancelBlankClose()
   stopSlideshow()
   emit('update:open', false)
 }
@@ -177,6 +190,7 @@ function calculateFitScale() {
 
 function fitToScreen() {
   if (!current.value || !naturalWidth.value || !naturalHeight.value) return
+  cancelBlankClose()
   fitScale.value = calculateFitScale()
   zoom.value = fitScale.value
   zoomStep.value = 'fit'
@@ -186,6 +200,7 @@ function fitToScreen() {
 }
 
 function resetView() {
+  cancelBlankClose()
   zoom.value = fitScale.value > 0 ? fitScale.value : 1
   zoomStep.value = 'fit'
   panX.value = 0
@@ -232,13 +247,17 @@ function onImageError() {
   failed.value = true
 }
 
-// 双击三态：适应屏幕 → 放大 → 原图 100% → 适应屏幕。
+// 双击三态：适应屏幕 → 中间档 → 原图 100% → 适应屏幕。
+// 常规大图（适应屏幕小于 100%）的中间档取适应屏幕与 100% 的中点，避免一下跳到 200%；
+// 小图 fit 可能 >=1，没有“中点”可放大，仍沿用原来的 2~4 倍档。
 function zoomedScale() {
   const fit = fitScale.value || 1
+  if (fit < 1) return Math.min(4, Math.max(minZoom.value, (fit + 1) / 2))
   return Math.min(4, Math.max(2, fit * 2))
 }
 
 function toggleZoom() {
+  cancelBlankClose()
   if (!naturalWidth.value || !naturalHeight.value) return
   panX.value = 0
   panY.value = 0
@@ -253,6 +272,16 @@ function toggleZoom() {
   }
 }
 
+function onDoubleClick(event: MouseEvent) {
+  const target = event.target as HTMLElement | null
+  // 空白区双击由 click 计数统一处理，这里只处理图片本身。
+  if (!target?.closest('.archive-viewer-img')) return
+  cancelBlankClose()
+  // 触摸端已经自行识别双击；浏览器合成的 dblclick 不要再切一档。
+  if (Date.now() - lastTouchToggleAt < 400) return
+  toggleZoom()
+}
+
 function panLimit() {
   const stage = measureStage()
   if (!stage) return { x: 0, y: 0 }
@@ -264,39 +293,98 @@ function panLimit() {
 
 function startPan(event: PointerEvent) {
   if (!current.value || !canPan.value) return
-  event.preventDefault()
-  panning.value = true
+  const target = event.target as HTMLElement | null
+  if (!target?.closest('.archive-viewer-img')) return
+  // pointerdown 不立即 preventDefault / 捕获指针：轻微抖动不应进入拖拽，
+  // 否则 pointerup 会被重定向到 media，触发“点空白关闭”。移动超过阈值才真正平移。
+  panPending = true
+  panMoved = false
+  panPointerId = event.pointerId
   panStart = {
     x: event.clientX,
     y: event.clientY,
     panX: panX.value,
     panY: panY.value
   }
-  ;(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId)
 }
 
 function movePan(event: PointerEvent) {
-  if (!panning.value) return
+  if (!panPending || event.pointerId !== panPointerId) return
+  // 双指捏合期间不要同时平移，避免缩放和位移互相抢手势。
+  if (pinchStart) return
+  const dx = event.clientX - panStart.x
+  const dy = event.clientY - panStart.y
+  if (!panning.value && Math.hypot(dx, dy) < 6) return
+  if (!panning.value) {
+    event.preventDefault()
+    ;(event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId)
+    panning.value = true
+    panMoved = true
+  }
   const limit = panLimit()
-  panX.value = Math.max(-limit.x, Math.min(limit.x, panStart.panX + event.clientX - panStart.x))
-  panY.value = Math.max(-limit.y, Math.min(limit.y, panStart.panY + event.clientY - panStart.y))
+  panX.value = Math.max(-limit.x, Math.min(limit.x, panStart.panX + dx))
+  panY.value = Math.max(-limit.y, Math.min(limit.y, panStart.panY + dy))
 }
 
 function endPan(event: PointerEvent) {
-  if (!panning.value) return
-  panning.value = false
-  ;(event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId)
+  if (!panPending || event.pointerId !== panPointerId) return
+  panPending = false
+  if (panning.value) {
+    panning.value = false
+    ;(event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId)
+  }
+  if (panMoved) {
+    // 拖拽结束浏览器仍会补一个 click，且目标已被捕获重定向到 media，
+    // 必须吃掉，避免平移松手就关闭灯箱。
+    suppressClickUntil = Date.now() + 80
+  }
+  panMoved = false
+  panPointerId = -1
+}
+
+function cancelBlankClose() {
+  if (blankClickTimer) {
+    clearTimeout(blankClickTimer)
+    blankClickTimer = null
+  }
+}
+
+function onMediaClick(event: MouseEvent) {
+  if (Date.now() < suppressClickUntil) {
+    suppressClickUntil = 0
+    return
+  }
+  if (event.target === mediaRef.value) onBlankClick()
+  else cancelBlankClose()
 }
 
 function onBlankClick() {
-  if (infoOpen.value) {
-    infoOpen.value = false
+  if (Date.now() < suppressBlankClickUntil) {
+    suppressBlankClickUntil = 0
     return
   }
-  close()
+  if (infoOpen.value) {
+    infoOpen.value = false
+    if (blankClickTimer) clearTimeout(blankClickTimer)
+    blankClickTimer = setTimeout(() => {
+      blankClickTimer = null
+    }, BLANK_CLICK_MS)
+    return
+  }
+  // 空白区也支持双击三档缩放：第一击先挂起关闭，第二击在 350ms 内到达则改为切档。
+  if (blankClickTimer) {
+    cancelBlankClose()
+    toggleZoom()
+    return
+  }
+  blankClickTimer = setTimeout(() => {
+    blankClickTimer = null
+    close()
+  }, BLANK_CLICK_MS)
 }
 
 function go(delta: number) {
+  cancelBlankClose()
   const next = props.index + delta
   if (next < 0 || next >= props.entries.length) {
     emit('navigate', delta)
@@ -353,6 +441,7 @@ function onWheel(event: WheelEvent) {
   if (!current.value) return
   const target = event.target as HTMLElement | null
   if (infoOpen.value && target?.closest('.archive-viewer-info')) return
+  cancelBlankClose()
   event.preventDefault()
   if (event.ctrlKey || event.metaKey) {
     zoomBy(event.deltaY < 0 ? 0.25 : -0.25)
@@ -380,6 +469,8 @@ function touchDistance(touches: TouchList) {
 
 function onTouchStart(event: TouchEvent) {
   if (!isMobileSwipe()) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, a, video, input, textarea, select')) return
   if (event.touches.length >= 2) {
     event.preventDefault()
     pinchStart = {
@@ -387,19 +478,33 @@ function onTouchStart(event: TouchEvent) {
       zoom: zoom.value
     }
     touchStart = null
+    touchOnImage = false
+    lastTapAt = 0
     return
   }
   if (event.touches.length !== 1) return
   const touch = event.touches[0]
+  suppressBlankClickUntil = 0
   touchStart = { x: touch.clientX, y: touch.clientY }
+  touchOnImage = !!target?.closest('.archive-viewer-img')
 }
 
 function onTouchMove(event: TouchEvent) {
-  if (!pinchStart || event.touches.length < 2) return
-  event.preventDefault()
-  const distance = touchDistance(event.touches)
-  if (!distance || !pinchStart.distance) return
-  setZoom(pinchStart.zoom * (distance / pinchStart.distance))
+  if (pinchStart) {
+    if (event.touches.length < 2) return
+    event.preventDefault()
+    const distance = touchDistance(event.touches)
+    if (!distance || !pinchStart.distance) return
+    setZoom(pinchStart.zoom * (distance / pinchStart.distance))
+    return
+  }
+  const start = touchStart
+  const touch = event.touches[0]
+  if (!start || !touch) return
+  if (Math.hypot(touch.clientX - start.x, touch.clientY - start.y) > 10) {
+    suppressBlankClickUntil = Date.now() + 450
+    cancelBlankClose()
+  }
 }
 
 function onTouchEnd(event: TouchEvent) {
@@ -408,19 +513,48 @@ function onTouchEnd(event: TouchEvent) {
     return
   }
   const start = touchStart
+  const onImage = touchOnImage
   touchStart = null
-  if (!start || canPan.value) return
+  touchOnImage = false
+  if (!start) return
   const touch = event.changedTouches[0]
   if (!touch) return
   const dx = touch.clientX - start.x
   const dy = touch.clientY - start.y
+  const moved = Math.hypot(dx, dy)
+  const now = Date.now()
+  // 空白区的双击由 click 计数处理，触摸这里只负责图片区域的双击。
+  if (moved < 10) {
+    if (onImage && now - lastTapAt < 300 && Math.hypot(touch.clientX - lastTapPos.x, touch.clientY - lastTapPos.y) < 24) {
+      event.preventDefault()
+      lastTapAt = 0
+      lastTouchToggleAt = now
+      toggleZoom()
+      return
+    }
+    if (onImage) {
+      lastTapAt = now
+      lastTapPos = { x: touch.clientX, y: touch.clientY }
+    }
+    return
+  }
+  // 空白区拖动超过 10px 就不再按“单击空白”处理，避免滑动结束误关灯箱。
+  if (!onImage) {
+    suppressBlankClickUntil = now + 450
+    cancelBlankClose()
+  }
+  // 从图片上开始的滑动，在需要平移时不切图；从空白开始的滑动始终按切图处理。
+  if (onImage && canPan.value) return
   if (Math.abs(dy) < 56 || Math.abs(dy) < Math.abs(dx) * 1.2) return
+  suppressBlankClickUntil = now + 450
   go(dy < 0 ? 1 : -1)
 }
 
 function onTouchCancel() {
   touchStart = null
+  touchOnImage = false
   pinchStart = null
+  lastTapAt = 0
 }
 
 async function toggleFavorite() {
@@ -457,7 +591,7 @@ function onKey(event: KeyboardEvent) {
       infoOpen.value = false
       return
     }
-    if (zoom.value > Math.max(1, fitScale.value) + 0.005) {
+    if (zoomStep.value !== 'fit' || panX.value !== 0 || panY.value !== 0) {
       resetView()
       return
     }
@@ -486,6 +620,7 @@ function onKey(event: KeyboardEvent) {
 watch(
   [() => props.index, () => props.entries],
   () => {
+    cancelBlankClose()
     loaded.value = false
     failed.value = false
     thumbFallback.value = false
@@ -507,6 +642,7 @@ watch(
   async (value) => {
     if (!import.meta.client) return
     document.body.style.overflow = value ? 'hidden' : ''
+    cancelBlankClose()
     if (value) {
       loaded.value = false
       failed.value = false
@@ -671,7 +807,11 @@ onBeforeUnmount(() => {
       </header>
 
       <div class="archive-viewer-body" @wheel="onWheel" @click.self="onBlankClick">
-        <div ref="stageRef" class="lightbox-stage archive-viewer-stage" @click.self="onBlankClick">
+        <div ref="stageRef" class="lightbox-stage archive-viewer-stage" @click.self="onBlankClick"
+          @touchstart="onTouchStart"
+          @touchmove="onTouchMove"
+          @touchend="onTouchEnd"
+          @touchcancel="onTouchCancel">
           <button
             type="button"
             class="lightbox-nav is-prev"
@@ -684,18 +824,15 @@ onBeforeUnmount(() => {
           </button>
 
           <div
+            ref="mediaRef"
             class="archive-viewer-media"
             :class="{ 'is-panning': panning, 'has-error': failed }"
-            @click.self="onBlankClick"
-            @dblclick.stop="toggleZoom"
+            @click="onMediaClick"
+            @dblclick.stop="onDoubleClick"
             @pointerdown="startPan"
             @pointermove="movePan"
             @pointerup="endPan"
             @pointercancel="endPan"
-            @touchstart="onTouchStart"
-            @touchmove="onTouchMove"
-            @touchend="onTouchEnd"
-            @touchcancel="onTouchCancel"
           >
             <div v-if="!loaded && !failed" class="lightbox-spinner">
               <UIcon name="i-lucide-loader-circle" class="animate-spin" />
@@ -708,6 +845,7 @@ onBeforeUnmount(() => {
               class="archive-viewer-img"
               :class="{ 'is-loaded': loaded, 'is-zoomed': zoom > minZoom + 0.005 }"
               :style="imageStyle"
+              draggable="false"
               @load="onImageLoad"
               @error="onImageError"
             />
@@ -784,7 +922,7 @@ onBeforeUnmount(() => {
             <UIcon name="i-lucide-download" />
             下载原图
           </a>
-          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击依次切换 适应屏幕 → 放大 → 原图大小，点击空白关闭</p>
+          <p class="archive-viewer-hint">滚轮或 ← / → 切换图片，手机上下滑动切换（含空白区）、双指缩放；Ctrl + 滚轮或 + / - 缩放，0 适应屏幕，1 查看 100%，双击图片或空白依次切换 适应屏幕 → 中间档 → 原图 100%，单击空白关闭</p>
         </aside>
       </div>
 

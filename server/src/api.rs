@@ -271,7 +271,6 @@ struct SettingsView {
     thumb_quality: u8,
     detail_show_original: bool,
     scan_threads: u32,
-    scan_prewarm_thumbs: bool,
     thumb_cache_dir: String,
     zip_cache_dir: String,
     trash_dir: String,
@@ -321,7 +320,6 @@ struct SettingsUpdate {
     thumb_quality: Option<u8>,
     detail_show_original: Option<bool>,
     scan_threads: Option<u32>,
-    scan_prewarm_thumbs: Option<bool>,
     thumb_cache_dir: Option<String>,
     zip_cache_dir: Option<String>,
     trash_dir: Option<String>,
@@ -3688,7 +3686,6 @@ fn settings_view(state: &AppState) -> SettingsView {
         thumb_quality: cfg.thumb_quality,
         detail_show_original: cfg.detail_show_original,
         scan_threads: cfg.scan_threads,
-        scan_prewarm_thumbs: cfg.scan_prewarm_thumbs,
         thumb_cache_dir,
         zip_cache_dir,
         trash_dir: cfg.trash_dir,
@@ -4007,9 +4004,6 @@ async fn put_settings(
     }
     if let Some(v) = payload.scan_threads {
         cfg.scan_threads = v.clamp(1, 16);
-    }
-    if let Some(v) = payload.scan_prewarm_thumbs {
-        cfg.scan_prewarm_thumbs = v;
     }
     if let Some(v) = payload.thumb_cache_dir {
         cfg.thumb_cache_dir = v.trim().to_string();

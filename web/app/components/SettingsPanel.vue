@@ -67,7 +67,6 @@ interface Settings {
   thumb_quality: number
   detail_show_original: boolean
   scan_threads: number
-  scan_prewarm_thumbs: boolean
   thumb_cache_dir: string
   zip_cache_dir: string
   trash_dir: string
@@ -165,23 +164,41 @@ const scanActive = computed(
 const scanCancelling = computed(() => scan.status.value.phase === 'cancelling')
 const scanPercent = computed(() => {
   const current = scan.status.value
+  if (current.phase === 'queued') return 0
   if (!current.total) {
     if (current.phase === 'done') return 100
     return current.running || current.phase === 'cancelling' ? 4 : 0
   }
   return Math.min(100, Math.round((current.done / current.total) * 100))
 })
+const scanPercentText = computed(() => {
+  const current = scan.status.value
+  if (current.phase === 'cancelled' && !current.running) return `上一轮 ${scanPercent.value}%`
+  return `${scanPercent.value}%`
+})
+const scanMessageText = computed(() => {
+  const current = scan.status.value
+  if (!current.running && (current.phase === 'queued' || current.queued > 0)) {
+    return '新一轮已排队；轮到时从 0 计算本轮进度。'
+  }
+  if (current.phase === 'cancelled') {
+    return '上一轮结果已保留；未处理文件与失效清理没有执行。'
+  }
+  return current.message || '开始扫描后，这里会显示当前阶段、处理数量和终止入口。'
+})
 const scanPhaseLabel = computed(() => {
   const current = scan.status.value
   if (current.phase === 'cancelling') return '正在终止扫描'
-  if (current.phase === 'cancelled') return '扫描已终止'
   if (current.running) {
     if (current.phase === 'collect') return '正在收集文件'
     if (current.phase === 'process') return '正在建立索引与缩略图'
     if (current.phase === 'cleanup') return '正在清理失效索引'
     return '正在扫描'
   }
-  if (current.phase === 'queued' || current.queued > 0) return '扫描排队中'
+  if (current.phase === 'queued' || current.queued > 0) {
+    return current.cancelled ? '新一轮已排队' : '扫描排队中'
+  }
+  if (current.phase === 'cancelled') return '上一轮扫描已终止'
   if (current.phase === 'done') return '上次扫描完成'
   if (current.phase === 'error') return '扫描失败'
   return '当前没有扫描任务'
@@ -835,7 +852,6 @@ const form = reactive({
   thumb_quality: 85,
   detail_show_original: true,
   scan_threads: 1,
-  scan_prewarm_thumbs: true,
   thumb_cache_dir: 'cache/thumbs',
   zip_cache_dir: 'cache/archives',
   trash_dir: 'trash',
@@ -913,7 +929,6 @@ async function load() {
       thumb_quality: data.thumb_quality,
       detail_show_original: data.detail_show_original !== false,
       scan_threads: Math.min(16, Math.max(1, Number(data.scan_threads) || 1)),
-      scan_prewarm_thumbs: data.scan_prewarm_thumbs === true,
       thumb_cache_dir: data.thumb_cache_dir,
       zip_cache_dir: data.zip_cache_dir,
       trash_dir: data.trash_dir,
@@ -1267,7 +1282,6 @@ async function save(): Promise<boolean> {
     thumb_quality: Number(form.thumb_quality),
     detail_show_original: form.detail_show_original,
     scan_threads: Math.min(16, Math.max(1, Math.round(Number(form.scan_threads) || 1))),
-    scan_prewarm_thumbs: form.scan_prewarm_thumbs,
     thumb_cache_dir: form.thumb_cache_dir.trim(),
     zip_cache_dir: form.zip_cache_dir.trim(),
     trash_dir: form.trash_dir.trim(),
@@ -1337,7 +1351,6 @@ async function save(): Promise<boolean> {
       thumb_quality: result.settings.thumb_quality,
       detail_show_original: result.settings.detail_show_original !== false,
       scan_threads: Math.min(16, Math.max(1, Number(result.settings.scan_threads) || 1)),
-      scan_prewarm_thumbs: result.settings.scan_prewarm_thumbs === true,
       thumb_cache_dir: result.settings.thumb_cache_dir,
       zip_cache_dir: result.settings.zip_cache_dir,
       trash_dir: result.settings.trash_dir,
@@ -1850,17 +1863,19 @@ onBeforeUnmount(() => {
                 <small>{{ scanPhaseLabel }}</small>
               </div>
             </div>
-            <span class="scan-progress-percent">{{ scanPercent }}%</span>
+            <span class="scan-progress-percent">{{ scanPercentText }}</span>
           </div>
           <div class="scan-progress-track">
             <div class="scan-progress-fill" :style="{ width: `${scanPercent}%` }" />
           </div>
           <p class="scan-progress-message">
-            {{ scanStatus.message || '开始扫描后，这里会显示当前阶段、处理数量和终止入口。' }}
+            {{ scanMessageText }}
           </p>
           <div class="scan-progress-meta">
             <span>范围：<b>{{ scanScopeLabel }}</b></span>
-            <span v-if="scanStatus.total">处理：<b>{{ scanStatus.done }} / {{ scanStatus.total }}</b></span>
+            <span v-if="scanStatus.phase === 'queued'">本轮：<b>0 / 等待开始</b></span>
+            <span v-else-if="scanStatus.phase === 'cancelled' && scanStatus.total">上一轮完成：<b>{{ scanStatus.done }} / {{ scanStatus.total }}</b></span>
+            <span v-else-if="scanStatus.total">处理：<b>{{ scanStatus.done }} / {{ scanStatus.total }}</b></span>
             <span v-if="scanStatus.queued">排队：<b>{{ scanStatus.queued }}</b></span>
             <span v-if="scanStartedLabel">开始：{{ scanStartedLabel }}</span>
             <span v-if="!scanActive && scanFinishedLabel">结束：{{ scanFinishedLabel }}</span>
@@ -1887,10 +1902,10 @@ onBeforeUnmount(() => {
               {{ scanCancelling ? '正在终止…' : '终止扫描' }}
             </button>
             <button v-else type="button" class="ghost-btn" @click="scan.start()">
-              <UIcon name="i-lucide-scan-line" /> 开始扫描
+              <UIcon name="i-lucide-scan-line" /> {{ scanStatus.phase === 'done' || scanStatus.phase === 'cancelled' ? '重新扫描全库' : '开始扫描' }}
             </button>
-            <span v-if="scanActive" class="scan-progress-hint">终止后保留已完成进度，不再继续扫描</span>
-            <span v-else-if="scanStatus.phase === 'cancelled'" class="scan-progress-hint">本次已终止，未完成的文件和后续清理已停止</span>
+            <span v-if="scanActive" class="scan-progress-hint">终止后保留已完成进度；再次扫描会重新开始</span>
+            <span v-else-if="scanStatus.phase === 'cancelled'" class="scan-progress-hint">上一轮结果已保留；重新扫描全库会从 0 开始</span>
           </div>
         </div>
 
@@ -2213,17 +2228,6 @@ onBeforeUnmount(() => {
                   aria-label="扫描线程数"
                 />
                 <small>默认 1 个线程。SSD 可尝试 2–4 个；机械盘、NAS 或视频较多时建议保持 1–2，避免 IO 和 ffmpeg 抢占。</small>
-              </label>
-              <label class="field">
-                <span>扫描时预生成缩略图</span>
-                <div class="switch-row">
-                  <span>预生成</span>
-                  <ToggleSwitch v-model="form.scan_prewarm_thumbs" label="扫描时预生成缩略图" />
-                </div>
-                <small>
-                  开启（默认）：优先保障浏览速度。扫描时后台慢慢生成缩略图与视频封面，浏览时只读缓存、不现算；若缓存缺失则回退原图。
-                  仅当图片加载模式为“缩略图”时生成图片缩略图；“原图”模式会跳过。关闭后扫描更快，但浏览时大量图片会回退原图、加载更慢。
-                </small>
               </label>
             </div>
           </div>

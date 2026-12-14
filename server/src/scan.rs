@@ -1085,20 +1085,18 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     let videos = files.iter().filter(|(_, kind)| *kind == "video").count();
     let image_total = images + favorite_files.iter().filter(|(_, kind)| *kind == "image").count();
     let video_total = videos + favorite_files.iter().filter(|(_, kind)| *kind == "video").count();
-    // 缩略图默认在扫描期后台生成（扫描可以慢慢跑），浏览期只读缓存、
+    // 缩略图始终在扫描期后台生成（扫描可以慢慢跑），浏览期只读缓存、
     // 缺图回退原图，优先保障浏览速度。只有“缩略图”图片加载模式才生成
-    // 图片缩略图；“原图”模式跳过。视频封面是视频卡片正常显示所必需的，
-    // 只要开启预生成仍会在扫描阶段生成或校验。
-    let prewarm_thumbs = cfg.scan_prewarm_thumbs;
-    let thumb_image_total = if !prewarm_thumbs || cfg.gallery_image_mode == "original" {
+    // 图片缩略图；“原图”模式跳过。视频封面是视频卡片正常显示所必需的。
+    let thumb_image_total = if cfg.gallery_image_mode == "original" {
         0
     } else {
         image_total
     };
-    let thumb_video_total = if prewarm_thumbs { video_total } else { 0 };
+    let thumb_video_total = video_total;
     let thumb_total = thumb_image_total + thumb_video_total;
     let thumb_skipped = cfg.gallery_image_mode == "original" && image_total > 0;
-    let thumb_lazy = !prewarm_thumbs && (image_total > 0 || video_total > 0);
+    let thumb_lazy = false;
     state.set_scan_status(|s| {
         s.phase = "process".into();
         s.total = total;
@@ -1178,10 +1176,8 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     // 顺序模式（默认 1）与旧版本行为一致；多线程时每个文件独立完成
     // 索引和缩略图校验，不会改变单个文件的处理顺序语义。
     let mut jobs: Vec<MediaJob> = Vec::with_capacity(files.len() + favorite_files.len());
-    // 关闭预生成时，扫描阶段完全不做解码，只写索引。
-    let want_thumb = |kind: &str| {
-        prewarm_thumbs && (kind == "video" || cfg.gallery_image_mode != "original")
-    };
+    // 缩略图始终在扫描阶段生成或校验；原图模式只跳过图片，视频封面仍生成。
+    let want_thumb = |kind: &str| kind == "video" || cfg.gallery_image_mode != "original";
     for (path, kind) in &files {
         seen_media.insert(util::path_string(path));
         jobs.push(MediaJob {

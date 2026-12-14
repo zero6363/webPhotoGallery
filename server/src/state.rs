@@ -89,13 +89,13 @@ pub struct ScanStatus {
     pub archives: usize,
     /// 本批无法建立索引的压缩包数量。
     pub archive_errors: usize,
-    /// 扫描阶段预生成视频封面的进度。
+    /// 扫描阶段生成缩略图/视频封面的进度。
     pub thumb_total: usize,
     pub thumb_done: usize,
     pub thumb_errors: usize,
-    /// 原图浏览模式下，本次扫描是否跳过了缩略图预生成。
+    /// 原图浏览模式下，本次扫描是否跳过了图片缩略图生成（视频封面仍生成）。
     pub thumb_skipped: bool,
-    /// 关闭“扫描预生成缩略图”时，本次扫描只建索引，缩略图在浏览时按需生成。
+    /// 历史兼容字段；缩略图始终预生成，当前恒为 false。
     pub thumb_lazy: bool,
     pub warning: String,
     /// 扫描期间的告警/失败明细，逐条保存（最新在前），供前端以列表展示。

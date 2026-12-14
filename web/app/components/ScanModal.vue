@@ -22,6 +22,7 @@ onMounted(() => {
 })
 
 const percent = computed(() => {
+  if (status.value.phase === 'queued') return 0
   if (!status.value.total) return status.value.phase === 'done' ? 100 : status.value.running ? 4 : 0
   return Math.min(100, Math.round((status.value.done / status.value.total) * 100))
 })
@@ -68,12 +69,23 @@ const phaseText = computed(() => {
   }
   if (failed.value) return '扫描失败'
   if (finished.value) return '扫描完成'
-  if (cancelled.value) return '扫描已终止'
-  if (pendingCount.value > 0 || status.value.phase === 'queued') return '已加入扫描队列'
+  if (pendingCount.value > 0 || status.value.phase === 'queued') return '新一轮已排队'
+  if (cancelled.value) return '上一轮扫描已终止'
   return '准备就绪'
 })
 
 const scopeText = computed(() => status.value.scope || '整个图库')
+
+const messageText = computed(() => {
+  const current = status.value
+  if (!current.running && (pendingCount.value > 0 || current.phase === 'queued')) {
+    return '新一轮已排队；轮到时从 0 计算本轮进度。'
+  }
+  if (cancelled.value) {
+    return '上一轮结果已保留；未处理文件、压缩包索引与失效清理没有执行。'
+  }
+  return current.message || '选择“开始扫描”后会增量更新索引，并校验缩略图；缺失的缩略图会补生成。'
+})
 
 // 失败明细：后端 warnings 已是最新在前；旧版后端只给拼接的 warning 字符串，
 // 这里做兼容，把它当成单条展示。
@@ -120,10 +132,12 @@ const visibleWarnings = computed(() =>
           <span v-else-if="finished" class="scan-scope">
             媒体 {{ status.media_count + status.favorite_count }}（主图库 {{ status.media_count }} · 收藏 {{ status.favorite_count }}） · 压缩包 {{ status.archive_count }}
           </span>
-          <span v-else-if="cancelled" class="scan-scope">
-            已保留本次已完成进度 · 新增 {{ status.added }} · 更新 {{ status.updated }}
+          <span v-else-if="pendingCount > 0 || status.phase === 'queued'" class="scan-scope">
+            新一轮已排队 · 开始后从 0 计算本轮进度
           </span>
-          <span v-else-if="pendingCount > 0" class="scan-progress-count">前面还有 {{ pendingCount }} 个任务</span>
+          <span v-else-if="cancelled" class="scan-scope">
+            上一轮完成 {{ status.done }} / {{ status.total || '—' }} · 新增 {{ status.added }} · 更新 {{ status.updated }}
+          </span>
         </div>
 
         <p class="scan-scope-line">
@@ -135,7 +149,7 @@ const visibleWarnings = computed(() =>
         </div>
 
         <p class="scan-message" :class="{ 'text-red-400': failed }">
-          {{ status.message || '选择“开始扫描”后会增量更新索引，并校验缩略图；缺失的缩略图会补生成。' }}
+          {{ messageText }}
         </p>
 
         <p v-if="status.running && status.current" class="scan-current" :title="status.current">
@@ -143,7 +157,7 @@ const visibleWarnings = computed(() =>
         </p>
 
         <div v-if="status.images || status.videos || status.archives" class="scan-kinds">
-          <span>本批：图片 {{ status.images }}</span>
+          <span>{{ cancelled || status.phase === 'queued' ? '上一轮' : '本批' }}：图片 {{ status.images }}</span>
           <span>视频 {{ status.videos }}</span>
           <span>压缩包 {{ status.archives }}<template v-if="status.archive_errors">（失败 {{ status.archive_errors }}）</template></span>
           <span v-if="status.scan_threads > 0">线程 {{ status.scan_threads }}</span>
@@ -199,7 +213,7 @@ const visibleWarnings = computed(() =>
         </div>
 
         <details v-if="finished || cancelled || thumbSkippedNote || status.archives > 0" class="scan-details">
-          <summary>本轮说明与耗时</summary>
+          <summary>{{ cancelled || status.phase === 'queued' ? '上一轮说明与耗时' : '本轮说明与耗时' }}</summary>
           <div class="scan-details-body">
             <p v-if="thumbSkippedNote" class="scan-note">
               <UIcon name="i-lucide-info" />
@@ -231,8 +245,8 @@ const visibleWarnings = computed(() =>
       <div class="scan-footer">
         <span v-if="cancelling" class="scan-hint">正在终止；当前文件完成后停止，已完成进度会保留</span>
         <span v-else-if="status.running" class="scan-hint">后台继续；其他目录可加入扫描队列</span>
-        <span v-else-if="pendingCount > 0" class="scan-hint">当前没有运行中的扫描，队列会自动继续</span>
-        <span v-else-if="cancelled" class="scan-hint">扫描已终止，未完成的文件和后续清理已停止</span>
+        <span v-else-if="pendingCount > 0 || status.phase === 'queued'" class="scan-hint">新一轮已排队，轮到时从 0 开始</span>
+        <span v-else-if="cancelled" class="scan-hint">上一轮结果已保留；点“重新扫描全库”会开始新一轮，进度从 0 计算</span>
         <span v-else-if="status.thumb_lazy" class="scan-hint">
           只建索引 · 未命中缩略图浏览时回退原图
         </span>

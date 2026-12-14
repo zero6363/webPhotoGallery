@@ -3837,6 +3837,7 @@ html.light .reader-cache-clear {
   justify-content: center;
   padding: 72px 0 92px;
   overflow: hidden;
+  touch-action: none;
 }
 
 .lightbox-media {
@@ -3866,6 +3867,8 @@ html.light .reader-cache-clear {
   transform-origin: center center;
   will-change: transform;
   box-shadow: 0 30px 90px rgba(0, 0, 0, 0.6);
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 .lightbox-media.is-panning .lightbox-img {
@@ -7956,6 +7959,7 @@ html.light .notice-error button {
   flex: 1;
   min-width: 0;
   padding: 72px 0 92px;
+  touch-action: none;
 }
 
 .archive-viewer-media {
@@ -7985,6 +7989,8 @@ html.light .notice-error button {
   transform-origin: center center;
   will-change: transform;
   box-shadow: 0 30px 90px rgba(0, 0, 0, 0.6);
+  user-select: none;
+  -webkit-user-drag: none;
 }
 
 .archive-viewer-media.is-panning .archive-viewer-img {
