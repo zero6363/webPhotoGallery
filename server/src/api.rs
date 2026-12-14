@@ -2513,11 +2513,79 @@ async fn move_archive_item(
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
     let new_path = util::path_string(&moved);
+    let new_name = util::file_name(&moved);
+    // 指纹里带路径，移动后按新路径重算，并把封面文件、解压缓存目录一起改名。
+    // 这样索引、封面、阅读进度都原样保留，下一次扫描也不会把它当成“文件变了”
+    // 而删封面、重置索引再重建一遍。
+    let new_fingerprint = match std::fs::metadata(&moved) {
+        Ok(meta) => {
+            let size = meta.len() as i64;
+            let (mtime, _) = crate::scan::file_mtime(&meta);
+            util::sha256_hex(&format!("{}|{}|{}", new_path, size, mtime))
+        }
+        Err(err) => {
+            eprintln!("警告: 移动后读取压缩包信息失败（{err}），将沿用旧指纹");
+            archive.fingerprint.clone()
+        }
+    };
+
+    let st = state.clone();
+    let old_fingerprint = archive.fingerprint.clone();
+    let old_name = archive.name.clone();
+    let cover_entry = archive.cover_entry;
+    let new_fingerprint_for_cache = new_fingerprint.clone();
+    let new_name_for_cache = new_name.clone();
+    let cache_migrated = tokio::task::spawn_blocking(move || {
+        // 封面缓存路径是 covers/<key前两位>/<key>_cover.jpg，key 依赖指纹。
+        if let Some(idx) = cover_entry.filter(|idx| *idx >= 0) {
+            let old_cover = thumbs::archive_cover_path(&st, &old_fingerprint, idx);
+            let new_cover = thumbs::archive_cover_path(&st, &new_fingerprint_for_cache, idx);
+            if old_cover != new_cover && old_cover.is_file() {
+                if let Some(parent) = new_cover.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&old_cover, &new_cover).is_ok() {
+                    if let Some(parent) = old_cover.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+            }
+        }
+        // 解压缓存目录名是「压缩包名称_指纹前8」，名称或指纹变了都要改名。
+        let zip_root = st.config().zip_cache_root(&st.base);
+        let old_dir = zip_root.join(crate::archive_cache::cache_dir_name(
+            &old_name,
+            &old_fingerprint,
+        ));
+        let new_dir = zip_root.join(crate::archive_cache::cache_dir_name(
+            &new_name_for_cache,
+            &new_fingerprint_for_cache,
+        ));
+        if old_dir != new_dir && old_dir.is_dir() {
+            if let Some(parent) = new_dir.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(err) = std::fs::rename(&old_dir, &new_dir) {
+                eprintln!("警告: 迁移压缩包解压缓存失败（{err}），下一次扫描会重新生成");
+            }
+        }
+    })
+    .await;
+    if let Err(err) = cache_migrated {
+        eprintln!("警告: 迁移压缩包缓存任务失败（{err}），下一次扫描会重新生成");
+    }
 
     let st = state.clone();
     let new_path_for_db = new_path.clone();
+    let new_name_for_db = new_name.clone();
+    let new_fingerprint_for_db = new_fingerprint.clone();
     run_db_blocking(st, move |state| {
-        state.db.set_archive_path(id, &new_path_for_db)?;
+        state.db.set_archive_path(
+            id,
+            &new_path_for_db,
+            &new_name_for_db,
+            &new_fingerprint_for_db,
+        )?;
         state.refresh_scan_counts();
         Ok(())
     })
@@ -2526,7 +2594,7 @@ async fn move_archive_item(
     Ok(Json(json!({
         "ok": true,
         "path": new_path,
-        "name": archive.name,
+        "name": new_name,
     })))
 }
 
@@ -3300,15 +3368,47 @@ async fn apply_move(state: AppState, id: i64, target_raw: &str) -> ApiResult<Jso
         .unwrap_or_default();
     let old_key = media_item_key(&item.path);
     let new_key = media_item_key(&new_path);
-    let thumb_key = item.thumb_key.clone();
+    let old_thumb_key = item.thumb_key.clone();
+    // thumb_key 由「路径 + 大小 + 纳秒修改时间」算成，移动后必然换键。
+    // 内容没变时把旧缩略图改名到新键，移动完立刻可用，不用等下一次扫描。
+    let new_thumb_key = std::fs::metadata(&moved)
+        .ok()
+        .map(|meta| {
+            let (_, mtime_ns) = crate::scan::file_mtime(&meta);
+            crate::media::thumb_key(&new_path, meta.len() as i64, mtime_ns)
+        })
+        .unwrap_or_default();
+    let st = state.clone();
+    let old_thumb_for_cache = old_thumb_key.clone();
+    let new_thumb_for_cache = new_thumb_key.clone();
+    let thumb_key_for_db = tokio::task::spawn_blocking(move || {
+        if !old_thumb_for_cache.is_empty() && old_thumb_for_cache == new_thumb_for_cache {
+            return old_thumb_for_cache;
+        }
+        let moved_files =
+            thumbs::rename_cache_for_key(&st, &old_thumb_for_cache, &new_thumb_for_cache);
+        if moved_files > 0 {
+            new_thumb_for_cache
+        } else {
+            // 没有可复用的缓存（例如原图模式从未生成，或时间戳变了）：
+            // 清掉旧键并留空，交给下一次扫描重建。
+            thumbs::drop_cache_for_key(&st, &old_thumb_for_cache);
+            String::new()
+        }
+    })
+    .await
+    .unwrap_or_default();
     let new_path_for_db = new_path.clone();
     let folder_for_db = folder.clone();
     run_db_blocking(state, move |state| {
-        state
-            .db
-            .set_media_path(id, &new_path_for_db, &folder_for_db, &name_for_db)?;
+        state.db.set_media_path(
+            id,
+            &new_path_for_db,
+            &folder_for_db,
+            &name_for_db,
+            &thumb_key_for_db,
+        )?;
         state.db.rename_media_key(&old_key, &new_key)?;
-        thumbs::drop_cache_for_key(state, &thumb_key);
         state.refresh_scan_counts();
         Ok(())
     })

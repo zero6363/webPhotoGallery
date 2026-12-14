@@ -1200,11 +1200,20 @@ impl Db {
 
     /// 移动媒体后同步更新路径、所在目录与文件名。thumb_key 由路径派生，
     /// 调用方负责清理旧缩略图缓存；这里只维护索引字段。
-    pub fn set_media_path(&self, id: i64, path: &str, folder: &str, name: &str) -> Result<()> {
+    /// 移动文件后同步路径；thumb_key 也要一起换成新路径对应的键，
+    /// 否则记录会指向一个已经被改名/删除的旧缓存。
+    pub fn set_media_path(
+        &self,
+        id: i64,
+        path: &str,
+        folder: &str,
+        name: &str,
+        thumb_key: &str,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE media SET path = ?2, folder = ?3, name = ?4 WHERE id = ?1",
-            params![id, path, folder, name],
+            "UPDATE media SET path = ?2, folder = ?3, name = ?4, thumb_key = ?5 WHERE id = ?1",
+            params![id, path, folder, name, thumb_key],
         )?;
         Ok(())
     }
@@ -1447,11 +1456,20 @@ impl Db {
 
     /// 压缩包被移动到新的扫描目录后，只更新索引里的路径。
     /// 文件内容未变（指纹不变），条目索引与解压缓存都可继续复用。
-    pub fn set_archive_path(&self, id: i64, path: &str) -> Result<()> {
+    /// 移动压缩包后同步路径、名称与指纹。
+    /// 指纹包含路径，移动后必须一起更新，否则下一次扫描会把它当成“文件变了”，
+    /// 删掉封面、重置索引再重建一遍。
+    pub fn set_archive_path(
+        &self,
+        id: i64,
+        path: &str,
+        name: &str,
+        fingerprint: &str,
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "UPDATE archives SET path = ?2 WHERE id = ?1",
-            params![id, path],
+            "UPDATE archives SET path = ?2, name = ?3, fingerprint = ?4 WHERE id = ?1",
+            params![id, path, name, fingerprint],
         )?;
         Ok(())
     }

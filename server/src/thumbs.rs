@@ -687,6 +687,70 @@ fn remove_files_for_keys(dir: &Path, keys: &HashSet<String>) -> u64 {
     freed
 }
 
+/// 媒体文件移动后把旧 thumb_key 的缩略图改名到新 key。
+/// thumb_key 由「路径 + 大小 + 纳秒修改时间」算成，移动会换 key；
+/// 内容没变时直接改名复用，避免要等下一次扫描才能恢复缩略图。
+/// 返回改名的文件数，0 表示没有可复用的缓存。
+pub fn rename_cache_for_key(state: &AppState, old_key: &str, new_key: &str) -> usize {
+    if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+        return 0;
+    }
+    let root = state.config().thumb_root(&state.base);
+    let old_prefix = if old_key.len() >= 2 { &old_key[..2] } else { "00" };
+    let new_prefix = if new_key.len() >= 2 { &new_key[..2] } else { "00" };
+    let mut moved = 0;
+    for folder in ["images", "videos"] {
+        moved += rename_key_files(
+            &root.join(folder).join(old_prefix),
+            &root.join(folder).join(new_prefix),
+            old_key,
+            new_key,
+        );
+    }
+    // 兼容旧版本混放在根目录的缓存。
+    moved += rename_key_files(
+        &root.join(old_prefix),
+        &root.join(new_prefix),
+        old_key,
+        new_key,
+    );
+    moved
+}
+
+fn rename_key_files(src_dir: &Path, dest_dir: &Path, old_key: &str, new_key: &str) -> usize {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return 0;
+    };
+    let mut moved = 0;
+    let mut prepared = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.ends_with(".jpg") {
+            continue;
+        }
+        // 缓存文件名是 "{key}_{kind}_{render_tag}.jpg"，key 是十六进制，不会含下划线。
+        let Some(rest) = name.strip_prefix(old_key) else {
+            continue;
+        };
+        if !rest.starts_with('_') {
+            continue;
+        }
+        if !prepared {
+            let _ = fs::create_dir_all(dest_dir);
+            prepared = true;
+        }
+        let dest = dest_dir.join(format!("{new_key}{rest}"));
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        if fs::rename(entry.path(), &dest).is_ok() {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 fn drop_cache_for_key_counted(state: &AppState, key: &str) -> u64 {
     if key.is_empty() {
         return 0;
@@ -878,7 +942,7 @@ pub fn wait_for_file(path: &Path, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::cache_path_at;
+    use super::{cache_path_at, rename_key_files};
     use std::path::Path;
 
     #[test]
@@ -895,5 +959,26 @@ mod tests {
                 .join("de")
                 .join("deadbeef_grid_abc123.jpg")
         ));
+    }
+
+    #[test]
+    fn rename_key_files_moves_matching_cache_to_new_prefix() {
+        let base = std::env::temp_dir().join(format!("thumbs-rename-{}", std::process::id()));
+        let src = base.join("aa");
+        let dest = base.join("cc");
+        std::fs::create_dir_all(&src).unwrap();
+        let old_key = "aa11bb22";
+        let new_key = "cc33dd44";
+        let old_file = src.join(format!("{old_key}_grid_render.jpg"));
+        std::fs::write(&old_file, b"x").unwrap();
+        // 前缀相同但不是同一个 key 的文件不能被顺手改走。
+        let other = src.join("aa99ff00_grid_render.jpg");
+        std::fs::write(&other, b"x").unwrap();
+
+        assert_eq!(rename_key_files(&src, &dest, old_key, new_key), 1);
+        assert!(dest.join(format!("{new_key}_grid_render.jpg")).is_file());
+        assert!(!old_file.exists());
+        assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1696,7 +1696,7 @@ fn file_created(meta: &fs::Metadata, fallback: i64) -> i64 {
         .unwrap_or(fallback)
 }
 
-fn file_mtime(meta: &fs::Metadata) -> (i64, i64) {
+pub(crate) fn file_mtime(meta: &fs::Metadata) -> (i64, i64) {
     meta.modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
