@@ -3827,6 +3827,25 @@ async fn fs_list(
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
 }
 
+#[cfg(windows)]
+fn windows_drive_roots() -> Vec<PathBuf> {
+    // 盘符每次现查：外接盘、映射网络盘、光驱会随时插拔或挂载。
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let mut roots = Vec::new();
+    for index in 0..26u32 {
+        if mask & (1 << index) == 0 {
+            continue;
+        }
+        let letter = (b'A' + index as u8) as char;
+        let root = PathBuf::from(format!("{}:\\", letter));
+        // 未就绪的驱动器（空光驱、已拔出的 U 盘、断开的网络盘）不进快捷列表。
+        if root.is_dir() {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 fn fs_list_blocking(state: AppState, query: FsListQuery) -> ApiResult<Json<JsonValue>> {
     let cfg = state.config();
     let raw = query.path.unwrap_or_default();
@@ -3896,8 +3915,8 @@ fn fs_list_blocking(state: AppState, query: FsListQuery) -> ApiResult<Json<JsonV
     };
     #[cfg(windows)]
     {
-        for letter in ['C', 'D', 'E', 'F'] {
-            add_root(PathBuf::from(format!("{}:\\", letter)));
+        for drive in windows_drive_roots() {
+            add_root(drive);
         }
         if let Some(root) = path.ancestors().last() {
             add_root(root.to_path_buf());
