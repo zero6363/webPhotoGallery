@@ -50,6 +50,7 @@ const error = ref('')
 const data = ref<ListingData | null>(null)
 const query = ref('')
 const expanded = ref<Set<string>>(new Set())
+const revealed = ref<Set<string>>(new Set())
 const cardRef = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const listRef = ref<HTMLElement | null>(null)
@@ -219,6 +220,47 @@ function toggle(node: TreeNode) {
   expanded.value = next
 }
 
+/** 中间省略：头部留给 CSS 截断，尾部固定露出「后几个字 + 扩展名」。 */
+const namePartsCache = new Map<string, { head: string; tail: string }>()
+function nameParts(name: string) {
+  const cached = namePartsCache.get(name)
+  if (cached) return cached
+  const chars = Array.from(name)
+  let parts = { head: name, tail: '' }
+  if (chars.length > 22) {
+    const ext = name.match(/\.([A-Za-z0-9]{1,10})$/)
+    const tailLen = Math.min(
+      chars.length - 8,
+      Math.max((ext ? ext[1].length : 0) + 5, 10)
+    )
+    if (tailLen > 0) {
+      parts = {
+        head: chars.slice(0, chars.length - tailLen).join(''),
+        tail: chars.slice(-tailLen).join('')
+      }
+    }
+  }
+  namePartsCache.set(name, parts)
+  return parts
+}
+
+function toggleReveal(node: TreeNode) {
+  const next = new Set(revealed.value)
+  if (next.has(node.path)) next.delete(node.path)
+  else next.add(node.path)
+  revealed.value = next
+}
+
+/** 文件夹点击展开/收起；文件单击在「省略」与「完整文件名」之间切换。 */
+function onRowClick(node: TreeNode) {
+  if (node.isMore) return
+  if (node.isDir) {
+    toggle(node)
+    return
+  }
+  toggleReveal(node)
+}
+
 function fileDate(node: TreeNode) {
   if (!node.mtime) return ''
   return formatDateTime(new Date(node.mtime * 1000).toISOString())
@@ -265,6 +307,7 @@ watch(
       document.body.style.overflow = 'hidden'
       query.value = ''
       expanded.value = new Set()
+      revealed.value = new Set()
       data.value = null
       error.value = ''
       await nextTick()
@@ -282,6 +325,9 @@ watch(
 )
 
 onMounted(() => window.addEventListener('keydown', onKey))
+watch(query, () => {
+  revealed.value = new Set()
+})
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)
   if (props.open) document.body.style.overflow = previousOverflow
@@ -343,7 +389,8 @@ onBeforeUnmount(() => {
                 :title="row.node.path"
                 :disabled="row.node.isMore"
                 :aria-expanded="row.node.isDir ? expanded.has(row.node.path) : undefined"
-                @click="toggle(row.node)"
+                :aria-pressed="!row.node.isDir && !row.node.isMore ? revealed.has(row.node.path) : undefined"
+                @click="onRowClick(row.node)"
               >
                 <UIcon
                   v-if="row.node.isDir"
@@ -356,7 +403,13 @@ onBeforeUnmount(() => {
                   :name="row.node.isDir ? 'i-lucide-folder' : fileIcon(row.node)"
                   class="archive-listing-icon"
                 />
-                <span class="archive-listing-name">{{ row.node.name }}</span>
+                <span class="archive-listing-name" :class="{ 'is-full': revealed.has(row.node.path) }">
+                  <template v-if="row.node.isMore || revealed.has(row.node.path)">{{ row.node.name }}</template>
+                  <template v-else>
+                    <span class="archive-listing-name-head">{{ nameParts(row.node.name).head }}</span>
+                    <span v-if="nameParts(row.node.name).tail" class="archive-listing-name-tail">{{ nameParts(row.node.name).tail }}</span>
+                  </template>
+                </span>
                 <span v-if="row.node.isDir" class="archive-listing-count">{{ row.node.files }} 项</span>
                 <span v-else-if="!row.node.isMore" class="archive-listing-size">{{ formatBytes(row.node.size) }}</span>
                 <span v-if="row.node.isDir" class="archive-listing-date">{{ fileDate(row.node) }}</span>

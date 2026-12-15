@@ -15968,22 +15968,16 @@ html.light .selection-bar {
   color: var(--text);
   font-size: 12.5px;
   text-align: left;
-  cursor: default;
+  cursor: pointer;
 }
 
 .archive-listing-row.is-folder {
-  cursor: pointer;
   color: var(--text);
   font-weight: 500;
 }
 
-.archive-listing-row.is-folder:hover,
-.archive-listing-row.is-image:hover {
+.archive-listing-row:not(.is-more):hover {
   background: var(--surface-2);
-}
-
-.archive-listing-row.is-image {
-  cursor: default;
 }
 
 .archive-listing-row.is-more {
@@ -16023,9 +16017,35 @@ html.light .selection-bar {
 .archive-listing-name {
   flex: 1;
   min-width: 0;
+  display: flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+/* 中间省略：头段按可用宽度截断并自带省略号，尾段固定露出扩展名与后几个字。 */
+.archive-listing-name-head {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.archive-listing-name-tail {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.archive-listing-name.is-full {
+  display: block;
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.4;
+}
+
+/* 展开完整文件名时行高随内容增长，图标与后缀行保持顶部对齐。 */
+.archive-listing-row:has(.archive-listing-name.is-full) {
+  align-items: flex-start;
 }
 
 .archive-listing-count,
