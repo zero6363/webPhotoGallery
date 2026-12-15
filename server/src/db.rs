@@ -1419,6 +1419,23 @@ impl Db {
         self.archive_paths_query(Some(root))
     }
 
+    /// 启动自检用：索引里已记录封面条目的压缩包。
+    /// 封面缓存文件可能被清理、随缓存目录迁移或旧版本遗留而丢失，
+    /// 浏览时只读缓存不会现场重建，这里供后台任务补齐。
+    pub fn archives_with_cover_entry(&self, limit: i64) -> Vec<i64> {
+        let conn = self.read();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id FROM archives
+             WHERE missing = 0 AND cover_entry IS NOT NULL AND cover_entry >= 0
+             ORDER BY id LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![limit], |row| row.get::<_, i64>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     fn archive_paths_query(&self, prefix: Option<&str>) -> Vec<(i64, String, String)> {
         let conn = self.read();
         let map_row = |r: &rusqlite::Row<'_>| {

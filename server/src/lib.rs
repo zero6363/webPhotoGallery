@@ -37,6 +37,60 @@ pub struct RunningServer {
     pub fallback_used: bool,
 }
 
+/// 启动后在后台补齐“索引里还有封面条目、缓存文件却没了”的压缩包封面。
+/// 封面浏览时只读缓存，缓存被清理、随缓存目录迁移或旧版本遗留丢失后不会
+/// 自愈，以前只能整库重扫；这里逐个重建，扫描运行期间自动让路。
+#[cfg(not(test))]
+fn spawn_cover_repair(state: AppState) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let ids = state.db.archives_with_cover_entry(5000);
+        let mut repaired = 0usize;
+        let mut attempted = 0usize;
+        for id in ids {
+            while state.scan.lock().map(|s| s.running).unwrap_or(false) {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            let Some(archive) = state.db.archive_by_id_read(id) else {
+                continue;
+            };
+            let Some(idx) = archive.cover_entry else {
+                continue;
+            };
+            if idx < 0 {
+                continue;
+            }
+            let cover_path = thumbs::archive_cover_path(&state, &archive.fingerprint, idx);
+            if cover_path.is_file() {
+                // 文件还在、数据库标记却被写成 0（浏览时 404 的历史遗留），
+                // 直接校准回来，否则列表永远不会再下发封面地址。
+                if archive.cover_ready <= 0 {
+                    let _ = state.db.set_archive_cover_ready(id, true);
+                    repaired += 1;
+                }
+                continue;
+            }
+            if !std::path::Path::new(&archive.path).is_file() {
+                continue;
+            }
+            attempted += 1;
+            match thumbs::ensure_archive_cover(&state, &archive.path, &archive.fingerprint, idx) {
+                Ok(_) => {
+                    let _ = state.db.set_archive_cover_ready(id, true);
+                    repaired += 1;
+                }
+                Err(_) => {
+                    let _ = state.db.set_archive_cover_ready(id, false);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        if attempted > 0 || repaired > 0 {
+            println!("封面自检：恢复 {repaired} 个压缩包封面（缺失 {attempted} 个）");
+        }
+    });
+}
+
 struct BoundServer {
     listeners: Vec<TcpListener>,
     primary_addr: SocketAddr,
@@ -98,6 +152,8 @@ impl RunningServer {
             fallback_used: bound.fallback_used,
             bound_hosts: bound.bound_hosts.clone(),
         });
+        #[cfg(not(test))]
+        spawn_cover_repair(state.clone());
         Ok(Self {
             base: options.base,
             config: cfg,
