@@ -64,6 +64,7 @@ const deleteError = ref('')
 // 移动压缩包到扫描目录下的文件夹：记住上次选择，默认打开压缩包所在目录。
 const MOVE_LAST_DIR_KEY = 'archive.move.lastDir'
 const movePickerOpen = ref(false)
+const listingOpen = ref(false)
 const movingArchive = ref(false)
 const moveError = ref('')
 const moveSuccess = ref('')
@@ -730,6 +731,14 @@ onBeforeUnmount(() => {
       <div v-if="archive" class="detail-crumb-actions">
         <button
           type="button"
+          class="archive-delete-btn is-list"
+          @click="listingOpen = true"
+        >
+          <UIcon name="i-lucide-folder-tree" />
+          查看目录
+        </button>
+        <button
+          type="button"
           class="archive-delete-btn is-move"
           :disabled="movingArchive"
           @click="openMovePicker"
@@ -762,6 +771,14 @@ onBeforeUnmount(() => {
           <UIcon name="i-lucide-ellipsis" />
         </summary>
         <div class="detail-more-panel">
+          <button
+            type="button"
+            class="detail-more-item"
+            @click="closeDetailMenu(); listingOpen = true"
+          >
+            <UIcon name="i-lucide-folder-tree" />
+            查看目录
+          </button>
           <button
             type="button"
             class="detail-more-item"
@@ -1038,6 +1055,13 @@ onBeforeUnmount(() => {
       :start="viewerStart"
       :navigating="viewerLoading"
       @navigate="navigateArchiveLightbox"
+    />
+
+    <ArchiveListing
+      :open="listingOpen"
+      :archive-id="archive?.id || 0"
+      :archive-name="archive?.name || ''"
+      @close="listingOpen = false"
     />
 
     <DirectoryPicker

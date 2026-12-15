@@ -1427,7 +1427,7 @@ fn is_same_or_child(child: &Path, parent: &Path) -> bool {
     c == p || c.starts_with(&(p.clone() + "\\"))
 }
 
-fn zip_name_is_junk(name: &str) -> bool {
+pub(crate) fn zip_name_is_junk(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("__macosx/") || lower.contains("/__macosx/") {
         return true;

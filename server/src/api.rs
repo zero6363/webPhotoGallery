@@ -365,6 +365,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/archives", get(archives))
         .route("/api/archives/{id}", get(archive_detail))
         .route("/api/archives/{id}/entries", get(archive_entries_page))
+        .route("/api/archives/{id}/listing", get(archive_listing))
         .route("/api/archives/{id}/cache/status", get(archive_cache_status))
         .route("/api/archives/{id}/cover", get(archive_cover))
         .route(
@@ -2180,6 +2181,86 @@ fn archive_entries_page_blocking(
         "limit": limit,
         "has_more": has_more,
     }))
+}
+
+/// 压缩包目录：只解析中央目录列出全部文件，不解压。中央目录损坏或包未下载
+/// 完整时，`ZipFile` 会尽量返回已解析到的条目，这里照原样返回并附错误说明。
+async fn archive_listing(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> ApiResult<Json<JsonValue>> {
+    tokio::task::spawn_blocking(move || archive_listing_blocking(&state, id))
+        .await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
+}
+
+fn archive_listing_blocking(state: &AppState, id: i64) -> ApiResult<Json<JsonValue>> {
+    // 大包（几万张漫画）一次全量下发会把弹窗拖死，超过上限只给前 N 条，
+    // 但计数仍然扫完整张中央目录。
+    const MAX_ENTRIES: usize = 20000;
+    let Some(archive) = state.db.archive_by_id_read(id) else {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "压缩包不存在"));
+    };
+    let path = PathBuf::from(&archive.path);
+    if !path.is_file() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "压缩包文件不存在，可能已被移动或删除",
+        ));
+    }
+    let zip = crate::zip_read::ZipFile::open(&path).map_err(|err| {
+        ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "读取压缩包目录失败：{}",
+                crate::scan::describe_zip_error(&path, &err)
+            ),
+        )
+    })?;
+    let mut entries: Vec<JsonValue> = Vec::new();
+    let mut files = 0i64;
+    let mut images = 0i64;
+    let mut bytes = 0i64;
+    let mut truncated = false;
+    for entry in zip.entries() {
+        if entry.is_dir || crate::scan::zip_name_is_junk(&entry.name) {
+            continue;
+        }
+        files += 1;
+        let size = entry.size.min(i64::MAX as u64) as i64;
+        bytes = bytes.saturating_add(size);
+        let ext = entry
+            .name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_image = crate::util::is_image_ext(&ext);
+        if is_image {
+            images += 1;
+        }
+        if entries.len() >= MAX_ENTRIES {
+            truncated = true;
+            continue;
+        }
+        entries.push(json!({
+            "index": entry.index,
+            "name": entry.name,
+            "size": size,
+            "mtime": entry.mtime,
+            "is_image": is_image,
+            "encrypted": entry.is_encrypted(),
+        }));
+    }
+    Ok(Json(json!({
+        "name": archive.name,
+        "path": archive.path,
+        "files": files,
+        "images": images,
+        "bytes": bytes,
+        "truncated": truncated,
+        "entries": entries,
+    })))
 }
 
 async fn archive_cache_status(
