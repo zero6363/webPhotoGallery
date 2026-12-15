@@ -194,15 +194,18 @@ pub fn purge_scope_changes(
         return (0, 0);
     }
 
-    // 只收集待删除的 id 与缓存 key，按页读取，避免把全库行一次性装进内存。
-    let mut media_to_delete: Vec<(i64, String)> = Vec::new();
+    // 只收集待删除的 id，按页读取，避免把全库行一次性装进内存。
+    // 缩略图、封面和解压缓存这里故意不删：用户可能只是暂时把目录移出
+    // 扫描范围，重新加回来后同样的路径/大小/修改时间能直接复用缓存；
+    // 真正回收交给设置页的“清理失效缓存”。
+    let mut media_to_delete: Vec<i64> = Vec::new();
     let mut after_id = 0i64;
     loop {
         let rows = state.db.media_paths_page(after_id, 1000);
         if rows.is_empty() {
             break;
         }
-        for (id, path, _, _, thumb_key, source, missing) in rows {
+        for (id, path, _, _, _, source, missing) in rows {
             after_id = id;
             // 收藏目录独立管理；missing 记录是旧库导入时明确保留的条目。
             if source == "favorite" || missing != 0 {
@@ -218,33 +221,23 @@ pub fn purge_scope_changes(
             if still_allowed {
                 continue;
             }
-            media_to_delete.push((id, thumb_key));
+            media_to_delete.push(id);
         }
     }
 
     let mut media_removed = 0usize;
     for chunk in media_to_delete.chunks(500) {
-        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
-        match state.db.delete_media_batch(&ids) {
+        match state.db.delete_media_batch(chunk) {
             Ok(()) => media_removed += chunk.len(),
             Err(_) => {
                 // 批量失败时退回逐条删除，尽量保留已成功的部分。
-                for id in &ids {
+                for id in chunk {
                     if state.db.delete_media(*id).is_ok() {
                         media_removed += 1;
                     }
                 }
             }
         }
-    }
-    // 只有全部删除成功才清缓存；部分失败时宁可留下孤儿缩略图，
-    // 也不要让仍存在的索引指向已被删掉的缓存。
-    if media_removed == media_to_delete.len() && media_removed > 0 {
-        let keys: HashSet<String> = media_to_delete
-            .into_iter()
-            .filter_map(|(_, key)| (!key.is_empty()).then_some(key))
-            .collect();
-        crate::thumbs::drop_cache_for_keys(state, &keys);
     }
 
     let mut archive_ids: Vec<i64> = Vec::new();
@@ -258,9 +251,6 @@ pub fn purge_scope_changes(
         let still_allowed = new_scope.as_ref().is_some_and(|option| option.archives);
         if still_allowed {
             continue;
-        }
-        if let Some(archive) = state.db.archive_by_id(id) {
-            let _ = crate::archive_cache::drop_archive_cache(state, &archive);
         }
         archive_ids.push(id);
     }

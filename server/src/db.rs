@@ -1436,6 +1436,35 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// 缓存自检用：当前所有媒体缩略图 key，用于判断哪些缓存文件还有记录引用。
+    pub fn all_thumb_keys(&self) -> std::collections::HashSet<String> {
+        let conn = self.read();
+        let Ok(mut stmt) = conn.prepare("SELECT thumb_key FROM media WHERE thumb_key <> ''") else {
+            return Default::default();
+        };
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// 缓存自检用：每个压缩包的名称、指纹和封面条目，
+    /// 用来判断解压缓存目录和封面文件是否还有记录引用。
+    pub fn all_archive_cache_refs(&self) -> Vec<(String, String, Option<i64>)> {
+        let conn = self.read();
+        let Ok(mut stmt) = conn.prepare("SELECT name, fingerprint, cover_entry FROM archives") else {
+            return Vec::new();
+        };
+        stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
     fn archive_paths_query(&self, prefix: Option<&str>) -> Vec<(i64, String, String)> {
         let conn = self.read();
         let map_row = |r: &rusqlite::Row<'_>| {

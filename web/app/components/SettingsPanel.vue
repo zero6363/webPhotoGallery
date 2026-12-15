@@ -1458,7 +1458,7 @@ const archiveCacheMessage = computed(
 
 const orphanCacheMessage = computed(
   () =>
-    `只删除数据库中源文件已不存在的图片/视频缩略图、压缩包解压缓存和封面；本次预计释放 ${formatMb(orphanMeasure.value.total_mb)} MB（缩略图 ${formatMb(orphanMeasure.value.thumb_mb)} MB，压缩包 ${formatMb(orphanMeasure.value.archive_mb)} MB，涉及 ${orphanMeasure.value.media} 条媒体记录、${orphanMeasure.value.archives} 个压缩包）。源文件还在的缓存不会被删除，索引记录也不会被删除。`
+    `只删除没有索引记录引用的图片/视频缩略图、压缩包解压缓存和封面（源文件已删除，或所在目录已移出扫描范围）；本次预计释放 ${formatMb(orphanMeasure.value.total_mb)} MB（缩略图 ${formatMb(orphanMeasure.value.thumb_mb)} MB，压缩包 ${formatMb(orphanMeasure.value.archive_mb)} MB，其中源文件已删除的记录：${orphanMeasure.value.media} 条媒体、${orphanMeasure.value.archives} 个压缩包）。仍在图库里的缓存和索引记录都不会被删除。`
 )
 
 const dbOptimizeMessage = computed(() => {
@@ -1647,7 +1647,7 @@ async function confirmClearOrphanCache() {
     const totalMb = Number(result?.freed_bytes || 0) / 1024 / 1024
     message.value = totalMb > 0
       ? `已清理失效缓存 ${totalMb.toFixed(1)} MB（缩略图 ${thumbMb.toFixed(1)} MB，压缩包 ${archiveMb.toFixed(1)} MB）`
-      : '没有发现源文件已不存在的缩略图或压缩包缓存'
+      : '没有发现可以清理的失效缓存'
     confirmOrphanCacheOpen.value = false
   } catch (e: any) {
     error.value = e?.data?.message || e?.message || '清理失效缓存失败'
@@ -2378,8 +2378,8 @@ onBeforeUnmount(() => {
           </div>
           <div class="settings-row">
             <div class="settings-label">
-              <strong>失效缓存（源文件已删除）</strong>
-              <span>只清理数据库中源文件已不存在的缩略图、压缩包解压缓存和封面；源文件还在的缓存保留。点击后会先统计可释放空间。</span>
+              <strong>失效缓存（源文件已删除或已移出图库）</strong>
+              <span>只清理源文件已删除、或所在目录已移出扫描范围的缩略图、压缩包解压缓存和封面；仍在图库里的缓存保留。点击后会先统计可释放空间。</span>
             </div>
             <button type="button" class="ghost-btn is-danger" :disabled="clearingOrphans || measuringOrphans || scanBusy" @click="requestClearOrphanCache">
               <UIcon :name="clearingOrphans || measuringOrphans ? 'i-lucide-loader-circle' : 'i-lucide-eraser'" :class="{ 'animate-spin': clearingOrphans || measuringOrphans }" />

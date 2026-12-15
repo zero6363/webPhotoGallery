@@ -836,6 +836,134 @@ pub fn missing_source_cache_bytes(state: &AppState) -> (u64, usize) {
     (bytes, cleaned)
 }
 
+/// 目录被移出扫描范围后索引会删除、缓存故意保留，由这里统一回收
+/// 没有任何记录引用的缩略图与封面。源文件还在、记录还存在的缓存不会被碰到。
+pub fn drop_orphan_caches(state: &AppState) -> (u64, usize) {
+    let (mut freed, mut cleaned) = scan_orphan_thumbs(state, true);
+    let (cover_bytes, covers) = scan_orphan_covers(state, true);
+    freed += cover_bytes;
+    cleaned += covers;
+    (freed, cleaned)
+}
+
+/// 只统计不删除：设置页确认清理前展示预计释放空间。
+pub fn orphan_cache_bytes(state: &AppState) -> (u64, usize) {
+    let (mut bytes, mut count) = scan_orphan_thumbs(state, false);
+    let (cover_bytes, covers) = scan_orphan_covers(state, false);
+    bytes += cover_bytes;
+    count += covers;
+    (bytes, count)
+}
+
+fn scan_orphan_thumbs(state: &AppState, delete: bool) -> (u64, usize) {
+    let root = state.config().thumb_root(&state.base);
+    let valid = state.db.all_thumb_keys();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for folder in ["images", "videos"] {
+        if let Ok(entries) = fs::read_dir(root.join(folder)) {
+            for entry in entries.flatten() {
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+    }
+    // 兼容旧版本混放在根目录的两位前缀缓存目录。
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let legacy_prefix =
+                name.len() == 2 && name.chars().all(|ch| ch.is_ascii_hexdigit());
+            if legacy_prefix && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+
+    let mut freed = 0u64;
+    let mut cleaned = 0usize;
+    for dir in dirs {
+        let Ok(files) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut removed_in_dir = false;
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().to_string();
+            if !name.ends_with(".jpg") {
+                continue;
+            }
+            let key = name.split('_').next().unwrap_or("");
+            if key.is_empty() || valid.contains(key) {
+                continue;
+            }
+            if delete {
+                freed += remove_file_counted(&file.path());
+                removed_in_dir = true;
+            } else {
+                freed += fs::metadata(file.path()).map(|meta| meta.len()).unwrap_or(0);
+            }
+            cleaned += 1;
+        }
+        if delete && removed_in_dir {
+            let _ = fs::remove_dir(&dir);
+        }
+    }
+    (freed, cleaned)
+}
+
+fn scan_orphan_covers(state: &AppState, delete: bool) -> (u64, usize) {
+    let cfg = state.config();
+    let zip_root = cfg.zip_cache_root(&state.base);
+    let render_spec = render_spec(&cfg);
+    let mut valid: HashSet<PathBuf> = HashSet::new();
+    for (_, fingerprint, cover_entry) in state.db.all_archive_cache_refs() {
+        let Some(idx) = cover_entry.filter(|idx| *idx >= 0) else {
+            continue;
+        };
+        valid.insert(archive_cover_path_at(
+            &zip_root,
+            &render_spec,
+            &fingerprint,
+            idx,
+        ));
+    }
+    let covers = zip_root.join("covers");
+    let Ok(prefixes) = fs::read_dir(&covers) else {
+        return (0, 0);
+    };
+    let mut freed = 0u64;
+    let mut cleaned = 0usize;
+    for prefix in prefixes.flatten() {
+        if !prefix.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(prefix.path()) else {
+            continue;
+        };
+        let mut removed_in_dir = false;
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("jpg") {
+                continue;
+            }
+            if valid.contains(&path) {
+                continue;
+            }
+            if delete {
+                freed += remove_file_counted(&path);
+                removed_in_dir = true;
+            } else {
+                freed += fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            }
+            cleaned += 1;
+        }
+        if delete && removed_in_dir {
+            let _ = fs::remove_dir(prefix.path());
+        }
+    }
+    (freed, cleaned)
+}
+
 fn cache_bytes_for_key(state: &AppState, key: &str) -> u64 {
     if key.is_empty() {
         return 0;

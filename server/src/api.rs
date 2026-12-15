@@ -4539,9 +4539,13 @@ async fn cache_measure(
             let st = state.clone();
             let (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned) =
                 tokio::task::spawn_blocking(move || {
-                    let (thumb_bytes, media_cleaned) = thumbs::missing_source_cache_bytes(&st);
-                    let (archive_bytes, archives_cleaned) =
+                    let (mut thumb_bytes, media_cleaned) = thumbs::missing_source_cache_bytes(&st);
+                    let (orphan_thumbs, _) = thumbs::orphan_cache_bytes(&st);
+                    thumb_bytes += orphan_thumbs;
+                    let (mut archive_bytes, archives_cleaned) =
                         archive_cache::missing_source_cache_bytes(&st);
+                    let (orphan_archives, _) = archive_cache::orphan_cache_bytes(&st);
+                    archive_bytes += orphan_archives;
                     (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned)
                 })
                 .await
@@ -4637,9 +4641,13 @@ async fn cache_orphan_clear(State(state): State<AppState>) -> ApiResult<Json<Jso
     let st = state.clone();
     let (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned) =
         tokio::task::spawn_blocking(move || {
-            let (thumb_bytes, media_cleaned) = thumbs::drop_missing_source_caches(&st);
-            let (archive_bytes, archives_cleaned) =
+            let (mut thumb_bytes, media_cleaned) = thumbs::drop_missing_source_caches(&st);
+            let (orphan_thumbs, _) = thumbs::drop_orphan_caches(&st);
+            thumb_bytes += orphan_thumbs;
+            let (mut archive_bytes, archives_cleaned) =
                 archive_cache::drop_missing_source_caches(&st);
+            let (orphan_archives, _) = archive_cache::drop_orphan_caches(&st);
+            archive_bytes += orphan_archives;
             (thumb_bytes, media_cleaned, archive_bytes, archives_cleaned)
         })
         .await

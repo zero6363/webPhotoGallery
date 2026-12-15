@@ -562,6 +562,69 @@ pub fn missing_source_cache_bytes(state: &AppState) -> (u64, usize) {
     (bytes, cleaned)
 }
 
+/// 清理没有任何压缩包记录对应的解压缓存目录。
+/// 目录被移出扫描范围后索引会删除、缓存故意保留，由设置页的
+/// “清理失效缓存”统一回收，避免重新加回目录后还要重新解压。
+pub fn drop_orphan_caches(state: &AppState) -> (u64, usize) {
+    scan_orphan_dirs(state, true)
+}
+
+/// 只统计不删除：与 `drop_orphan_caches` 对应。
+pub fn orphan_cache_bytes(state: &AppState) -> (u64, usize) {
+    scan_orphan_dirs(state, false)
+}
+
+fn scan_orphan_dirs(state: &AppState, delete: bool) -> (u64, usize) {
+    let root = state.config().zip_cache_root(&state.base);
+    let valid: std::collections::HashSet<String> = state
+        .db
+        .all_archive_cache_refs()
+        .iter()
+        .map(|(name, fingerprint, _)| cache_dir_name(name, fingerprint))
+        .collect();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return (0, 0);
+    };
+    let mut freed = 0u64;
+    let mut cleaned = 0usize;
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == "covers" {
+            continue;
+        }
+        if !looks_like_cache_dir(&name) || valid.contains(&name) {
+            continue;
+        }
+        let bytes = dir_size_bytes(&entry.path());
+        if delete {
+            if fs::remove_dir_all(entry.path()).is_ok() {
+                freed += bytes;
+                cleaned += 1;
+            }
+        } else {
+            freed += bytes;
+            cleaned += 1;
+        }
+    }
+    (freed, cleaned)
+}
+
+/// 解压缓存目录名固定是「名称_8 位指纹」，只按这个形状识别，
+/// 避免误删用户或旧版本放在缓存根下的其它目录。
+fn looks_like_cache_dir(name: &str) -> bool {
+    match name.rsplit_once('_') {
+        Some((base, suffix)) => {
+            !base.is_empty()
+                && suffix.len() == 8
+                && suffix.chars().all(|ch| ch.is_ascii_hexdigit())
+        }
+        None => false,
+    }
+}
+
 pub fn clear_all(state: &AppState) -> Result<u64> {
     let root = state.config().zip_cache_root(&state.base);
     let bytes = dir_size_bytes(&root);
