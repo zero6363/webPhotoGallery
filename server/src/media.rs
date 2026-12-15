@@ -18,7 +18,7 @@ pub fn thumb_key(path: &str, size: i64, mtime_ns: i64) -> String {
 }
 
 /// 只读取尺寸与方向。拍摄时间不再解析：列表统一使用文件创建时间和修改时间。
-pub fn probe_image(path: &Path) -> Probe {
+pub fn probe_image(path: &Path, ffmpeg: Option<&Path>) -> Probe {
     // 1 表示“无旋转/未发现 EXIF 方向”。新记录直接存 1，缩略图阶段就不必为了
     // 一张没有 EXIF 的普通照片再打开一次文件；旧记录仍是 0，才走回退解析。
     let mut probe = Probe {
@@ -45,9 +45,51 @@ pub fn probe_image(path: &Path) -> Probe {
         if let Ok((w, h)) = crate::heic::dimensions(path) {
             probe.width = w;
             probe.height = h;
+        } else if let Some((w, h)) = heif_size_via_ffprobe(path, ffmpeg) {
+            // 系统 HEIF 扩展不支持的 HEIC（如 10-bit）用 ffprobe 兜底读尺寸。
+            probe.width = w;
+            probe.height = h;
         }
     }
+    let _ = ffmpeg;
     probe
+}
+
+/// 系统 HEIF 扩展读不到尺寸时，用 ffprobe 兜底读 HEIC 宽高。
+#[cfg(windows)]
+fn heif_size_via_ffprobe(path: &Path, ffmpeg: Option<&Path>) -> Option<(u32, u32)> {
+    let ffmpeg = ffmpeg?;
+    let ffprobe = ffmpeg
+        .parent()
+        .map(|p| p.join("ffprobe.exe"))
+        .filter(|p| p.is_file())
+        .or_else(|| crate::state::find_in_path("ffprobe.exe"))?;
+    let mut cmd = std::process::Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "json",
+    ])
+    .arg(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let stream = json.get("streams")?.get(0)?;
+    let w = stream.get("width")?.as_u64()? as u32;
+    let h = stream.get("height")?.as_u64()? as u32;
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 fn read_orientation<R: BufRead + Seek>(reader: &mut R) -> Option<u8> {

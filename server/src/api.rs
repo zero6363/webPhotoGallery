@@ -294,6 +294,8 @@ struct SettingsView {
     lightbox_show_taken_at: bool,
     lightbox_show_created_at: bool,
     lightbox_show_folder: bool,
+    scan_time_policy: crate::config::ScanTimePolicy,
+    scan_disk_threshold: u32,
     version: &'static str,
 }
 
@@ -340,6 +342,10 @@ struct SettingsUpdate {
     lightbox_show_taken_at: Option<bool>,
     lightbox_show_created_at: Option<bool>,
     lightbox_show_folder: Option<bool>,
+    /// 全局自动扫描时段策略。
+    scan_time_policy: Option<crate::config::ScanTimePolicy>,
+    /// 磁盘繁忙阈值（百分比）。
+    scan_disk_threshold: Option<u32>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -408,6 +414,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/scan/status", get(scan_status))
         .route("/api/scan/summary", get(scan_summary))
         .route("/api/scan/cancel", post(scan_cancel))
+        .route("/api/scan/cancel-all", post(scan_cancel_all))
+        .route("/api/scan/queue/clear", post(scan_queue_clear))
+        .route("/api/scan/queue/{id}", axum::routing::delete(scan_queue_remove))
+        .route("/api/auto-scan/state", get(auto_scan_state))
         .route("/api/migrate/preview", post(migrate_preview))
         .route("/api/migrate/start", post(migrate_start))
         .route("/api/migrate/status", get(migrate_status))
@@ -3594,13 +3604,50 @@ async fn scan_cancel(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
     if status.phase == "cancelling" {
         return Ok(Json(json!({"ok": true, "status": status})));
     }
-    if !scan::cancel_scan(&state) {
+    if !scan::cancel_current(&state) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "当前没有正在运行的扫描；队列里的任务可以用「清空队列」取消",
+        ));
+    }
+    Ok(Json(json!({"ok": true, "status": scan::status(&state)})))
+}
+
+/// 全部停止：结束当前扫描并清空队列。
+async fn scan_cancel_all(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    if !scan::cancel_all(&state) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "当前没有正在运行或等待中的扫描",
         ));
     }
     Ok(Json(json!({"ok": true, "status": scan::status(&state)})))
+}
+
+async fn scan_queue_clear(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    if !scan::clear_queue(&state) {
+        return Err(ApiError::new(StatusCode::CONFLICT, "扫描队列已经是空的"));
+    }
+    Ok(Json(json!({"ok": true, "status": scan::status(&state)})))
+}
+
+async fn scan_queue_remove(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<u64>,
+) -> ApiResult<Json<JsonValue>> {
+    // 删不到不算错误：任务可能刚好被 worker 取走开始执行。
+    scan::remove_queued(&state, id);
+    Ok(Json(json!({"ok": true, "status": scan::status(&state)})))
+}
+
+/// 自动扫描的实时状态：每个根最近一次结果、下次尝试时间、磁盘占用、
+/// 监听器情况。设置页用它解释“为什么现在还没扫”。
+async fn auto_scan_state(State(state): State<AppState>) -> impl IntoResponse {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let mut payload = crate::auto_scan::state_snapshot(&state);
+    payload["watch"] = crate::watch::snapshot(&state);
+    (headers, Json(payload))
 }
 
 async fn update_check(State(state): State<AppState>) -> ApiResult<Json<crate::update::UpdateCheck>> {
@@ -3843,6 +3890,7 @@ fn settings_view(state: &AppState) -> SettingsView {
                 path: root.clone(),
                 photos: option.photos,
                 archives: option.archives,
+                auto: option.auto.clone(),
             }
         })
         .collect();
@@ -3893,6 +3941,8 @@ fn settings_view(state: &AppState) -> SettingsView {
         lightbox_show_taken_at: cfg.lightbox_show_taken_at,
         lightbox_show_created_at: cfg.lightbox_show_created_at,
         lightbox_show_folder: cfg.lightbox_show_folder,
+        scan_time_policy: cfg.scan_time_policy.clone(),
+        scan_disk_threshold: cfg.scan_disk_threshold,
         version: state.version,
     }
 }
@@ -4031,9 +4081,8 @@ fn fs_list_blocking(state: AppState, query: FsListQuery) -> ApiResult<Json<JsonV
 }
 
 fn same_scan_path(a: &str, b: &str) -> bool {
-    let left = a.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
-    let right = b.trim().replace('\\', "/").trim_end_matches('/').to_lowercase();
-    left == right
+    // 统一走 clean_path：既去不可见字符，也抹平尾随分隔符与大小写差异。
+    crate::config::scan_path_key_for_compare(a) == crate::config::scan_path_key_for_compare(b)
 }
 
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
@@ -4071,22 +4120,29 @@ async fn put_settings(
             password_changed = true;
         }
     }
+    let mut invalid_roots: Vec<JsonValue> = Vec::new();
     if let Some(roots) = payload.scan_roots {
-        let mut cleaned = Vec::new();
+        let mut cleaned: Vec<String> = Vec::new();
         for root in roots {
-            let trimmed = root.trim().to_string();
+            // 清洗不可见字符与尾随分隔符：地址栏复制出来的路径常带零宽空格，
+            // 按字面判断会“明明存在却说不存在”。
+            let trimmed = crate::config::clean_path(&root);
             if trimmed.is_empty() {
                 continue;
             }
-            let p = Path::new(&trimmed);
-            if !p.is_dir() {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("目录不存在或不可访问: {}", trimmed),
-                ));
+            if !cleaned
+                .iter()
+                .any(|r: &String| same_scan_path(r, &trimmed))
+            {
+                cleaned.push(trimmed.clone());
             }
-            if !cleaned.iter().any(|r: &String| r.eq_ignore_ascii_case(&trimmed)) {
-                cleaned.push(trimmed);
+            // 目录暂时不可用（移动盘未插、网络盘未连）不再阻塞保存：
+            // 记入 invalid_roots 交给前端逐条标红，可用性在扫描时再判断。
+            if !Path::new(&trimmed).is_dir() {
+                invalid_roots.push(json!({
+                    "path": trimmed,
+                    "reason": "目录不存在或不可访问",
+                }));
             }
         }
         cfg.scan_roots = cleaned;
@@ -4140,9 +4196,18 @@ async fn put_settings(
                 .map(|option| option.archives)
                 .or_else(|| existing.map(|option| option.archives))
                 .unwrap_or(cfg.scan_archives),
+            auto: supplied
+                .map(|option| option.auto.clone())
+                .or_else(|| existing.map(|option| option.auto.clone()))
+                .unwrap_or_default(),
         });
     }
     cfg.scan_root_options = next_root_options;
+    // 收敛前端提交：旧 daily_times 迁移到 schedules，校验周期/时刻、去重上限。
+    cfg.normalize_auto_rules();
+    for option in &mut cfg.scan_root_options {
+        option.auto.schedules.truncate(16);
+    }
     if let Some(v) = payload.page_size {
         cfg.page_size = v.clamp(10, 500);
     }
@@ -4280,6 +4345,36 @@ async fn put_settings(
     if let Some(v) = payload.lightbox_show_folder {
         cfg.lightbox_show_folder = v;
     }
+    if let Some(mut policy) = payload.scan_time_policy {
+        let normalize = |list: Vec<String>| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for item in list {
+                let value = item.trim().to_string();
+                if value.is_empty() || out.contains(&value) {
+                    continue;
+                }
+                out.push(value);
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+            out
+        };
+        policy.allow = normalize(policy.allow);
+        policy.deny = normalize(policy.deny);
+        let mut bad = crate::auto_scan::invalid_windows(&policy.allow);
+        bad.extend(crate::auto_scan::invalid_windows(&policy.deny));
+        if !bad.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("时段格式应为 HH:MM-HH:MM：{}", bad.join("、")),
+            ));
+        }
+        cfg.scan_time_policy = policy;
+    }
+    if let Some(v) = payload.scan_disk_threshold {
+        cfg.scan_disk_threshold = v.clamp(0, 100);
+    }
 
     cfg.ensure_dirs(&state.base)?;
     cfg.save(&state.base)?;
@@ -4345,6 +4440,7 @@ async fn put_settings(
         "thumb_cache_error": thumb_cache_error,
         "scan_scope_pruned_media": scan_scope_pruned_media,
         "scan_scope_pruned_archives": scan_scope_pruned_archives,
+        "invalid_roots": invalid_roots,
         "settings": settings_view(&state),
     })))
 }

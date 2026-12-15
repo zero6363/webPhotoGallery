@@ -92,6 +92,28 @@ pub fn decode(path: &Path) -> Result<DynamicImage> {    unsafe {
     }
 }
 
+/// 系统 HEIF 扩展解不开时的兜底：用 ffmpeg 把首帧解成 PNG 再交给 image 解析。
+/// 适合 10-bit、带 HDR 增益图等 WIC 不支持的 HEIC；不要求系统安装 HEIF 扩展。
+pub fn decode_via_ffmpeg(ffmpeg: &Path, path: &Path) -> Result<DynamicImage> {
+    use std::process::Command;
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-loglevel", "error", "-noautorotate", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let output = cmd.output().context("启动 ffmpeg 解码 HEIF 失败")?;
+    if !output.status.success() || output.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail: String = stderr.trim().chars().take(160).collect();
+        anyhow::bail!("ffmpeg 解码 HEIF 失败：{detail}");
+    }
+    image::load_from_memory(&output.stdout).context("解析 ffmpeg 输出的 HEIF 图片失败")
+}
+
 pub fn decode_bytes(bytes: &[u8], hint: &str) -> Result<DynamicImage> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

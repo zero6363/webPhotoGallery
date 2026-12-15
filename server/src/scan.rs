@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::db::{ArchiveEntryRow, MediaFull, MediaUpsert};
 use crate::media;
-use crate::state::{AppState, ScanStatus, ScanSummary};
+use crate::state::{AppState, JobOrigin, QueueItem, ScanJob, ScanStatus, ScanSummary};
 use crate::thumbs;
 use crate::util;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,12 +20,31 @@ enum ScanOutcome {
 }
 
 pub fn start_scan(state: &AppState, path: Option<String>) -> bool {
+    enqueue_scan(state, path, JobOrigin::Manual)
+}
+
+fn queue_items(queue: &VecDeque<ScanJob>) -> Vec<QueueItem> {
+    queue
+        .iter()
+        .map(|job| QueueItem {
+            id: job.id,
+            label: scan_scope_label(job.path.as_deref()),
+            origin: job.origin.as_str(),
+            origin_label: job.origin.label(),
+            requested_at: job.requested_at,
+        })
+        .collect()
+}
+
+/// 把一次扫描加入队列。手动与自动扫描共用同一个队列，
+/// 所以自动任务不会和手动任务并行抢磁盘。
+pub fn enqueue_scan(state: &AppState, path: Option<String>, origin: JobOrigin) -> bool {
     // 上一次扫描还在终止收尾时不允许再入队，避免新旧任务共用取消标志。
     if state.scan_cancel_requested.load(Ordering::Acquire) {
         return false;
     }
     let requested = path
-        .map(|value| value.trim().trim_end_matches(['\\', '/']).to_string())
+        .map(|value| crate::config::clean_path(&value))
         .filter(|value| !value.is_empty());
     if let Some(target) = &requested {
         if !Path::new(target).is_dir() {
@@ -34,7 +53,7 @@ pub fn start_scan(state: &AppState, path: Option<String>) -> bool {
     }
 
     let label = scan_scope_label(requested.as_deref());
-    let labels = {
+    let items = {
         let Ok(mut queue) = state.scan_queue.lock() else {
             return false;
         };
@@ -46,31 +65,33 @@ pub fn start_scan(state: &AppState, path: Option<String>) -> bool {
         if active_same
             || queue
                 .iter()
-                .any(|queued| scan_scope_label(queued.as_deref()) == label)
+                .any(|job| scan_scope_label(job.path.as_deref()) == label)
         {
             return true;
         }
-        queue.push_back(requested.clone());
-        queue
-            .iter()
-            .map(|queued| scan_scope_label(queued.as_deref()))
-            .collect::<Vec<_>>()
+        let id = state.scan_job_seq.fetch_add(1, Ordering::AcqRel);
+        let epoch = state.scan_queue_epoch.load(Ordering::Acquire);
+        queue.push_back(ScanJob {
+            id,
+            path: requested.clone(),
+            origin,
+            requested_at: util::now_unix(),
+            epoch,
+        });
+        queue_items(&queue)
     };
 
     state.set_scan_status(|status| {
         // 没有运行中的任务时，队列里的第一个任务马上会成为当前任务，
         // 界面只展示真正还在等待的任务。
-        let waiting: Vec<String> = if status.running {
-            labels.clone()
-        } else {
-            labels.iter().skip(1).cloned().collect()
-        };
+        let skip = if status.running { 0 } else { 1 };
+        let waiting: Vec<QueueItem> = items.iter().skip(skip).cloned().collect();
         status.queued = waiting.len();
         status.queue = waiting;
         if !status.running {
             status.scope = label.clone();
             status.phase = "queued".into();
-            status.message = format!("已加入扫描队列：{}", label);
+            status.message = format!("已加入扫描队列：{}（{}触发）", label, origin.label());
         }
     });
 
@@ -81,35 +102,114 @@ pub fn start_scan(state: &AppState, path: Option<String>) -> bool {
     true
 }
 
-/// 终止当前扫描或清空尚未开始的扫描队列。
-/// 正在扫描时只设置取消标志并清空队列；扫描线程会在安全边界保留已完成的
-/// 索引写入后退出，不执行剩余的清理和收尾。
-pub fn cancel_scan(state: &AppState) -> bool {
-    let (running, queued, phase) = state
-        .scan
-        .lock()
-        .map(|s| (s.running, s.queued, s.phase.clone()))
-        .unwrap_or((false, 0, String::new()));
-    if !running && queued == 0 && phase != "queued" && phase != "cancelling" {
+/// 只停止当前正在执行的扫描，队列里的其它任务保留并继续执行。
+pub fn cancel_current(state: &AppState) -> bool {
+    let running = state.scan.lock().map(|s| s.running).unwrap_or(false);
+    if !running {
         return false;
     }
+    state.scan_cancel_requested.store(true, Ordering::Release);
+    state.set_scan_status(|s| {
+        s.phase = "cancelling".into();
+        s.message = "正在停止当前扫描：当前文件处理完后停止，已完成的进度会保留，队列中其它任务继续".into();
+    });
+    true
+}
+
+/// 清空尚未开始的扫描队列；正在执行的扫描不受影响。
+pub fn clear_queue(state: &AppState) -> bool {
+    let removed = {
+        let Ok(mut queue) = state.scan_queue.lock() else {
+            return false;
+        };
+        let count = queue.len();
+        if count > 0 {
+            queue.clear();
+            // 递增代次，让已经被 worker 弹出但尚未开始的任务作废。
+            state.scan_queue_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+        count
+    };
+    if removed == 0 {
+        return false;
+    }
+    state.set_scan_status(|s| {
+        s.queued = 0;
+        s.queue.clear();
+        if !s.running {
+            s.phase = "cancelled".into();
+            s.cancelled = true;
+            s.scope.clear();
+            s.current.clear();
+            s.finished_at = Some(util::now_local_string());
+        }
+        s.message = format!("已清空扫描队列：{removed} 个等待中的任务已取消");
+    });
+    true
+}
+
+/// 删除队列中的单个任务（按 id）。删不到返回 false——
+/// 通常意味着它刚好被 worker 取走开始执行了，前端按“已经在跑”处理即可。
+pub fn remove_queued(state: &AppState, id: u64) -> bool {
+    let removed = {
+        let Ok(mut queue) = state.scan_queue.lock() else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|job| job.id != id);
+        before != queue.len()
+    };
+    if !removed {
+        return false;
+    }
+    let items = state
+        .scan_queue
+        .lock()
+        .map(|queue| queue_items(&queue))
+        .unwrap_or_default();
+    state.set_scan_status(|s| {
+        s.queued = items.len();
+        s.queue = items;
+        if !s.running && s.queued == 0 {
+            s.phase = "cancelled".into();
+            s.cancelled = true;
+        }
+    });
+    true
+}
+
+/// 停止当前扫描并清空整个队列。
+pub fn cancel_all(state: &AppState) -> bool {
+    let (running, queued) = state
+        .scan
+        .lock()
+        .map(|s| (s.running, s.queued))
+        .unwrap_or((false, 0));
+    if !running && queued == 0 {
+        return false;
+    }
+    let removed = {
+        let Ok(mut queue) = state.scan_queue.lock() else {
+            return false;
+        };
+        let count = queue.len();
+        queue.clear();
+        state.scan_queue_epoch.fetch_add(1, Ordering::AcqRel);
+        count
+    };
 
     if running {
         state.scan_cancel_requested.store(true, Ordering::Release);
-        if let Ok(mut queue) = state.scan_queue.lock() {
-            queue.clear();
-        }
         state.set_scan_status(|s| {
             s.phase = "cancelling".into();
-            s.message = "正在终止扫描：当前文件完成后停止，已完成的进度会保留".into();
+            s.message = format!(
+                "正在停止全部扫描：当前文件处理完后停止，另有 {removed} 个等待中的任务已取消"
+            );
             s.queued = 0;
             s.queue.clear();
         });
     } else {
         state.scan_cancel_requested.store(false, Ordering::Release);
-        if let Ok(mut queue) = state.scan_queue.lock() {
-            queue.clear();
-        }
         state.set_scan_status(|s| {
             s.running = false;
             s.phase = "cancelled".into();
@@ -117,8 +217,9 @@ pub fn cancel_scan(state: &AppState) -> bool {
             s.queued = 0;
             s.queue.clear();
             s.current.clear();
+            s.scope.clear();
             s.finished_at = Some(util::now_local_string());
-            s.message = "已终止扫描队列：尚未开始的任务已取消".into();
+            s.message = "已全部停止：等待中的扫描任务已取消".into();
         });
     }
     true
@@ -341,7 +442,8 @@ fn generate_scan_thumb(
                 } else {
                     s.image_thumb_ms += elapsed;
                 }
-                append_scan_warning(s, format!("{}生成失败 {}：{}", label, name, err));
+                // {:#} 展开 anyhow 的完整错误链，避免只剩最外层“系统 HEIF 解码失败”看不到原因。
+                append_scan_warning(s, format!("{}生成失败 {}：{:#}", label, name, err));
             });
         }
     }
@@ -436,6 +538,7 @@ fn scan_queue_worker(state: AppState) {
             queue.pop_front()
         };
         let Some(job) = job else {
+            state.scan_current_job.lock().ok().map(|mut slot| *slot = None);
             state.set_scan_status(|s| {
                 s.running = false;
                 s.queued = 0;
@@ -462,43 +565,55 @@ fn scan_queue_worker(state: AppState) {
             break;
         };
 
-        // 终止请求可能发生在上一次扫描刚结束、任务已经从队列弹出的瞬间。
-        // 此时不要启动新扫描，直接收尾为已终止。
-        if state.scan_cancel_requested.swap(false, Ordering::AcqRel) {
-            if let Ok(mut queue) = state.scan_queue.lock() {
-                queue.clear();
-            }
-            state.set_scan_status(|s| {
-                s.running = false;
-                s.phase = "cancelled".into();
-                s.cancelled = true;
-                s.queued = 0;
-                s.queue.clear();
-                s.current.clear();
-                s.finished_at = Some(util::now_local_string());
-                s.message = "已终止扫描：任务在开始前被取消".into();
-            });
-            state.scan_worker_running.store(false, Ordering::Release);
-            break;
+        // 队列被清空（清空队列 / 全部停止）后，代次会前进；
+        // 已经被弹出但还没开始的任务直接作废，不再启动。
+        if job.epoch != state.scan_queue_epoch.load(Ordering::Acquire) {
+            continue;
         }
 
-        let labels = {
+        // 「停止当前」可能发生在两个任务之间：这时的取消标志属于刚结束的
+        // 那个任务，清掉后继续执行队列里的下一个，不吞掉别人的任务。
+        if state.scan_cancel_requested.swap(false, Ordering::AcqRel) {
+            let queued = state
+                .scan_queue
+                .lock()
+                .map(|queue| queue.len())
+                .unwrap_or(0);
+            if queued == 0 {
+                state.set_scan_status(|s| {
+                    s.running = false;
+                    s.phase = "cancelled".into();
+                    s.cancelled = true;
+                    s.queued = 0;
+                    s.queue.clear();
+                    s.current.clear();
+                    s.finished_at = Some(util::now_local_string());
+                    s.message = "已停止扫描：任务在开始前被取消".into();
+                });
+                state.scan_worker_running.store(false, Ordering::Release);
+                break;
+            }
+        }
+
+        let items = {
             let Ok(queue) = state.scan_queue.lock() else {
                 continue;
             };
-            queue
-                .iter()
-                .map(|queued| scan_scope_label(queued.as_deref()))
-                .collect::<Vec<_>>()
+            queue_items(&queue)
         };
-        let scope = scan_scope_label(job.as_deref());
+        let scope = scan_scope_label(job.path.as_deref());
+        if let Ok(mut slot) = state.scan_current_job.lock() {
+            *slot = Some(job.clone());
+        }
         state.set_scan_status(|s| {
             s.running = true;
             s.phase = "collect".into();
             s.cancelled = false;
             s.scope = scope.clone();
-            s.queued = labels.len();
-            s.queue = labels;
+            s.origin = job.origin.as_str();
+            s.origin_label = job.origin.label();
+            s.queued = items.len();
+            s.queue = items;
             s.total = 0;
             s.done = 0;
             s.added = 0;
@@ -536,7 +651,8 @@ fn scan_queue_worker(state: AppState) {
             s.finished_at = None;
         });
 
-        let outcome = match scan_worker(&state, job.as_deref().map(Path::new)) {
+        let started = Instant::now();
+        let outcome = match scan_worker(&state, job.path.as_deref().map(Path::new)) {
             Ok(outcome) => outcome,
             Err(err) => {
                 state.set_scan_status(|s| {
@@ -549,35 +665,52 @@ fn scan_queue_worker(state: AppState) {
             }
         };
         state.refresh_scan_counts();
+        crate::auto_scan::record_scan_finished(
+            &state,
+            job.path.as_deref(),
+            job.origin,
+            outcome == ScanOutcome::Cancelled,
+            started.elapsed().as_millis() as u64,
+        );
+        if let Ok(mut slot) = state.scan_current_job.lock() {
+            *slot = None;
+        }
 
+        // 「停止当前」只结束当前任务：清掉标志后继续跑队列里剩下的任务。
         if outcome == ScanOutcome::Cancelled {
-            // 清理取消标志并保证队列不会在下一次循环被重新拾起。
             state.scan_cancel_requested.store(false, Ordering::Release);
-            if let Ok(mut queue) = state.scan_queue.lock() {
-                queue.clear();
+            let items = state
+                .scan_queue
+                .lock()
+                .map(|queue| queue_items(&queue))
+                .unwrap_or_default();
+            if items.is_empty() {
+                state.set_scan_status(|s| {
+                    s.running = false;
+                    s.phase = "cancelled".into();
+                    s.cancelled = true;
+                    s.queued = 0;
+                    s.queue.clear();
+                    s.finished_at = Some(util::now_local_string());
+                    s.message = "已停止当前扫描：已完成的进度保留".into();
+                });
+                state.scan_worker_running.store(false, Ordering::Release);
+                break;
             }
             state.set_scan_status(|s| {
-                s.running = false;
-                s.phase = "cancelled".into();
-                s.cancelled = true;
-                s.queued = 0;
-                s.queue.clear();
-                s.finished_at = Some(util::now_local_string());
+                s.running = true;
+                s.queued = items.len();
+                s.queue = items;
+                s.message = "已停止当前扫描，继续执行队列中的下一个任务…".into();
             });
-            state.scan_worker_running.store(false, Ordering::Release);
-            break;
+            continue;
         }
         state.scan_cancel_requested.store(false, Ordering::Release);
 
         let remaining = state
             .scan_queue
             .lock()
-            .map(|queue| {
-                queue
-                    .iter()
-                    .map(|queued| scan_scope_label(queued.as_deref()))
-                    .collect::<Vec<_>>()
-            })
+            .map(|queue| queue_items(&queue))
             .unwrap_or_default();
         if remaining.is_empty() {
             state.set_scan_status(|s| {
@@ -1623,7 +1756,7 @@ fn prepare_media(
     let probe = if kind == "video" {
         media::probe_video(path, state.ffmpeg_path().as_deref())
     } else {
-        media::probe_image(path)
+        media::probe_image(path, state.ffmpeg_path().as_deref())
     };
     let probe_ms = probe_started.elapsed().as_millis() as u64;
     // 旧库第一次扫描只回填 mtime_ns，继续复用旧缓存键，避免全库重新生成缩略图。
@@ -1706,4 +1839,92 @@ pub fn status(state: &AppState) -> ScanStatus {
 /// 顶部状态按钮使用的轻量快照；不包含队列与耗时明细。
 pub fn summary(state: &AppState) -> ScanSummary {
     state.scan_summary()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn temp_state(tag: &str) -> (AppState, PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "gallery-scan-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = AppState::new(base.clone(), Config::default()).unwrap();
+        (state, base)
+    }
+
+    fn push_job(state: &AppState, path: Option<String>) -> u64 {
+        let id = state.scan_job_seq.fetch_add(1, Ordering::AcqRel);
+        let epoch = state.scan_queue_epoch.load(Ordering::Acquire);
+        state
+            .scan_queue
+            .lock()
+            .unwrap()
+            .push_back(ScanJob {
+                id,
+                path,
+                origin: JobOrigin::Interval,
+                requested_at: util::now_unix(),
+                epoch,
+            });
+        id
+    }
+
+    #[test]
+    fn clear_queue_bumps_epoch_and_empties_queue() {
+        let (state, base) = temp_state("clear");
+        push_job(&state, Some(r"D:\Photos".into()));
+        push_job(&state, Some(r"D:\Books".into()));
+        let before = state.scan_queue_epoch.load(Ordering::Acquire);
+
+        assert!(clear_queue(&state));
+        assert!(state.scan_queue.lock().unwrap().is_empty());
+        assert_eq!(state.scan_queue_epoch.load(Ordering::Acquire), before + 1);
+
+        // 空队列再清一次视为无效操作，避免前端反复弹错误。
+        assert!(!clear_queue(&state));
+        drop(state);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn removing_single_queued_job_keeps_the_rest() {
+        let (state, base) = temp_state("remove");
+        let first = push_job(&state, Some(r"D:\Photos".into()));
+        push_job(&state, Some(r"D:\Books".into()));
+
+        assert!(remove_queued(&state, first));
+        let queue = state.scan_queue.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_ne!(queue.front().unwrap().id, first);
+        drop(queue);
+
+        // 删一个不存在的 id 不算错误，agent 侧只需按“已经在跑了”处理。
+        assert!(!remove_queued(&state, 99_999));
+        drop(state);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn cancel_all_stops_running_and_clears_queue() {
+        let (state, base) = temp_state("cancel-all");
+        push_job(&state, Some(r"D:\Photos".into()));
+        state.scan.lock().unwrap().running = true;
+        state.scan.lock().unwrap().queued = 1;
+
+        assert!(cancel_all(&state));
+        assert!(state.scan_cancel_requested.load(Ordering::Acquire));
+        assert!(state.scan_queue.lock().unwrap().is_empty());
+        assert_eq!(state.scan.lock().unwrap().phase, "cancelling");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(base);
+    }
 }

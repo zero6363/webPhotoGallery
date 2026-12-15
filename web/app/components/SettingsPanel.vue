@@ -17,8 +17,51 @@ function effectiveRootOptions(data: Settings): ScanRootOption[] {
       path,
       photos: option?.photos ?? data.scan_photos,
       archives: option?.archives ?? data.scan_archives,
+      auto: normalizeAutoRule(option?.auto)
     }
   })
+}
+
+const WEEKDAY_LABELS = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+function weekdayLabel(day: number) {
+  return WEEKDAY_LABELS[day] || String(day)
+}
+
+function normalizeAutoRule(rule?: Partial<AutoScanRule>): AutoScanRule {
+  const schedules: AutoScanSchedule[] = []
+  const seen = new Set<string>()
+  const add = (kind: string, day: number, time: string) => {
+    const t = String(time || '').trim()
+    if (!/^\d{2}:\d{2}$/.test(t)) return
+    let d = 0
+    if (kind === 'weekly') {
+      d = Number(day)
+      if (!Number.isInteger(d) || d < 1 || d > 7) return
+    } else if (kind === 'monthly') {
+      d = Number(day)
+      if (!Number.isInteger(d) || d < 1 || d > 31) return
+    } else if (kind !== 'daily') {
+      return
+    }
+    const key = `${kind}|${d}|${t}`
+    if (seen.has(key)) return
+    seen.add(key)
+    schedules.push({ kind: kind as AutoScanSchedule['kind'], day: d, time: t })
+  }
+  for (const item of rule?.schedules ?? []) add(item.kind, item.day, item.time)
+  // 兼容旧配置：daily_times 迁移为每天的定时规则。
+  for (const time of rule?.daily_times ?? []) add('daily', 0, time)
+  schedules.sort((a, b) =>
+    a.kind.localeCompare(b.kind) || a.day - b.day || a.time.localeCompare(b.time)
+  )
+  return {
+    interval_minutes: Math.max(0, Math.min(10080, Number(rule?.interval_minutes) || 0)),
+    interval_days: Math.max(0, Math.min(365, Number(rule?.interval_days) || 0)),
+    schedules: schedules.slice(0, 16),
+    daily_times: [],
+    watch: rule?.watch === true
+  }
 }
 
 const props = withDefaults(defineProps<{ mode?: 'common' | 'desktop' }>(), { mode: 'common' })
@@ -38,7 +81,7 @@ function rootScanBusy(path: string) {
   ) return false
   const target = normalizedScanPath(path)
   if (normalizedScanPath(scan.status.value.scope || '') === target) return true
-  return scan.status.value.queue.some((item) => normalizedScanPath(item) === target)
+  return scan.status.value.queue.some((item) => normalizedScanPath(item.label) === target)
 }
 
 async function rescanRoot(path: string) {
@@ -90,6 +133,8 @@ interface Settings {
   lightbox_show_taken_at: boolean
   lightbox_show_created_at: boolean
   lightbox_show_folder: boolean
+  scan_time_policy: ScanTimePolicy
+  scan_disk_threshold: number
   version: string
 }
 
@@ -97,6 +142,27 @@ interface ScanRootOption {
   path: string
   photos: boolean
   archives: boolean
+  auto: AutoScanRule
+}
+
+interface AutoScanSchedule {
+  kind: 'daily' | 'weekly' | 'monthly'
+  day: number
+  time: string
+}
+
+interface AutoScanRule {
+  interval_minutes: number
+  interval_days: number
+  schedules: AutoScanSchedule[]
+  daily_times: string[]
+  watch: boolean
+}
+
+interface ScanTimePolicy {
+  enabled: boolean
+  allow: string[]
+  deny: string[]
 }
 
 interface FfmpegResult {
@@ -317,6 +383,11 @@ const refreshConfirmOpen = ref(false)
 const message = ref('')
 const error = ref('')
 const newRoot = ref('')
+const invalidRoots = ref<{ path: string; reason: string }[]>([])
+const invalidRootKeys = computed(() => new Set(invalidRoots.value.map((item) => pathKey(item.path))))
+function rootUnreachable(path: string) {
+  return invalidRootKeys.value.has(pathKey(path))
+}
 const newPassword = ref('')
 const passwordEnabled = ref(false)
 const clearPassword = ref(false)
@@ -401,6 +472,7 @@ const UPDATE_CHECK_AT_KEY = 'gallery.update_checked_at'
 const UPDATE_CHECK_SESSION_KEY = 'gallery.update_checked_session'
 const UPDATE_CHECK_POLL_MS = 30 * 60 * 1000
 let autoCheckTimer: ReturnType<typeof setInterval> | null = null
+let autoScanTimer: ReturnType<typeof setInterval> | null = null
 const browserAddress = computed(() => {
   if (server.value?.lan_url) return server.value.lan_url
   if (server.value?.local_url) return server.value.local_url
@@ -756,7 +828,9 @@ function formSnapshot() {
     ...form,
     passwordEnabled: passwordEnabled.value,
     newPassword: newPassword.value,
-    clearPassword: clearPassword.value
+    clearPassword: clearPassword.value,
+    allowWindows: allowWindows.value,
+    denyWindows: denyWindows.value
   })
 }
 
@@ -871,7 +945,9 @@ const form = reactive({
   lightbox_show_dimensions: true,
   lightbox_show_taken_at: true,
   lightbox_show_created_at: true,
-  lightbox_show_folder: false
+  lightbox_show_folder: false,
+  scan_time_policy: { enabled: false, allow: [] as string[], deny: [] as string[] },
+  scan_disk_threshold: 70
 })
 
 const originalImageMode = computed(() => form.gallery_image_mode === 'original')
@@ -948,7 +1024,13 @@ async function load() {
       lightbox_show_dimensions: data.lightbox_show_dimensions !== false,
       lightbox_show_taken_at: data.lightbox_show_taken_at === true,
       lightbox_show_created_at: data.lightbox_show_created_at !== false,
-      lightbox_show_folder: data.lightbox_show_folder === true
+      lightbox_show_folder: data.lightbox_show_folder === true,
+      scan_time_policy: {
+        enabled: data.scan_time_policy?.enabled === true,
+        allow: Array.isArray(data.scan_time_policy?.allow) ? [...data.scan_time_policy.allow] : [],
+        deny: Array.isArray(data.scan_time_policy?.deny) ? [...data.scan_time_policy.deny] : []
+      },
+      scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(data.scan_disk_threshold) || 0)))
     })
     passwordEnabled.value = data.password_required
     newPassword.value = ''
@@ -971,6 +1053,222 @@ async function loadCache() {
   } catch {
     // 缓存信息不是关键路径
   }
+}
+
+interface AutoScanRecord {
+  path: string
+  last_run_at: number | null
+  last_result: string
+  last_error: string
+  last_ms: number
+  last_trigger: string
+  fail_streak: number
+  defer_streak: number
+  defer_until: number | null
+  next_try_at: number | null
+  note: string
+  watch_pending: boolean
+  history?: AutoHistoryEntry[]
+}
+
+interface AutoHistoryEntry {
+  at: number
+  trigger: string
+  result: string
+  ms: number
+  note: string
+}
+
+interface AutoScanStatePayload {
+  records: Record<string, AutoScanRecord>
+  disk_percent: number
+  disk_busy: boolean
+  disk_available: boolean
+  disk_note: string
+  last_tick_at: number | null
+  watch?: {
+    watching: string[]
+    errors: Record<string, string>
+    skipped: Record<string, string>
+  }
+}
+
+const autoScan = ref<AutoScanStatePayload | null>(null)
+
+async function loadAutoScan() {
+  try {
+    autoScan.value = await api<AutoScanStatePayload>('/api/auto-scan/state', { timeout: 8000 })
+  } catch {
+    // 自动扫描状态只用于展示，失败不影响设置本身
+  }
+}
+
+const historyOpen = ref(false)
+const historyRootKey = ref('')
+
+interface HistoryRow extends AutoHistoryEntry {
+  path: string
+}
+
+const historyRows = computed<HistoryRow[]>(() => {
+  const records = autoScan.value?.records ?? {}
+  const rows: HistoryRow[] = []
+  for (const [key, record] of Object.entries(records)) {
+    if (historyRootKey.value && key !== historyRootKey.value) continue
+    for (const item of record.history ?? []) rows.push({ ...item, path: record.path || key })
+  }
+  return rows.sort((a, b) => b.at - a.at).slice(0, 100)
+})
+
+async function openHistory() {
+  historyRootKey.value = ''
+  await loadAutoScan()
+  historyOpen.value = true
+}
+
+const HISTORY_TRIGGERS: Record<string, string> = {
+  interval: '间隔（分钟）',
+  interval_days: '间隔（天）',
+  scheduled: '定时扫描',
+  daily: '定时扫描',
+  watch: '文件变化',
+  policy: '时段策略',
+  manual: '手动'
+}
+
+function historyTriggerLabel(trigger: string) {
+  return HISTORY_TRIGGERS[trigger] || trigger || '—'
+}
+
+function historyResultLabel(result: string) {
+  if (result === 'ok') return '完成'
+  if (result === 'error') return '失败'
+  if (result === 'cancelled') return '被停止'
+  return '跳过'
+}
+
+function fmtFullTime(secs: number) {
+  if (!secs) return '—'
+  const date = new Date(secs * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function fmtDuration(ms: number) {
+  if (!ms) return '—'
+  if (ms < 1000) return `${ms} 毫秒`
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)} 秒`
+  return `${Math.floor(ms / 60000)} 分 ${Math.round((ms % 60000) / 1000)} 秒`
+}
+
+function fmtTime(secs: number | null | undefined) {
+  if (!secs) return '—'
+  const date = new Date(secs * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getMonth() + 1}/${date.getDate()} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+function onScheduleKindChange(slot: AutoScanSchedule) {
+  slot.day = slot.kind === 'daily' ? 0 : 1
+}
+
+function rootAutoEnabled(rule?: AutoScanRule) {
+  if (!rule) return false
+  return rule.interval_minutes > 0 || rule.interval_days > 0 || rule.schedules.length > 0 || rule.watch
+}
+
+function autoStateText(path: string) {
+  const record = autoScan.value?.records?.[pathKey(path)]
+  if (!record) return '还没有运行记录；保存设置后由后台调度器接管'
+  const parts: string[] = []
+  if (record.note) parts.push(record.note)
+  if (record.last_run_at) {
+    const resultText =
+      record.last_result === 'ok'
+        ? '完成'
+        : record.last_result === 'error'
+          ? '失败'
+          : record.last_result === 'cancelled'
+            ? '被停止'
+            : '跳过'
+    parts.push(`上次 ${fmtTime(record.last_run_at)} ${resultText}`)
+  }
+  if (record.next_try_at) parts.push(`下次 ${fmtTime(record.next_try_at)}`)
+  if (record.fail_streak >= 3) parts.push(`连续失败 ${record.fail_streak} 次，间隔已翻倍`)
+  return parts.join(' · ')
+}
+
+const diskStateText = computed(() => {
+  const auto = autoScan.value
+  if (!auto) return '磁盘占用：等待采样'
+  if (!auto.disk_available) return auto.disk_note || '磁盘占用不可用，自动扫描不做磁盘门控'
+  const percent = Math.round(auto.disk_percent)
+  return `磁盘占用 ${percent}%（% Disk Time），${auto.disk_busy ? `超过 ${form.scan_disk_threshold}% 阈值，自动扫描会推迟` : '低于阈值，可以自动扫描'}`
+})
+
+const watchErrorText = computed(() => {
+  const watch = autoScan.value?.watch
+  if (!watch) return ''
+  const entries = Object.entries(watch.errors ?? {})
+  const skipped = Object.entries(watch.skipped ?? {})
+  if (!entries.length && !skipped.length) return ''
+  const parts: string[] = []
+  for (const [path, reason] of entries.slice(0, 2)) parts.push(`${path}：${reason}`)
+  for (const [path, reason] of skipped.slice(0, 2)) parts.push(`${path}：${reason}`)
+  return parts.join('；')
+})
+
+interface TimeWindowRow {
+  start: string
+  end: string
+}
+
+const MAX_WINDOWS = 8
+
+function rowsFromWindows(list: string[]): TimeWindowRow[] {
+  return (list ?? []).slice(0, MAX_WINDOWS).map((item) => {
+    const [start, end] = String(item).split('-')
+    return {
+      start: /^\d{2}:\d{2}$/.test(start ?? '') ? start : '00:00',
+      end: /^\d{2}:\d{2}$/.test(end ?? '') ? end : '00:00'
+    }
+  })
+}
+
+function windowsFromRows(rows: TimeWindowRow[]): string[] {
+  return rows
+    .filter((row) => /^\d{2}:\d{2}$/.test(row.start) && /^\d{2}:\d{2}$/.test(row.end))
+    .map((row) => `${row.start}-${row.end}`)
+}
+
+const allowWindows = ref<TimeWindowRow[]>([])
+const denyWindows = ref<TimeWindowRow[]>([])
+
+watch(
+  () => form.scan_time_policy.allow,
+  (list) => { allowWindows.value = rowsFromWindows(list) },
+  { immediate: true }
+)
+watch(
+  () => form.scan_time_policy.deny,
+  (list) => { denyWindows.value = rowsFromWindows(list) },
+  { immediate: true }
+)
+
+function addWindow(target: 'allow' | 'deny') {
+  const rows = target === 'allow' ? allowWindows : denyWindows
+  if (rows.value.length >= MAX_WINDOWS) return
+  rows.value.push({ start: '02:00', end: '06:00' })
+}
+
+function removeWindow(target: 'allow' | 'deny', index: number) {
+  const rows = target === 'allow' ? allowWindows : denyWindows
+  rows.value.splice(index, 1)
+}
+
+function syncWindows() {
+  form.scan_time_policy.allow = windowsFromRows(allowWindows.value)
+  form.scan_time_policy.deny = windowsFromRows(denyWindows.value)
 }
 
 async function loadServerInfo() {
@@ -1174,13 +1472,20 @@ function addRoot() {
   const path = newRoot.value.trim()
   if (!path) return
   if (!form.scan_root_options.some((root) => pathKey(root.path) === pathKey(path))) {
-    form.scan_root_options.push({ path, photos: true, archives: true })
+    form.scan_root_options.push({
+      path,
+      photos: true,
+      archives: true,
+      auto: normalizeAutoRule()
+    })
   }
   newRoot.value = ''
+  invalidRoots.value = []
 }
 
 function removeRoot(index: number) {
   form.scan_root_options.splice(index, 1)
+  invalidRoots.value = []
 }
 
 function openPicker(target: PickerTarget, index = -1) {
@@ -1198,6 +1503,7 @@ function applyPicked(path: string) {
   else if (pickerTarget.value === 'trash') form.trash_dir = path
   else if (pickerTarget.value === 'thumb') form.thumb_cache_dir = path
   else if (pickerTarget.value === 'zip') form.zip_cache_dir = path
+  if (pickerTarget.value === 'newRoot' || pickerTarget.value === 'replace') invalidRoots.value = []
   pickerOpen.value = false
 }
 
@@ -1245,10 +1551,13 @@ async function save(): Promise<boolean> {
     error.value = '开启访问密码时需要设置密码'
     return false
   }
+  syncWindows()
   const roots = form.scan_root_options.map((root) => ({
     path: root.path.trim(),
     photos: root.photos,
-    archives: root.archives
+    archives: root.archives,
+    // 自动扫描规则必须一并提交，否则后端 serde 默认值会把它当成“全关”。
+    auto: normalizeAutoRule(root.auto)
   }))
   const emptyRoot = roots.find((root) => !root.path)
   if (emptyRoot) {
@@ -1301,7 +1610,13 @@ async function save(): Promise<boolean> {
     lightbox_show_dimensions: form.lightbox_show_dimensions,
     lightbox_show_taken_at: form.lightbox_show_taken_at,
     lightbox_show_created_at: form.lightbox_show_created_at,
-    lightbox_show_folder: form.lightbox_show_folder
+    lightbox_show_folder: form.lightbox_show_folder,
+    scan_time_policy: {
+      enabled: form.scan_time_policy.enabled,
+      allow: [...form.scan_time_policy.allow],
+      deny: [...form.scan_time_policy.deny]
+    },
+    scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(form.scan_disk_threshold) || 0)))
   }
 
   if (!passwordEnabled.value) payload.password = ''
@@ -1319,8 +1634,11 @@ async function save(): Promise<boolean> {
       thumb_cache_error?: string | null
       scan_scope_pruned_media?: number
       scan_scope_pruned_archives?: number
+      invalid_roots?: { path: string; reason: string }[]
       settings: Settings
     }>('/api/settings', { method: 'PUT', body: payload })
+
+    invalidRoots.value = result.invalid_roots ?? []
 
     settings.value = result.settings
     Object.assign(form, {
@@ -1369,7 +1687,20 @@ async function save(): Promise<boolean> {
       lightbox_show_dimensions: result.settings.lightbox_show_dimensions !== false,
       lightbox_show_taken_at: result.settings.lightbox_show_taken_at === true,
       lightbox_show_created_at: result.settings.lightbox_show_created_at !== false,
-      lightbox_show_folder: result.settings.lightbox_show_folder === true
+      lightbox_show_folder: result.settings.lightbox_show_folder === true,
+      scan_time_policy: {
+        enabled: result.settings.scan_time_policy?.enabled === true,
+        allow: Array.isArray(result.settings.scan_time_policy?.allow)
+          ? [...result.settings.scan_time_policy.allow]
+          : [],
+        deny: Array.isArray(result.settings.scan_time_policy?.deny)
+          ? [...result.settings.scan_time_policy.deny]
+          : []
+      },
+      scan_disk_threshold: Math.max(
+        0,
+        Math.min(100, Math.round(Number(result.settings.scan_disk_threshold) || 0))
+      )
     })
     passwordEnabled.value = result.settings.password_required
     newPassword.value = ''
@@ -1391,9 +1722,19 @@ async function save(): Promise<boolean> {
     if (result.restart_required) {
       notes.push('监听地址或端口发生变化，重启应用后生效')
     }
+    if (invalidRoots.value.length) {
+      const preview = invalidRoots.value
+        .slice(0, 3)
+        .map((item) => item.path)
+        .join('、')
+      notes.push(
+        `其中 ${invalidRoots.value.length} 个目录当前不可访问（${preview}${invalidRoots.value.length > 3 ? ' 等' : ''}），已照样保存；盘符挂载后可正常扫描，扫描时这类目录会自动跳过`
+      )
+    }
     message.value = notes.length ? `设置已保存。${notes.join('；')}。` : '设置已保存。'
     markSaved()
     await Promise.all([gallery.ensureConfig(true), loadCache(), loadServerInfo()])
+    void loadAutoScan()
     notifyGalleryConfigChanged()
     return true
   } catch (e: any) {
@@ -1664,6 +2005,11 @@ onMounted(async () => {
   void loadServerInfo()
   void maybeAutoCheck()
   autoCheckTimer = setInterval(() => void maybeAutoCheck(), UPDATE_CHECK_POLL_MS)
+  // 自动扫描状态变化慢（30 秒一个 tick），20 秒刷新一次足够，且只在设置页可见时轮询。
+  void loadAutoScan()
+  autoScanTimer = setInterval(() => {
+    if (document.visibilityState === 'visible') void loadAutoScan()
+  }, 20_000)
   await nextTick()
   bindTocScroll()
   bindRailResize()
@@ -1680,6 +2026,10 @@ onUnmounted(() => {
   if (autoCheckTimer) {
     clearInterval(autoCheckTimer)
     autoCheckTimer = null
+  }
+  if (autoScanTimer) {
+    clearInterval(autoScanTimer)
+    autoScanTimer = null
   }
   stopUpdateProgressPolling()
   unbindTocScroll()
@@ -1913,7 +2263,7 @@ onBeforeUnmount(() => {
           <div class="settings-row is-stack">
             <div class="settings-label">
               <strong>扫描目录</strong>
-              <span>服务器本机的绝对路径，扫描时递归读取子目录；每个目录拥有独立的扫描内容设置。</span>
+              <span>服务器本机的绝对路径，扫描时递归读取子目录；每个目录拥有独立的扫描内容与自动扫描设置。</span>
             </div>
             <div class="path-list">
               <div
@@ -1921,38 +2271,169 @@ onBeforeUnmount(() => {
                 :key="root.path"
                 class="scan-root"
               >
-                <div class="path-item">
-                  <UIcon name="i-lucide-folder" />
-                  <span class="path-text" :title="root.path">{{ breakPath(root.path) }}</span>
-                  <button type="button" class="path-pick" aria-label="浏览并替换这个目录" title="浏览目录" @click="openPicker('replace', index)">
-                    <UIcon name="i-lucide-folder-open" />
-                  </button>
-                  <button type="button" class="path-remove" aria-label="移除目录" @click="removeRoot(index)">
-                    <UIcon name="i-lucide-x" />
-                  </button>
+                <div class="scan-root-head">
+                  <span class="scan-root-glyph" aria-hidden="true">
+                    <UIcon name="i-lucide-folder" />
+                  </span>
+                  <div class="scan-root-title">
+                    <span class="path-text" :title="root.path">{{ breakPath(root.path) }}</span>
+                    <span
+                      v-if="rootUnreachable(root.path)"
+                      class="path-warn"
+                      title="保存时这个目录不可访问；盘符挂载后会正常扫描，未挂载时扫描自动跳过"
+                    >
+                      <UIcon name="i-lucide-triangle-alert" /> 当前不可访问
+                    </span>
+                  </div>
+                  <div class="scan-root-actions">
+                    <button
+                      type="button"
+                      class="scan-root-rescan"
+                      :disabled="rootScanBusy(root.path)"
+                      :title="rootScanBusy(root.path) ? '这个扫描目录已在扫描或排队中' : '只重新扫描这个扫描目录'"
+                      @click="rescanRoot(root.path)"
+                    >
+                      <UIcon
+                        :name="rootScanBusy(root.path) ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'"
+                        :class="{ 'animate-spin': rootScanBusy(root.path) }"
+                      />
+                      <span>{{ rootScanBusy(root.path) ? '扫描中' : '重新扫描' }}</span>
+                    </button>
+                    <button type="button" class="path-pick" aria-label="浏览并替换这个目录" title="浏览目录" @click="openPicker('replace', index)">
+                      <UIcon name="i-lucide-folder-open" />
+                    </button>
+                    <button type="button" class="path-remove" aria-label="移除目录" title="移除目录" @click="removeRoot(index)">
+                      <UIcon name="i-lucide-x" />
+                    </button>
+                  </div>
                 </div>
-                <div class="scan-root-options">
-                  <label class="scan-option">
-                    <ToggleSwitch v-model="root.photos" :label="'扫描照片与视频：' + root.path" />
-                    <span>照片 / 视频</span>
-                  </label>
-                  <label class="scan-option">
-                    <ToggleSwitch v-model="root.archives" :label="'扫描压缩包：' + root.path" />
-                    <span>压缩包（zip / cbz）</span>
-                  </label>
-                  <button
-                    type="button"
-                    class="scan-root-rescan"
-                    :disabled="rootScanBusy(root.path)"
-                    :title="rootScanBusy(root.path) ? '这个扫描目录已在扫描或排队中' : '只重新扫描这个扫描目录'"
-                    @click="rescanRoot(root.path)"
-                  >
-                    <UIcon
-                      :name="rootScanBusy(root.path) ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'"
-                      :class="{ 'animate-spin': rootScanBusy(root.path) }"
-                    />
-                    <span>{{ rootScanBusy(root.path) ? '扫描中' : '重新扫描' }}</span>
-                  </button>
+
+                <div class="scan-root-body">
+                  <div class="scan-root-options">
+                    <label class="scan-option">
+                      <ToggleSwitch v-model="root.photos" :label="'扫描照片与视频：' + root.path" />
+                      <span>照片 / 视频</span>
+                    </label>
+                    <label class="scan-option">
+                      <ToggleSwitch v-model="root.archives" :label="'扫描压缩包：' + root.path" />
+                      <span>压缩包（zip / cbz）</span>
+                    </label>
+                  </div>
+
+                  <div class="scan-auto">
+                    <div class="scan-auto-head">
+                      <UIcon name="i-lucide-timer-reset" />
+                      <span>自动扫描</span>
+                      <em v-if="rootAutoEnabled(root.auto)">已开启</em>
+                      <em v-else class="is-off">未开启</em>
+                    </div>
+                    <div class="scan-auto-controls">
+                      <label class="scan-auto-field">
+                        <span class="scan-auto-caption">间隔（分钟）</span>
+                        <span class="scan-auto-number" title="0 表示关闭。上一次扫描结束后按这个间隔再扫。">
+                          <input
+                            v-model.number="root.auto.interval_minutes"
+                            type="number"
+                            min="0"
+                            max="10080"
+                            step="10"
+                            class="scan-auto-input"
+                            :aria-label="'间隔扫描分钟数：' + root.path"
+                          />
+                          <em>分钟</em>
+                        </span>
+                      </label>
+                      <label class="scan-auto-field">
+                        <span class="scan-auto-caption">间隔（天）</span>
+                        <span class="scan-auto-number" title="0 表示关闭。每 N 天扫描一次，与分钟间隔取更早到期的一个。">
+                          <input
+                            v-model.number="root.auto.interval_days"
+                            type="number"
+                            min="0"
+                            max="365"
+                            step="1"
+                            class="scan-auto-input"
+                            :aria-label="'间隔扫描天数：' + root.path"
+                          />
+                          <em>天</em>
+                        </span>
+                      </label>
+                      <div class="scan-auto-field">
+                        <span class="scan-auto-caption">文件变化时</span>
+                        <label class="scan-option scan-auto-watch">
+                          <ToggleSwitch
+                            v-model="root.auto.watch"
+                            :label="'文件变化时自动扫描：' + root.path"
+                          />
+                          <span>自动扫描</span>
+                        </label>
+                      </div>
+                      <div class="scan-auto-field scan-auto-schedules-field">
+                        <span class="scan-auto-caption">定时扫描（每天 / 每周 / 每月）</span>
+                        <div class="scan-auto-schedules">
+                          <span
+                            v-for="(slot, slotIndex) in root.auto.schedules"
+                            :key="slotIndex"
+                            class="scan-auto-schedule"
+                          >
+                            <select
+                              v-model="slot.kind"
+                              class="scan-auto-select"
+                              :aria-label="'定时周期：' + root.path"
+                              @change="onScheduleKindChange(slot)"
+                            >
+                              <option value="daily">每天</option>
+                              <option value="weekly">每周</option>
+                              <option value="monthly">每月</option>
+                            </select>
+                            <select
+                              v-if="slot.kind === 'weekly'"
+                              v-model.number="slot.day"
+                              class="scan-auto-select is-day"
+                              :aria-label="'星期几：' + root.path"
+                            >
+                              <option v-for="d in 7" :key="d" :value="d">{{ weekdayLabel(d) }}</option>
+                            </select>
+                            <select
+                              v-else-if="slot.kind === 'monthly'"
+                              v-model.number="slot.day"
+                              class="scan-auto-select is-day"
+                              :aria-label="'每月几号：' + root.path"
+                            >
+                              <option v-for="d in 31" :key="d" :value="d">{{ d }} 号</option>
+                            </select>
+                            <input
+                              v-model="slot.time"
+                              type="time"
+                              class="scan-auto-time"
+                              :aria-label="'定时扫描时刻：' + root.path"
+                            />
+                            <button
+                              type="button"
+                              class="scan-auto-chip-remove"
+                              :aria-label="'删除定时规则：' + root.path"
+                              @click="root.auto.schedules.splice(slotIndex, 1)"
+                            >
+                              <UIcon name="i-lucide-x" />
+                            </button>
+                          </span>
+                          <button
+                            type="button"
+                            class="scan-auto-add"
+                            :aria-label="'添加定时规则：' + root.path"
+                            :disabled="root.auto.schedules.length >= 16"
+                            @click="root.auto.schedules.push({ kind: 'daily', day: 0, time: '03:00' })"
+                          >
+                            <UIcon name="i-lucide-plus" /> 添加
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                    <p class="scan-auto-state">
+                      <UIcon name="i-lucide-activity" />
+                      <span>{{ autoStateText(root.path) }}</span>
+                    </p>
+                  </div>
                 </div>
               </div>
               <p v-if="!form.scan_root_options.length" class="path-empty">还没有扫描目录，添加一个目录后才能扫描。</p>
@@ -1968,9 +2449,122 @@ onBeforeUnmount(() => {
               <button type="button" class="ghost-btn" @click="openPicker('newRoot')">
                 <UIcon name="i-lucide-folder-open" /> 浏览
               </button>
-              <button type="button" class="ghost-btn" @click="addRoot">
+              <button type="button" class="scan-add-btn" @click="addRoot">
                 <UIcon name="i-lucide-plus" /> 添加
               </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-card">
+          <div class="settings-row is-stack">
+            <div class="settings-label">
+              <div class="settings-label-head">
+                <strong>自动扫描的时段与磁盘限制</strong>
+                <button type="button" class="ghost-btn scan-history-btn" @click="openHistory">
+                  <UIcon name="i-lucide-history" /> 扫描历史
+                </button>
+              </div>
+              <span>只约束自动扫描；手动点「扫描」始终立即执行，用来兜住长时间繁忙、或者某个目录一整天都轮不到的情况。</span>
+            </div>
+            <div class="scan-policy">
+              <label class="scan-option">
+                <ToggleSwitch v-model="form.scan_time_policy.enabled" label="启用时段策略" />
+                <span>启用时段策略</span>
+              </label>
+              <div class="field">
+                <span>允许时段（白名单）</span>
+                <div class="scan-windows">
+                  <div v-for="(win, index) in allowWindows" :key="index" class="scan-window-row">
+                    <input
+                      v-model="win.start"
+                      type="time"
+                      class="field-input scan-window-time"
+                      :aria-label="'允许时段开始 ' + (index + 1)"
+                    />
+                    <span class="scan-window-sep">—</span>
+                    <input
+                      v-model="win.end"
+                      type="time"
+                      class="field-input scan-window-time"
+                      :aria-label="'允许时段结束 ' + (index + 1)"
+                    />
+                    <button
+                      type="button"
+                      class="path-remove scan-window-remove"
+                      :aria-label="'删除允许时段 ' + (index + 1)"
+                      @click="removeWindow('allow', index)"
+                    >
+                      <UIcon name="i-lucide-x" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="scan-auto-add"
+                    :disabled="allowWindows.length >= MAX_WINDOWS"
+                    @click="addWindow('allow')"
+                  >
+                    <UIcon name="i-lucide-plus" /> 添加时段
+                  </button>
+                </div>
+                <small>留空表示全天允许；可添加多段，支持跨天（22:00-06:00），最多 {{ MAX_WINDOWS }} 段。</small>
+              </div>
+              <div class="field">
+                <span>禁止时段（黑名单）</span>
+                <div class="scan-windows">
+                  <div v-for="(win, index) in denyWindows" :key="index" class="scan-window-row">
+                    <input
+                      v-model="win.start"
+                      type="time"
+                      class="field-input scan-window-time"
+                      :aria-label="'禁止时段开始 ' + (index + 1)"
+                    />
+                    <span class="scan-window-sep">—</span>
+                    <input
+                      v-model="win.end"
+                      type="time"
+                      class="field-input scan-window-time"
+                      :aria-label="'禁止时段结束 ' + (index + 1)"
+                    />
+                    <button
+                      type="button"
+                      class="path-remove scan-window-remove"
+                      :aria-label="'删除禁止时段 ' + (index + 1)"
+                      @click="removeWindow('deny', index)"
+                    >
+                      <UIcon name="i-lucide-x" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    class="scan-auto-add"
+                    :disabled="denyWindows.length >= MAX_WINDOWS"
+                    @click="addWindow('deny')"
+                  >
+                    <UIcon name="i-lucide-plus" /> 添加时段
+                  </button>
+                </div>
+                <small>黑名单优先于白名单，可添加多段。</small>
+              </div>
+              <label class="field">
+                <span>磁盘繁忙阈值（%）</span>
+                <input
+                  v-model.number="form.scan_disk_threshold"
+                  type="number"
+                  min="0"
+                  max="100"
+                  class="field-input"
+                />
+                <small>按 % Disk Time 判断。超过阈值后会按 15/20/30/45/60 分钟依次推迟，最多 8 次后放弃本轮。</small>
+              </label>
+              <p class="scan-auto-state">
+                <UIcon name="i-lucide-hard-drive" />
+                <span>{{ diskStateText }}</span>
+              </p>
+              <p v-if="watchErrorText" class="scan-auto-state is-warn">
+                <UIcon name="i-lucide-triangle-alert" />
+                <span>{{ watchErrorText }}</span>
+              </p>
             </div>
           </div>
         </div>
@@ -2713,6 +3307,44 @@ onBeforeUnmount(() => {
         @cancel="cancelLeave"
         @confirm="confirmLeave"
       />
+
+      <UModal
+        v-model:open="historyOpen"
+        title="自动扫描历史"
+        :ui="{
+          content: 'history-modal max-w-2xl',
+          body: 'history-modal-body'
+        }"
+      >
+        <template #body>
+          <div class="history-panel">
+            <div class="history-filter">
+              <select v-model="historyRootKey" class="field-input" aria-label="按扫描目录筛选">
+                <option value="">全部目录</option>
+                <option
+                  v-for="(record, key) in autoScan?.records ?? {}"
+                  :key="key"
+                  :value="key"
+                >
+                  {{ record.path || key }}
+                </option>
+              </select>
+              <span>最近 {{ historyRows.length }} 条</span>
+            </div>
+            <p v-if="!historyRows.length" class="path-empty">还没有自动扫描记录。执行过自动扫描后会在这里显示。</p>
+            <div v-else class="history-table">
+              <div v-for="(row, index) in historyRows" :key="index" class="history-row">
+                <span class="history-time">{{ fmtFullTime(row.at) }}</span>
+                <span class="history-path" :title="row.path">{{ row.path }}</span>
+                <span class="history-badge" :class="row.result">{{ historyResultLabel(row.result) }}</span>
+                <span class="history-trigger">{{ historyTriggerLabel(row.trigger) }}</span>
+                <span class="history-duration">{{ fmtDuration(row.ms) }}</span>
+                <span class="history-note" :title="row.note">{{ row.note || '—' }}</span>
+              </div>
+            </div>
+          </div>
+        </template>
+      </UModal>
 
       <DirectoryPicker
         :open="pickerOpen"

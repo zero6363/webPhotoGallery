@@ -1,3 +1,11 @@
+export interface QueueItem {
+  id: number
+  label: string
+  origin: 'manual' | 'interval' | 'daily' | 'watch'
+  origin_label: string
+  requested_at: number
+}
+
 export interface ScanStatus {
   running: boolean
   phase: string
@@ -18,7 +26,9 @@ export interface ScanStatus {
   archive_count: number
   scope: string
   queued: number
-  queue: string[]
+  queue: QueueItem[]
+  origin: 'manual' | 'interval' | 'daily' | 'watch'
+  origin_label: string
   images: number
   videos: number
   archives: number
@@ -83,6 +93,8 @@ const EMPTY: ScanStatus = {
   scope: '',
   queued: 0,
   queue: [],
+  origin: 'manual',
+  origin_label: '',
   images: 0,
   videos: 0,
   archives: 0,
@@ -338,11 +350,39 @@ export function useScan() {
     const result = await api<{ status: ScanStatus }>('/api/scan/cancel', {
       method: 'POST'
     })
-    status.value = result.status
-    mergeStatusIntoSummary(result.status)
+    applyStatus(result.status)
+  }
+
+  /** 清空尚未开始的队列，当前扫描继续。 */
+  async function clearQueue() {
+    const result = await api<{ status: ScanStatus }>('/api/scan/queue/clear', {
+      method: 'POST'
+    })
+    applyStatus(result.status)
+  }
+
+  /** 停止当前扫描并清空队列。 */
+  async function cancelAll() {
+    const result = await api<{ status: ScanStatus }>('/api/scan/cancel-all', {
+      method: 'POST'
+    })
+    applyStatus(result.status)
+  }
+
+  /** 删除队列中的某一项；删不到（已经开始跑）也返回成功。 */
+  async function removeQueued(id: number) {
+    const result = await api<{ status: ScanStatus }>(`/api/scan/queue/${id}`, {
+      method: 'DELETE'
+    })
+    applyStatus(result.status)
+  }
+
+  function applyStatus(next: ScanStatus) {
+    status.value = next
+    mergeStatusIntoSummary(next)
     lastDetailAt = Date.now()
-    syncActive(result.status)
-    if (isActiveValue(result.status)) {
+    syncActive(next)
+    if (isActiveValue(next)) {
       scheduleSummary()
       scheduleDetail()
     } else {
@@ -382,6 +422,9 @@ export function useScan() {
     releaseDetail,
     start,
     cancel,
+    clearQueue,
+    cancelAll,
+    removeQueued,
     openModal
   }
 }

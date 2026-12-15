@@ -312,12 +312,14 @@ fn generate(state: &AppState, item: &MediaFull, size: u32, dest: &Path, quality:
     let result = if item.kind == "video" {
         make_video_thumb(state, &item.path, size, &tmp, item.duration)
     } else {
+        let ffmpeg = state.ffmpeg_path();
         make_image_thumb(
             &item.path,
             size,
             quality,
             &tmp,
             item.orientation,
+            ffmpeg.as_deref(),
         )
     };
     match result {
@@ -336,7 +338,11 @@ fn generate(state: &AppState, item: &MediaFull, size: u32, dest: &Path, quality:
     }
 }
 
-fn decode_image_file(path: &Path, label: &str) -> Result<image::DynamicImage> {
+fn decode_image_file(
+    path: &Path,
+    label: &str,
+    ffmpeg: Option<&Path>,
+) -> Result<image::DynamicImage> {
     let result = image::ImageReader::open(path)
         .with_context(|| format!("打开图片失败: {}", label))?
         .with_guessed_format()?
@@ -347,12 +353,36 @@ fn decode_image_file(path: &Path, label: &str) -> Result<image::DynamicImage> {
         Err(err) => {
             #[cfg(windows)]
             if crate::heic::is_heif_path(path) {
-                return crate::heic::decode(path)
-                    .with_context(|| format!("系统 HEIF 解码失败: {}", label));
+                return decode_heif(path, label, ffmpeg);
             }
+            let _ = ffmpeg;
             Err(err)
         }
     }
+}
+
+/// HEIC 解码：先走系统 HEIF 扩展（WIC）；失败且已配置 ffmpeg 时再用 ffmpeg 兜底，
+/// 覆盖 10-bit / HDR 等 WIC 不支持的 HEIC，同时把完整错误链留给扫描警告。
+#[cfg(windows)]
+fn decode_heif(path: &Path, label: &str, ffmpeg: Option<&Path>) -> Result<image::DynamicImage> {
+    let wic = crate::heic::decode(path);
+    if wic.is_ok() {
+        return wic;
+    }
+    let wic_err = wic.unwrap_err();
+    if let Some(ffmpeg) = ffmpeg {
+        match crate::heic::decode_via_ffmpeg(ffmpeg, path) {
+            Ok(img) => return Ok(img),
+            Err(ff_err) => {
+                return Err(wic_err).with_context(|| {
+                    format!("系统 HEIF 解码失败: {label}（ffmpeg 兜底也失败: {ff_err:#}）")
+                });
+            }
+        }
+    }
+    Err(wic_err).with_context(|| {
+        format!("系统 HEIF 解码失败: {label}（可安装 HEIF 图像扩展 / HEVC 视频扩展，或在设置中配置 ffmpeg 作为回退）")
+    })
 }
 
 /// 按“宽度”等比缩放，竖图不会被压成横图，也不会被正方形限制少掉宽度。
@@ -375,9 +405,10 @@ fn make_image_thumb(
     quality: u8,
     dest: &Path,
     orientation_hint: u8,
+    ffmpeg: Option<&Path>,
 ) -> Result<()> {
     let path = Path::new(src);
-    let img = decode_image_file(path, src)?;
+    let img = decode_image_file(path, src, ffmpeg)?;
     // 新扫描记录已经在 probe 阶段拿到方向，这里直接复用；只有旧库 orientation=0
     // 的记录才回退到重新解析 EXIF，避免每张缩略图都二次打开文件。
     let orientation = if orientation_hint == 0 {

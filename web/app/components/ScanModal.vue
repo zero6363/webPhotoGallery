@@ -1,6 +1,6 @@
 <script setup lang="ts">
 const scan = useScan()
-const { open, status, start, cancel, acquireDetail, releaseDetail } = scan
+const { open, status, start, cancel, clearQueue, cancelAll, removeQueued, acquireDetail, releaseDetail } = scan
 const gallery = useGallery()
 
 // 弹窗打开时才订阅完整状态；关闭后只保留顶部按钮使用的轻量摘要。
@@ -75,6 +75,11 @@ const phaseText = computed(() => {
 })
 
 const scopeText = computed(() => status.value.scope || '整个图库')
+const originText = computed(() => {
+  const label = status.value.origin_label
+  if (!status.value.running || !label) return ''
+  return `由${label}触发`
+})
 
 const messageText = computed(() => {
   const current = status.value
@@ -142,6 +147,7 @@ const visibleWarnings = computed(() =>
 
         <p class="scan-scope-line">
           范围：<span :title="scopeText">{{ scopeText }}</span>
+          <span v-if="originText" class="scan-origin-tag">{{ originText }}</span>
         </p>
 
         <div class="scan-bar">
@@ -200,7 +206,17 @@ const visibleWarnings = computed(() =>
 
         <div v-if="pendingCount > 0 && status.queue.length" class="scan-queue">
           <span class="scan-queue-label">等待队列</span>
-          <span v-for="item in status.queue.slice(0, 3)" :key="item" class="scan-queue-item" :title="item">{{ item }}</span>
+          <span
+            v-for="item in status.queue.slice(0, 3)"
+            :key="item.id"
+            class="scan-queue-item"
+            :title="`${item.label}（${item.origin_label}触发）`"
+          >
+            {{ item.label }}<em v-if="item.origin !== 'manual'"> · {{ item.origin_label }}</em>
+            <button type="button" class="scan-queue-remove" aria-label="取消这个排队任务" @click="removeQueued(item.id)">
+              <UIcon name="i-lucide-x" />
+            </button>
+          </span>
           <span v-if="status.queue.length > 3" class="scan-queue-more">等 {{ status.queue.length }} 个</span>
         </div>
 
@@ -256,16 +272,28 @@ const visibleWarnings = computed(() =>
         <span v-else class="scan-hint">扫描会校验索引并复用缓存 · 缩略图与视频封面在扫描期后台生成，浏览只读缓存、缺图回退原图 · 压缩包打开时索引</span>
         <div class="flex items-center gap-2">
           <UButton
-            v-if="scanBusy && !cancelling"
+            v-if="status.running && !cancelling"
             color="error"
             variant="soft"
             class="scan-action"
             @click="cancel"
           >
-            终止扫描
+            停止当前
+          </UButton>
+          <UButton
+            v-else-if="pendingCount > 0 && !cancelling"
+            color="neutral"
+            variant="soft"
+            class="scan-action"
+            @click="clearQueue"
+          >
+            清空队列
+          </UButton>
+          <UButton v-if="scanBusy && !cancelling" color="error" variant="ghost" class="scan-action" @click="cancelAll">
+            全部停止
           </UButton>
           <UButton v-else-if="cancelling" color="neutral" variant="soft" class="scan-action" disabled>
-            正在终止…
+            正在停止…
           </UButton>
           <UButton v-if="!scanBusy" color="primary" variant="solid" class="scan-action" @click="start()">
             {{ finished || cancelled ? '重新扫描全库' : '开始扫描' }}

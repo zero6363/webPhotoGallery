@@ -41,6 +41,59 @@ impl TimelineCache {
 }
 
 
+/// 扫描任务的来源：手动点击，或三类自动规则。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobOrigin {
+    Manual,
+    Interval,
+    Daily,
+    Watch,
+}
+
+impl JobOrigin {
+    pub fn label(&self) -> &'static str {
+        match self {
+            JobOrigin::Manual => "手动",
+            JobOrigin::Interval => "间隔",
+            JobOrigin::Daily => "定时",
+            JobOrigin::Watch => "变化",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            JobOrigin::Manual => "manual",
+            JobOrigin::Interval => "interval",
+            JobOrigin::Daily => "daily",
+            JobOrigin::Watch => "watch",
+        }
+    }
+}
+
+/// 队列里的一项扫描任务。
+///
+/// `epoch` 用来作废"已被清空队列"之前入队的任务：清空队列或全部停止时
+/// 递增 epoch，worker 在真正开始某个任务前比对一次，避免刚被弹出的旧任务
+/// 又在清空之后跑起来。
+#[derive(Clone, Debug)]
+pub struct ScanJob {
+    pub id: u64,
+    pub path: Option<String>,
+    pub origin: JobOrigin,
+    pub requested_at: i64,
+    pub epoch: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct QueueItem {
+    pub id: u64,
+    pub label: String,
+    pub origin: &'static str,
+    pub origin_label: &'static str,
+    pub requested_at: i64,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ScanStatus {
     pub running: bool,
@@ -82,7 +135,10 @@ pub struct ScanStatus {
     /// 正在等待的扫描任务数量（不包含当前任务）。
     pub queued: usize,
     /// 正在等待的扫描任务范围，仅用于界面展示。
-    pub queue: Vec<String>,
+    pub queue: Vec<QueueItem>,
+    /// 当前任务来源（manual/interval/daily/watch）与展示名，空表示空闲。
+    pub origin: &'static str,
+    pub origin_label: &'static str,
     /// 当前扫描批次收集到的文件类型统计。
     pub images: usize,
     pub videos: usize,
@@ -139,6 +195,8 @@ impl Default for ScanStatus {
             total_ms: 0,
             queued: 0,
             queue: Vec::new(),
+            origin: "manual",
+            origin_label: "",
             images: 0,
             videos: 0,
             archives: 0,
@@ -225,7 +283,17 @@ pub struct AppState {
     pub scan: Arc<Mutex<ScanStatus>>,
     /// 扫描状态每次变更递增，前端可用它跳过没有变化的渲染。
     pub scan_revision: Arc<AtomicU64>,
-    pub scan_queue: Arc<Mutex<VecDeque<Option<String>>>>,
+    pub scan_queue: Arc<Mutex<VecDeque<ScanJob>>>,
+    /// 队列任务的自增 id，用于前端按 id 删除单个排队项。
+    pub scan_job_seq: Arc<AtomicU64>,
+    /// 队列代次：清空队列或全部停止时递增，用来作废旧任务。
+    pub scan_queue_epoch: Arc<AtomicU64>,
+    /// 正在执行的队列任务（含来源），空闲时为 None。
+    pub scan_current_job: Arc<Mutex<Option<ScanJob>>>,
+    /// 每个扫描目录的自动扫描运行状态（最近一次、下次尝试、失败计数）。
+    pub auto_scan: Arc<Mutex<crate::auto_scan::AutoScanState>>,
+    /// 扫描根的文件变化监听器注册表。
+    pub watchers: Arc<Mutex<crate::watch::Registry>>,
     pub scan_worker_running: Arc<AtomicBool>,
     /// 用户请求终止当前扫描后置位；扫描线程在安全边界检查并退出。
     pub scan_cancel_requested: Arc<AtomicBool>,
@@ -277,6 +345,7 @@ impl AppState {
             .map(|value| value.get())
             .unwrap_or(2)
             .clamp(2, 4);
+        let auto_scan_state = crate::auto_scan::AutoScanState::load(&base);
         let state = Self {
             base: Arc::new(base),
             config: Arc::new(RwLock::new(cfg)),
@@ -287,6 +356,11 @@ impl AppState {
             scan: Arc::new(Mutex::new(ScanStatus::default())),
             scan_revision: Arc::new(AtomicU64::new(0)),
             scan_queue: Arc::new(Mutex::new(VecDeque::new())),
+            scan_job_seq: Arc::new(AtomicU64::new(1)),
+            scan_queue_epoch: Arc::new(AtomicU64::new(1)),
+            scan_current_job: Arc::new(Mutex::new(None)),
+            auto_scan: Arc::new(Mutex::new(auto_scan_state)),
+            watchers: Arc::new(Mutex::new(crate::watch::Registry::default())),
             scan_worker_running: Arc::new(AtomicBool::new(false)),
             scan_cancel_requested: Arc::new(AtomicBool::new(false)),
             archive_progress: Arc::new(Mutex::new(HashMap::new())),

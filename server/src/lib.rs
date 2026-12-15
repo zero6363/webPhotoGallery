@@ -1,8 +1,10 @@
 pub mod api;
 pub mod archive_cache;
 pub mod auth;
+pub mod auto_scan;
 pub mod config;
 pub mod db;
+pub mod disk;
 #[cfg(windows)]
 pub mod heic;
 pub mod media;
@@ -12,6 +14,7 @@ pub mod state;
 pub mod thumbs;
 pub mod update;
 pub mod util;
+pub mod watch;
 pub(crate) mod zip_read;
 
 use anyhow::{Context, Result};
@@ -154,6 +157,9 @@ impl RunningServer {
         });
         #[cfg(not(test))]
         spawn_cover_repair(state.clone());
+        // 自动扫描调度：间隔 / 定时 / 文件变化三类触发统一在这里排队。
+        #[cfg(not(test))]
+        auto_scan::spawn(state.clone());
         Ok(Self {
             base: options.base,
             config: cfg,

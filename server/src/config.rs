@@ -5,12 +5,94 @@ use std::path::{Path, PathBuf};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// 一条定时扫描规则：每天 / 每周（星期几）/ 每月（几号），时刻统一 "HH:MM"。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct AutoScanSchedule {
+    /// daily | weekly | monthly
+    pub kind: String,
+    /// weekly: 1=周一..7=周日；monthly: 1..31；daily 忽略。
+    pub day: u32,
+    /// HH:MM
+    pub time: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct AutoScanRule {
+    /// 间隔扫描：每隔多少分钟扫一次；0 表示关闭。
+    pub interval_minutes: u32,
+    /// 间隔扫描：每隔多少天扫一次（从上次扫描算起）；0 表示关闭。
+    pub interval_days: u32,
+    /// 统一定时规则（每天 / 每周 / 每月）。
+    pub schedules: Vec<AutoScanSchedule>,
+    /// 旧版每天定时配置；读取后迁移到 schedules，保存时不再产生。
+    pub daily_times: Vec<String>,
+    /// 文件变化时自动扫描（依赖目录监听）。
+    pub watch: bool,
+}
+
+impl AutoScanRule {
+    pub fn is_enabled(&self) -> bool {
+        self.interval_minutes > 0
+            || self.interval_days > 0
+            || !self.schedules.is_empty()
+            || self.watch
+    }
+
+    /// 把旧 daily_times 迁移到 schedules，并做校验、去重、排序。
+    pub fn normalize(&mut self) {
+        for time in self.daily_times.drain(..) {
+            let time = time.trim().to_string();
+            if crate::auto_scan::parse_hhmm(&time).is_some()
+                && !self.schedules.iter().any(|s| s.kind == "daily" && s.time == time)
+            {
+                self.schedules.push(AutoScanSchedule {
+                    kind: "daily".into(),
+                    day: 0,
+                    time,
+                });
+            }
+        }
+        self.schedules.retain(|s| {
+            let valid_time = crate::auto_scan::parse_hhmm(&s.time).is_some();
+            match s.kind.as_str() {
+                "daily" => valid_time,
+                "weekly" => valid_time && (1..=7).contains(&s.day),
+                "monthly" => valid_time && (1..=31).contains(&s.day),
+                _ => false,
+            }
+        });
+        self.schedules.sort_by(|a, b| {
+            a.kind
+                .cmp(&b.kind)
+                .then(a.day.cmp(&b.day))
+                .then(a.time.cmp(&b.time))
+        });
+        self.schedules.dedup_by(|a, b| a.kind == b.kind && a.day == b.day && a.time == b.time);
+        self.interval_minutes = self.interval_minutes.min(10080);
+        self.interval_days = self.interval_days.min(365);
+    }
+}
+
+/// 全局自动扫描时间策略：白名单只在这些时段跑，黑名单在这些时段不跑，
+/// 黑名单优先；两者都为空时等于全天可用。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ScanTimePolicy {
+    pub enabled: bool,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ScanRootOption {
     pub path: String,
     pub photos: bool,
     pub archives: bool,
+    /// 这个目录的自动扫描规则；默认全关，避免升级后突然开始扫盘。
+    pub auto: AutoScanRule,
 }
 
 impl Default for ScanRootOption {
@@ -19,6 +101,7 @@ impl Default for ScanRootOption {
             path: String::new(),
             photos: true,
             archives: true,
+            auto: AutoScanRule::default(),
         }
     }
 }
@@ -94,6 +177,12 @@ pub struct Config {
     pub lightbox_show_created_at: bool,
     #[serde(default)]
     pub lightbox_show_folder: bool,
+    /// 全局自动扫描时段策略（手动扫描不受它限制）。
+    pub scan_time_policy: ScanTimePolicy,
+    /// 磁盘繁忙阈值（百分比）。PDH 的 % Disk Time 连续超过它即判定繁忙，
+    /// 自动扫描会推迟；手动扫描不受影响。
+    #[serde(default = "default_disk_threshold")]
+    pub scan_disk_threshold: u32,
 }
 
 fn default_true() -> bool {
@@ -102,6 +191,10 @@ fn default_true() -> bool {
 
 fn default_update_check() -> String {
     "daily".into()
+}
+
+fn default_disk_threshold() -> u32 {
+    70
 }
 
 fn default_sort_key() -> String {
@@ -188,6 +281,8 @@ impl Default for Config {
             lightbox_show_taken_at: true,
             lightbox_show_created_at: true,
             lightbox_show_folder: false,
+            scan_time_policy: ScanTimePolicy::default(),
+            scan_disk_threshold: default_disk_threshold(),
         }
     }
 }
@@ -198,13 +293,21 @@ impl Config {
         if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("读取配置失败: {}", path.display()))?;
-            let cfg: Config = serde_json::from_str(&raw)
+            let mut cfg: Config = serde_json::from_str(&raw)
                 .with_context(|| format!("解析配置失败: {}", path.display()))?;
+            cfg.normalize_auto_rules();
             Ok(cfg)
         } else {
             let cfg = Config::default();
             cfg.save(base)?;
             Ok(cfg)
+        }
+    }
+
+    /// 统一收敛每个扫描根的自动扫描规则（旧 daily_times 迁移 + 校验去重）。
+    pub fn normalize_auto_rules(&mut self) {
+        for option in &mut self.scan_root_options {
+            option.auto.normalize();
         }
     }
 
@@ -238,6 +341,7 @@ impl Config {
                 path: path_str,
                 photos: self.scan_photos,
                 archives: self.scan_archives,
+                auto: AutoScanRule::default(),
             })
     }
 
@@ -282,6 +386,7 @@ impl Config {
             path: root,
             photos: self.scan_photos,
             archives: self.scan_archives,
+            auto: AutoScanRule::default(),
         })
     }
 
@@ -349,12 +454,52 @@ impl Config {
     }
 }
 
+/// 清洗用户粘贴进来的路径。
+///
+/// Windows 的地址栏、"复制地址"、聊天窗口都会夹带不可见字符（零宽空格、
+/// 方向标记、BOM），资源管理器照常能打开，但按字面去 `is_dir()` 一定失败，
+/// 表现为"目录明明在，程序说不存在"。这里统一去掉这些字符，并去掉尾随分隔符，
+/// 避免 `D:\Photos\` 与 `D:\Photos` 被当成两个目录。
+pub fn clean_path(value: &str) -> String {
+    let filtered: String = value
+        .chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{200b}'..='\u{200f}'   // 零宽空格、LRM/RLM、零宽连接符
+                    | '\u{202a}'..='\u{202e}' // 方向嵌入/覆盖
+                    | '\u{2060}'..='\u{2064}' // word joiner 等
+                    | '\u{feff}'              // BOM
+                    | '\u{00a0}'              // 不换行空格
+            )
+        })
+        .collect();
+    let trimmed = filtered.trim();
+    let without_sep = trimmed.trim_end_matches(['\\', '/']);
+    if without_sep.is_empty() {
+        // 只输入了分隔符的情况保留原样，交给后续 is_dir() 判断；
+        // 盘符根（D:）不能退化成 D，否则会被当成相对路径。
+        return trimmed.to_string();
+    }
+    if without_sep.len() == 2 && without_sep.ends_with(':') {
+        // "D:\" 的 after-trim 结果是 "D:"，补回分隔符，保持绝对路径语义。
+        return format!("{without_sep}\\");
+    }
+    without_sep.to_string()
+}
+
 fn scan_path_key(value: &str) -> String {
-    value
-        .trim()
+    clean_path(value)
         .replace('\\', "/")
-        .trim_end_matches('/')
         .to_lowercase()
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// 供 API 层比较两个路径是否指向同一目录：
+/// 大小写、分隔符方向、尾随分隔符与不可见字符都不敏感。
+pub fn scan_path_key_for_compare(value: &str) -> String {
+    scan_path_key(value)
 }
 
 pub fn resolve_base_dir() -> PathBuf {
@@ -375,7 +520,7 @@ pub fn resolve_base_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{AutoScanRule, Config};
 
     #[test]
     fn missing_display_flags_stay_visible() {
@@ -489,6 +634,80 @@ mod tests {
         let option = cfg
             .scan_option_for_scope(std::path::Path::new(r"D:\Photos\Camera\a.jpg"))
             .unwrap();
+        assert!(!option.photos);
+        assert!(option.archives);
+    }
+
+    #[test]
+    fn clean_path_strips_invisible_characters() {
+        // 地址栏复制出来的路径常夹带零宽空格（U+200B）。
+        assert_eq!(
+            super::clean_path("S:\u{200b}\\新建文件夹\\\u{200b}p"),
+            r"S:\新建文件夹\p"
+        );
+        assert_eq!(super::clean_path("\u{feff}D:\\Photos\u{00a0}"), r"D:\Photos");
+    }
+
+    #[test]
+    fn clean_path_keeps_drive_root_and_drops_trailing_separator() {
+        assert_eq!(super::clean_path(r"D:\Photos\"), r"D:\Photos");
+        assert_eq!(super::clean_path("D:\\"), "D:\\");
+        assert_eq!(super::clean_path(r"\\nas\share\"), r"\\nas\share");
+        assert_eq!(super::clean_path("   "), "");
+    }
+
+    #[test]
+    fn offline_root_keeps_its_index_scope() {
+        // 目录离线（移动盘没插）时仍然要认它是有效扫描范围，
+        // 否则保存设置会把它在图库里的索引当成“已关闭扫描”清掉。
+        let cfg: Config = serde_json::from_str(
+            r#"{"scan_roots":["S:\\Offline"],"scan_root_options":[{"path":"S:\\Offline","photos":true,"archives":false}]}"#,
+        )
+        .unwrap();
+        let option = cfg
+            .scan_option_for_scope(std::path::Path::new(r"S:\Offline\DCIM\a.jpg"))
+            .unwrap();
+        assert!(option.photos);
+    }
+
+    #[test]
+    fn legacy_daily_times_migrate_into_schedules() {
+        let mut rule: AutoScanRule = serde_json::from_str(
+            r#"{"interval_days":3,"daily_times":["03:00","03:00","bad"],"watch":false}"#,
+        )
+        .unwrap();
+        rule.normalize();
+        assert_eq!(rule.interval_days, 3);
+        assert!(rule.daily_times.is_empty());
+        assert_eq!(rule.schedules.len(), 1);
+        assert_eq!(rule.schedules[0].kind, "daily");
+        assert_eq!(rule.schedules[0].time, "03:00");
+        assert!(rule.is_enabled());
+    }
+
+    #[test]
+    fn schedules_are_validated_and_deduplicated() {
+        let mut rule: AutoScanRule = serde_json::from_str(
+            r#"{"schedules":[
+                {"kind":"weekly","day":1,"time":"03:00"},
+                {"kind":"weekly","day":9,"time":"03:00"},
+                {"kind":"monthly","day":31,"time":"20:30"},
+                {"kind":"weekly","day":1,"time":"03:00"}
+            ]}"#,
+        )
+        .unwrap();
+        rule.normalize();
+        assert_eq!(rule.schedules.len(), 2);
+        assert!(rule.schedules.iter().all(|s| s.kind != "weekly" || s.day <= 7));
+    }
+
+    #[test]
+    fn invisible_characters_do_not_break_root_matching() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"scan_roots":["S:\\新建文件夹\\p"],"scan_root_options":[{"path":"S:\\\u200b新建文件夹\\p","photos":false,"archives":true}]}"#,
+        )
+        .unwrap();
+        let option = cfg.scan_options_for(std::path::Path::new(r"S:\新建文件夹\p"));
         assert!(!option.photos);
         assert!(option.archives);
     }
