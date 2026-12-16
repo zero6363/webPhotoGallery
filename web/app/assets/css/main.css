@@ -40,6 +40,9 @@
   --glow-2: transparent;
   --ui-primary: var(--accent);
   --tap: 44px;
+  /* 自动扫描设置区内嵌底色：深色用中性深灰绿，浅色用极淡薄荷绿（见 html.light）。
+     明度落在卡片 surface 与 surface-3 之间，只是轻微分层，不与米白卡片争夺注意力。 */
+  --scan-auto-bg: #1c2320;
   --serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", serif;
   --sans: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
   --mono: "Cascadia Mono", "SFMono-Regular", Consolas, monospace;
@@ -79,6 +82,7 @@ html.light {
   --glow-1: transparent;
   --glow-2: transparent;
   --ui-primary: var(--accent);
+  --scan-auto-bg: #f6f8f4;
 }
 
 html,
@@ -4982,13 +4986,16 @@ html.light .scan-root-title .path-warn {
   gap: 4px 18px;
 }
 
-/* 每个扫描目录的自动扫描设置：与卡片同底色，只用细线分层 */
+/* 每个扫描目录的自动扫描设置：淡薄荷绿内嵌区块，与卡片主体分层 */
 .scan-auto {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding-top: 12px;
+  margin: 10px -12px -12px;
+  padding: 12px 12px 13px;
   border-top: 1px solid var(--line);
+  border-radius: 0 0 11px 11px;
+  background: var(--scan-auto-bg, transparent);
 }
 
 .scan-auto-head {
@@ -5214,6 +5221,117 @@ html.light .scan-root-title .path-warn {
   cursor: not-allowed;
 }
 
+/* 自动扫描控件在窄屏改为单列堆叠：三列并排在手机上会把说明与定时规则挤成噪声。
+   保持桌面多列不变，只在手机宽度重排。 */
+@media (max-width: 720px) {
+  .scan-auto-controls {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+
+  .scan-auto-field {
+    width: 100%;
+  }
+
+  .scan-auto-schedules-field {
+    flex: none;
+  }
+
+  .scan-auto-caption {
+    font-size: 11.5px;
+  }
+
+  /* 触控区放大到接近 44px，降低误触。 */
+  .scan-auto-number,
+  .scan-auto-schedule {
+    height: 40px;
+  }
+
+  .scan-auto-input {
+    width: 64px;
+    font-size: 14px;
+  }
+
+  .scan-auto-select {
+    height: 36px;
+    font-size: 13px;
+  }
+
+  .scan-auto-select.is-unit {
+    min-width: 60px;
+  }
+
+  .scan-auto-select.is-day {
+    min-width: 76px;
+  }
+
+  .scan-auto-time {
+    width: 96px;
+    height: 36px;
+    font-size: 13px;
+  }
+
+  .scan-auto-watch {
+    min-height: 40px;
+  }
+
+  .scan-auto-chip-remove {
+    width: 32px;
+    height: 32px;
+  }
+
+  .scan-auto-chip-remove svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .scan-auto-add {
+    min-height: 40px;
+    padding: 0 12px;
+  }
+
+  .scan-auto-hint {
+    max-width: none;
+    font-size: 11px;
+  }
+
+  /* 定时规则行占满整行，周期 / 星期 / 时刻自然换行。 */
+  .scan-auto-schedules {
+    gap: 8px;
+  }
+
+  .scan-auto-schedule {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: 40px;
+    padding: 4px 6px;
+    row-gap: 2px;
+  }
+}
+
+/* 小屏手机（≤420）：「重新扫描」收成图标按钮，四个操作挤在一行也不变形。
+   完整文字通过 title / aria-label 保留，桌面与 ≥420 宽度仍显示文字。 */
+@media (max-width: 420px) {
+  .scan-root-rescan {
+    width: 44px;
+    height: 44px;
+    flex: 0 0 44px;
+    justify-content: center;
+    padding: 0;
+    margin-right: 0;
+  }
+
+  .scan-root-rescan .rescan-label {
+    display: none;
+  }
+
+  .scan-root-rescan svg {
+    width: 16px;
+    height: 16px;
+  }
+}
+
 .scan-auto-state {
   display: flex;
   align-items: flex-start;
@@ -5422,8 +5540,8 @@ html.light .history-badge.ok {
 }
 
 html.light .scan-root {
-  --scan-field: rgba(120, 120, 128, 0.07);
-  background: #fff;
+  --scan-field: rgba(46, 107, 88, 0.06);
+  background: var(--surface);
   box-shadow: none;
 }
 
@@ -7454,17 +7572,31 @@ html.dark .error-primary {
   }
   .scan-root-head {
     flex-wrap: wrap;
-    align-items: flex-start;
-    padding: 10px;
+    align-items: center;
+    gap: 8px;
+    padding: 12px 12px 10px;
   }
 
   .scan-root-title {
     flex: 1 1 calc(100% - 44px);
+    align-items: center;
   }
 
   .scan-root-actions {
     width: 100%;
+    /* 自动扫描开关靠左(.scan-root-auto 的 margin-right:auto)，操作图标靠右，消除左侧大片留白。 */
     justify-content: flex-end;
+  }
+
+  /* 按钮文字绝不换行，也不被压缩：放不下时由更窄的断点整行重排。 */
+  .scan-root-auto,
+  .scan-root-rescan {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .scan-root-auto {
+    margin-right: auto;
   }
 
   .scan-root-body {
@@ -7510,9 +7642,10 @@ html.dark .error-primary {
   .scan-root-title .path-text {
     overflow: visible;
     white-space: normal;
-    overflow-wrap: break-word;
-    word-break: normal;
-    line-height: 1.55;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    font-size: 11.5px;
+    line-height: 1.5;
   }
 
   .search-box {

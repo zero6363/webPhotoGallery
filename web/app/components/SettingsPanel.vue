@@ -2425,7 +2425,7 @@ onBeforeUnmount(() => {
                         :name="rootScanBusy(root.path) ? 'i-lucide-loader-circle' : 'i-lucide-refresh-cw'"
                         :class="{ 'animate-spin': rootScanBusy(root.path) }"
                       />
-                      <span>{{ rootScanBusy(root.path) ? '扫描中' : '重新扫描' }}</span>
+                      <span class="rescan-label">{{ rootScanBusy(root.path) ? '扫描中' : '重新扫描' }}</span>
                     </button>
                     <button type="button" class="path-pick" aria-label="浏览并替换这个目录" title="浏览目录" @click="openPicker('replace', index)">
                       <UIcon name="i-lucide-folder-open" />
