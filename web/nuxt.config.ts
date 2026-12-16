@@ -3,6 +3,14 @@ export default defineNuxtConfig({
   css: ['~/assets/css/main.css'],
   ssr: false,
   devtools: { enabled: false },
+  // 图标全部走本地 @iconify-json/lucide：扫描源码用到的图标打进 client bundle，
+  // 并关闭到 api.iconify.design 的运行时回退，避免弱网/国内网络下首屏被外网图标请求拖慢。
+  icon: {
+    clientBundle: {
+      scan: true
+    },
+    fallbackToApi: false
+  },
   colorMode: {
     preference: 'light',
     fallback: 'light',
