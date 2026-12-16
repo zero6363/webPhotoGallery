@@ -4890,6 +4890,19 @@ html.light .scan-root-title .path-warn {
   flex: 0 0 auto;
 }
 
+/* 自动扫描总开关跟着「重新扫描」放在卡片顶部：先决定要不要自动，再看怎么自动 */
+.scan-root-auto {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 6px;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
 .scan-root-rescan {
   display: inline-flex;
   align-items: center;
@@ -5036,6 +5049,7 @@ html.light .scan-root-title .path-warn {
 
 .scan-auto-number {
   display: inline-flex;
+  align-self: flex-start;
   align-items: center;
   gap: 6px;
   height: 34px;
@@ -5111,6 +5125,22 @@ html.light .scan-root-title .path-warn {
 
 .scan-auto-select.is-day {
   min-width: 62px;
+}
+
+/* 间隔的单位下拉：和数字框同一格，靠一条竖线与数字分开 */
+.scan-auto-select.is-unit {
+  min-width: 56px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+  color: var(--muted);
+}
+
+.scan-auto-hint {
+  flex: none;
+  max-width: 230px;
+  color: var(--faint);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .scan-auto-select option {
@@ -5203,6 +5233,10 @@ html.light .scan-root-title .path-warn {
 
 .scan-auto-state.is-warn {
   color: #e0a25a;
+}
+
+.scan-auto-state.is-off {
+  margin-top: 2px;
 }
 
 .scan-policy {

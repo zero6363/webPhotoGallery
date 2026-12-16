@@ -1086,10 +1086,18 @@ interface AutoScanStatePayload {
   disk_available: boolean
   disk_note: string
   last_tick_at: number | null
+  /// 最近一次为启动自动任务做的磁盘检查时间；不是常驻采样，没跑过任务时为空。
+  disk_checked_at?: number | null
+  /// 调度器当前 tick 间隔（秒）：距下次任务越远越大，全自动，用户不用设。
+  tick_interval_secs?: number
+  /// 调度器下次醒来的时间。
+  next_wake_at?: number | null
   watch?: {
     watching: string[]
     errors: Record<string, string>
     skipped: Record<string, string>
+    /// 建监听失败的根还有多久重试（秒），带退避。
+    retry_in?: Record<string, number>
   }
 }
 
@@ -1172,16 +1180,99 @@ function onScheduleKindChange(slot: AutoScanSchedule) {
   slot.day = slot.kind === 'daily' ? 0 : 1
 }
 
+type IntervalUnit = 'minute' | 'hour' | 'day'
+
+/** 间隔用一个「每 N 分钟/小时/天」表达。
+ *  后端仍然是 interval_minutes / interval_days 两个字段（兼容旧配置），
+ *  但界面只让用户设一个：两个并列的输入框谁也说不清哪个先生效。 */
+function intervalView(rule?: AutoScanRule): { value: number; unit: IntervalUnit } {
+  if (!rule) return { value: 0, unit: 'minute' }
+  if (rule.interval_days > 0) return { value: rule.interval_days, unit: 'day' }
+  const minutes = rule.interval_minutes
+  if (minutes >= 60 && minutes % 60 === 0) return { value: minutes / 60, unit: 'hour' }
+  return { value: minutes, unit: 'minute' }
+}
+
+const intervalUnits = reactive<Record<string, IntervalUnit>>({})
+
+function intervalUnitFor(rule: AutoScanRule, key: string): IntervalUnit {
+  const cached = intervalUnits[key]
+  if (cached) return cached
+  const unit = intervalView(rule).unit
+  intervalUnits[key] = unit
+  return unit
+}
+
+function intervalValueFor(rule: AutoScanRule, key: string): number {
+  const unit = intervalUnitFor(rule, key)
+  if (unit === 'day') return rule.interval_days
+  if (unit === 'hour') return Math.round(rule.interval_minutes / 60)
+  return rule.interval_minutes
+}
+
+/** 写回：只占一个字段，另一个清零 —— 两个间隔同时生效是旧设计的歧义来源。 */
+function applyInterval(rule: AutoScanRule, value: number, unit: IntervalUnit) {
+  const amount = Math.max(0, Math.floor(Number(value) || 0))
+  if (unit === 'day') {
+    rule.interval_days = Math.min(amount, 365)
+    rule.interval_minutes = 0
+  } else if (unit === 'hour') {
+    rule.interval_minutes = Math.min(amount * 60, 10080)
+    rule.interval_days = 0
+  } else {
+    rule.interval_minutes = Math.min(amount, 10080)
+    rule.interval_days = 0
+  }
+}
+
+function onIntervalInput(rule: AutoScanRule, key: string, event: Event) {
+  const raw = Number((event.target as HTMLInputElement).value)
+  applyInterval(rule, raw, intervalUnitFor(rule, key))
+}
+
+function onIntervalUnit(rule: AutoScanRule, key: string, event: Event) {
+  const unit = (event.target as HTMLSelectElement).value as IntervalUnit
+  const minutes = rule.interval_minutes + rule.interval_days * 1440
+  intervalUnits[key] = unit
+  if (minutes <= 0) {
+    applyInterval(rule, 0, unit)
+    return
+  }
+  if (unit === 'day') applyInterval(rule, Math.max(1, Math.round(minutes / 1440)), 'day')
+  else if (unit === 'hour') applyInterval(rule, Math.max(1, Math.round(minutes / 60)), 'hour')
+  else applyInterval(rule, Math.max(1, minutes), 'minute')
+}
+
 function rootAutoEnabled(rule?: AutoScanRule) {
   if (!rule) return false
   return rule.interval_minutes > 0 || rule.interval_days > 0 || rule.schedules.length > 0 || rule.watch
 }
 
+/** 总开关。后端的 is_enabled() 判的是「四个条件任一成立」，所以关掉必须四个一起清，
+ *  否则只清一个还会被判成开启。开启时给一个最稳的默认值：每 60 分钟。 */
+function setRootAuto(rule: AutoScanRule, key: string, on: boolean) {
+  if (on) {
+    intervalUnits[key] = 'minute'
+    if (rootAutoEnabled(rule)) return
+    rule.interval_minutes = 60
+    rule.interval_days = 0
+    return
+  }
+  rule.interval_minutes = 0
+  rule.interval_days = 0
+  rule.watch = false
+  rule.schedules.splice(0, rule.schedules.length)
+  intervalUnits[key] = 'minute'
+}
+
 function autoStateText(path: string) {
+  const rule = form.scan_root_options.find((item) => pathKey(item.path) === pathKey(path))?.auto
+  // 状态以开关本身为准：关着的时候不要再去解释“下次什么时候扫”，
+  // 那会变成“未开启自动扫描 · 下次 21:14”这种自相矛盾的一行。
+  if (!rootAutoEnabled(rule)) return '这个目录只在你手动点「扫描」时更新'
   const record = autoScan.value?.records?.[pathKey(path)]
-  if (!record) return '还没有运行记录；保存设置后由后台调度器接管'
+  if (!record) return '已开启，等调度器算出下一回（约 30 秒）'
   const parts: string[] = []
-  if (record.note) parts.push(record.note)
   if (record.last_run_at) {
     const resultText =
       record.last_result === 'ok'
@@ -1194,16 +1285,38 @@ function autoStateText(path: string) {
     parts.push(`上次 ${fmtTime(record.last_run_at)} ${resultText}`)
   }
   if (record.next_try_at) parts.push(`下次 ${fmtTime(record.next_try_at)}`)
+  if (record.note) parts.push(record.note)
   if (record.fail_streak >= 3) parts.push(`连续失败 ${record.fail_streak} 次，间隔已翻倍`)
-  return parts.join(' · ')
+  return parts.length ? parts.join(' · ') : '已开启，等待第一次自动扫描'
 }
 
 const diskStateText = computed(() => {
   const auto = autoScan.value
-  if (!auto) return '磁盘占用：等待采样'
-  if (!auto.disk_available) return auto.disk_note || '磁盘占用不可用，自动扫描不做磁盘门控'
+  const threshold = form.scan_disk_threshold
+  // 磁盘占用不是常驻采样：只在某个自动任务真要启动前读一次。
+  // 这里说的是“上次检查”的时间和结果，不要写成实时读数。
+  if (!auto) return `磁盘占用只在自动任务启动前检查一次（阈值 ${threshold}%）`
+  const checkedAt = auto.disk_checked_at ?? null
+  if (!checkedAt) return `磁盘占用只在自动任务启动前检查一次，目前还没有检查过（阈值 ${threshold}%）`
+  if (!auto.disk_available) return auto.disk_note || '磁盘占用读取失败，自动扫描不做磁盘门控'
   const percent = Math.round(auto.disk_percent)
-  return `磁盘占用 ${percent}%（% Disk Time），${auto.disk_busy ? `超过 ${form.scan_disk_threshold}% 阈值，自动扫描会推迟` : '低于阈值，可以自动扫描'}`
+  const verdict = auto.disk_busy ? '当时超过阈值，任务被推迟' : '当时可以扫描'
+  return `上次检查 ${fmtTime(checkedAt)}：占用 ${percent}%（阈值 ${threshold}%），${verdict}`
+})
+
+/// 调度器多久醒一次：距离下次任务远就睡得久，临到点前自动加密。
+/// 这一行是为了让「降频」看得见——不然用户只能相信它没偷懒。
+const schedulerText = computed(() => {
+  const auto = autoScan.value
+  const secs = auto?.tick_interval_secs ?? 0
+  if (!secs) return ''
+  const label = secs >= 3600
+    ? `${Math.round(secs / 3600)} 小时`
+    : secs >= 60
+      ? `${Math.round(secs / 60)} 分钟`
+      : `${secs} 秒`
+  const wake = auto?.next_wake_at ? `，下次 ${fmtTime(auto.next_wake_at)} 醒来` : ''
+  return `调度器每 ${label}醒一次${wake}；离下次任务越远间隔越大，临到点前会加密到几秒`
 })
 
 const watchErrorText = computed(() => {
@@ -1213,7 +1326,14 @@ const watchErrorText = computed(() => {
   const skipped = Object.entries(watch.skipped ?? {})
   if (!entries.length && !skipped.length) return ''
   const parts: string[] = []
-  for (const [path, reason] of entries.slice(0, 2)) parts.push(`${path}：${reason}`)
+  for (const [path, reason] of entries.slice(0, 2)) {
+    // 失败是按阶梯退避重试的，把下次重试时间说出来，别让用户以为它卡死了。
+    const retry = watch.retry_in?.[path]
+    const suffix = retry
+      ? `（${retry >= 60 ? `${Math.round(retry / 60)} 分钟后` : `${retry} 秒后`}重试）`
+      : ''
+    parts.push(`${path}：${reason}${suffix}`)
+  }
   for (const [path, reason] of skipped.slice(0, 2)) parts.push(`${path}：${reason}`)
   return parts.join('；')
 })
@@ -2286,6 +2406,14 @@ onBeforeUnmount(() => {
                     </span>
                   </div>
                   <div class="scan-root-actions">
+                    <label class="scan-root-auto">
+                      <span>自动扫描</span>
+                      <ToggleSwitch
+                        :model-value="rootAutoEnabled(root.auto)"
+                        :label="'自动扫描：' + root.path"
+                        @update:model-value="setRootAuto(root.auto, root.path, $event)"
+                      />
+                    </label>
                     <button
                       type="button"
                       class="scan-root-rescan"
@@ -2323,41 +2451,36 @@ onBeforeUnmount(() => {
                   <div class="scan-auto">
                     <div class="scan-auto-head">
                       <UIcon name="i-lucide-timer-reset" />
-                      <span>自动扫描</span>
+                      <span>自动扫描设置</span>
                       <em v-if="rootAutoEnabled(root.auto)">已开启</em>
                       <em v-else class="is-off">未开启</em>
                     </div>
-                    <div class="scan-auto-controls">
-                      <label class="scan-auto-field">
-                        <span class="scan-auto-caption">间隔（分钟）</span>
-                        <span class="scan-auto-number" title="0 表示关闭。上一次扫描结束后按这个间隔再扫。">
+                    <div v-if="rootAutoEnabled(root.auto)" class="scan-auto-controls">
+                      <div class="scan-auto-field">
+                        <span class="scan-auto-caption">按间隔</span>
+                        <span class="scan-auto-number" title="0 表示不按间隔扫描。从上次扫描结束开始计时；和定时同时设置时，谁先到用谁。">
                           <input
-                            v-model.number="root.auto.interval_minutes"
+                            :value="intervalValueFor(root.auto, root.path)"
                             type="number"
                             min="0"
-                            max="10080"
-                            step="10"
-                            class="scan-auto-input"
-                            :aria-label="'间隔扫描分钟数：' + root.path"
-                          />
-                          <em>分钟</em>
-                        </span>
-                      </label>
-                      <label class="scan-auto-field">
-                        <span class="scan-auto-caption">间隔（天）</span>
-                        <span class="scan-auto-number" title="0 表示关闭。每 N 天扫描一次，与分钟间隔取更早到期的一个。">
-                          <input
-                            v-model.number="root.auto.interval_days"
-                            type="number"
-                            min="0"
-                            max="365"
                             step="1"
                             class="scan-auto-input"
-                            :aria-label="'间隔扫描天数：' + root.path"
+                            :aria-label="'间隔数值：' + root.path"
+                            @input="onIntervalInput(root.auto, root.path, $event)"
                           />
-                          <em>天</em>
+                          <select
+                            :value="intervalUnitFor(root.auto, root.path)"
+                            class="scan-auto-select is-unit"
+                            :aria-label="'间隔单位：' + root.path"
+                            @change="onIntervalUnit(root.auto, root.path, $event)"
+                          >
+                            <option value="minute">分钟</option>
+                            <option value="hour">小时</option>
+                            <option value="day">天</option>
+                          </select>
                         </span>
-                      </label>
+                        <span class="scan-auto-hint">0 = 不按间隔；和定时谁先到就用谁</span>
+                      </div>
                       <div class="scan-auto-field">
                         <span class="scan-auto-caption">文件变化时</span>
                         <label class="scan-option scan-auto-watch">
@@ -2429,8 +2552,12 @@ onBeforeUnmount(() => {
                         </div>
                       </div>
                     </div>
-                    <p class="scan-auto-state">
+                    <p v-if="rootAutoEnabled(root.auto)" class="scan-auto-state">
                       <UIcon name="i-lucide-activity" />
+                      <span>{{ autoStateText(root.path) }}</span>
+                    </p>
+                    <p v-else class="scan-auto-state is-off">
+                      <UIcon name="i-lucide-power" />
                       <span>{{ autoStateText(root.path) }}</span>
                     </p>
                   </div>
@@ -2560,6 +2687,10 @@ onBeforeUnmount(() => {
               <p class="scan-auto-state">
                 <UIcon name="i-lucide-hard-drive" />
                 <span>{{ diskStateText }}</span>
+              </p>
+              <p v-if="schedulerText" class="scan-auto-state">
+                <UIcon name="i-lucide-alarm-clock" />
+                <span>{{ schedulerText }}</span>
               </p>
               <p v-if="watchErrorText" class="scan-auto-state is-warn">
                 <UIcon name="i-lucide-triangle-alert" />

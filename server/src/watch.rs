@@ -19,6 +19,13 @@ const QUIET_SECS: i64 = 15;
 /// 会占用大量句柄与内存，收益远小于代价。
 const MAX_WATCH_ENTRIES: usize = 50_000;
 const COUNT_BUDGET: Duration = Duration::from_secs(3);
+/// 监听建立失败后的重试节奏（秒）：30s → 2m → 5m → 15m → 30m 封顶。
+///
+/// 没有退避时，断线的网络盘会每个调度周期 stat 一次远端路径 ——
+/// 那是唯一真正会把 NAS 从休眠里一遍遍敲醒的动作。
+const RETRY_LADDER_SECS: [i64; 5] = [30, 120, 300, 900, 1800];
+/// 监听对齐本身跑多快：和调度器的 tick 解耦，调度器降到 30 分钟时它仍然每分钟一次。
+const RECONCILE_SECS: u64 = 60;
 
 struct RootWatcher {
     path: String,
@@ -34,6 +41,10 @@ pub struct Registry {
     errors: HashMap<String, String>,
     /// 因文件太多而跳过监听的根，避免每 30 秒重试一次昂贵的目录统计。
     skipped: HashMap<String, String>,
+    /// 监听失败后的下次重试时间：不可访问的根不要每轮都去 stat。
+    retry_at: HashMap<String, i64>,
+    /// 连续失败次数，决定退避长度。
+    fail_streak: HashMap<String, u32>,
 }
 
 fn is_excluded(rel: &str, cfg: &Config) -> bool {
@@ -115,9 +126,11 @@ fn too_many_entries(path: &Path) -> bool {
 fn build_watcher(
     path: &str,
     cfg: &Config,
+    wake: Arc<crate::auto_scan::AutoWake>,
 ) -> Result<(notify::RecommendedWatcher, Arc<AtomicI64>), String> {
     let dirty_at = Arc::new(AtomicI64::new(0));
     let flag = dirty_at.clone();
+    let last_notify = Arc::new(AtomicI64::new(0));
     let excluded_cfg = cfg.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else {
@@ -131,7 +144,13 @@ fn build_watcher(
             !is_excluded(&text, &excluded_cfg)
         });
         if relevant {
-            flag.store(crate::util::now_unix(), Ordering::Release);
+            let now = crate::util::now_unix();
+            flag.store(now, Ordering::Release);
+            // 拷贝一个目录会连出几千个事件：同一秒里只叫醒收集线程一次，
+            // 它醒来会按“最后一个事件 + 静默时长”重新算该睡多久。
+            if last_notify.swap(now, Ordering::AcqRel) != now {
+                wake.notify();
+            }
         }
     })
     .map_err(|err| err.to_string())?;
@@ -146,6 +165,7 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
     let Ok(mut registry) = state.watchers.lock() else {
         return;
     };
+    let now = crate::util::now_unix();
 
     let desired: Vec<(String, String)> = cfg
         .scan_root_options
@@ -169,6 +189,12 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
     registry
         .skipped
         .retain(|key, _| desired_keys.contains(key));
+    registry
+        .retry_at
+        .retain(|key, _| desired_keys.contains(key));
+    registry
+        .fail_streak
+        .retain(|key, _| desired_keys.contains(key));
 
     for (key, path) in desired {
         if registry.roots.contains_key(&key) {
@@ -177,16 +203,33 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
         if registry.skipped.contains_key(&key) {
             continue;
         }
+        // 失败过的根按退避等待：断线的网络盘不该每一轮都去 stat 一次远端路径。
+        if registry
+            .retry_at
+            .get(&key)
+            .map(|until| *until > now)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if !Path::new(&path).is_dir() {
             registry
                 .errors
                 .insert(key.clone(), "目录当前不可访问".into());
+            bump_retry(&mut registry, &key, now);
             continue;
         }
         if is_network_path(&path) {
-            registry
-                .errors
-                .insert(key.clone(), "网络盘不启用实时监听，已按间隔/定时扫描".into());
+            // 网络盘的变更通知本来就不可靠：这是永久降级，不是“可恢复的失败”，
+            // 所以放进 skipped 而不是 errors —— 否则会被当成失败反复重连，
+            // 反过来把 NAS 一直敲醒。
+            registry.errors.remove(&key);
+            registry.retry_at.remove(&key);
+            registry.fail_streak.remove(&key);
+            registry.skipped.insert(
+                key,
+                "网络盘不启用实时监听，已按间隔/定时扫描".into(),
+            );
             continue;
         }
         if too_many_entries(Path::new(&path)) {
@@ -196,9 +239,11 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
             );
             continue;
         }
-        match build_watcher(&path, cfg) {
+        match build_watcher(&path, cfg, state.watch_wake.clone()) {
             Ok((watcher, dirty_at)) => {
                 registry.errors.remove(&key);
+                registry.retry_at.remove(&key);
+                registry.fail_streak.remove(&key);
                 registry.roots.insert(
                     key,
                     RootWatcher {
@@ -209,20 +254,35 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
                 );
             }
             Err(err) => {
-                registry.errors.insert(key, err);
+                registry.errors.insert(key.clone(), err);
+                bump_retry(&mut registry, &key, now);
             }
         }
     }
 }
 
-/// 把“静默足够久”的变化转成待扫描标记。
-pub fn collect_pending(state: &AppState) {
+/// 记一次失败，并按阶梯推迟下次重试（30s → 2m → 5m → 15m → 30m 封顶）。
+fn bump_retry(registry: &mut Registry, key: &str, now: i64) {
+    let streak = {
+        let slot = registry.fail_streak.entry(key.to_string()).or_insert(0);
+        *slot = slot.saturating_add(1);
+        *slot
+    };
+    let index = (streak as usize - 1).min(RETRY_LADDER_SECS.len() - 1);
+    registry
+        .retry_at
+        .insert(key.to_string(), now + RETRY_LADDER_SECS[index]);
+}
+
+/// 把“静默足够久”的变化转成待扫描标记。返回 true 表示有新变化被收下，
+/// 调用方应该立刻通知调度器，而不是等它睡到下一档。
+pub fn collect_pending(state: &AppState) -> bool {
     let quiet = crate::util::now_unix() - QUIET_SECS;
     let Ok(registry) = state.watchers.lock() else {
-        return;
+        return false;
     };
     if registry.roots.is_empty() {
-        return;
+        return false;
     }
     let ready: Vec<(String, String)> = registry
         .roots
@@ -239,12 +299,13 @@ pub fn collect_pending(state: &AppState) {
     drop(registry);
 
     if ready.is_empty() {
-        return;
+        return false;
     }
     let Ok(mut auto) = state.auto_scan.lock() else {
-        return;
+        return false;
     };
     let now = crate::util::now_unix();
+    let mut changed = false;
     for (key, path) in ready {
         let record = auto.records.entry(key).or_default();
         if record.path.is_empty() {
@@ -255,20 +316,77 @@ pub fn collect_pending(state: &AppState) {
         }
         record.watch_last_event = Some(now);
         record.watch_pending = true;
+        changed = true;
     }
     auto.save(&state.base);
+    changed
+}
+
+/// 监听对齐独立成一个慢循环：调度器降到 30 分钟一档时，
+/// 新增或恢复的目录也不该等半小时才建上监听。
+///
+/// 等待时长不是固定一分钟：有目录刚收到事件时，就精确睡到「最后一个事件 + 静默时长」，
+/// 这样文件变化 15 秒后就能收下并叫醒调度器，而空闲时仍然是一分钟才醒一次。
+#[cfg(not(test))]
+pub fn spawn_reconciler(state: AppState) {
+    std::thread::spawn(move || {
+        // 让服务先把监听器建起来，别和启动自检抢。
+        std::thread::sleep(Duration::from_secs(8));
+        loop {
+            let cfg = state.config();
+            reconcile(&state, &cfg);
+            if collect_pending(&state) {
+                crate::auto_scan::refresh_after_config_change(&state);
+            }
+            let wait = next_collect_wait(&state);
+            state.watch_wake.wait(wait);
+        }
+    });
+}
+
+/// 有未静默完的变化时，睡到它静默到期；没有就按常规周期。
+fn next_collect_wait(state: &AppState) -> Duration {
+    let now = crate::util::now_unix();
+    let Ok(registry) = state.watchers.lock() else {
+        return Duration::from_secs(RECONCILE_SECS);
+    };
+    let mut earliest: Option<i64> = None;
+    for watcher in registry.roots.values() {
+        let at = watcher.dirty_at.load(Ordering::Acquire);
+        if at <= 0 {
+            continue;
+        }
+        let ready_at = at + QUIET_SECS;
+        if ready_at <= now {
+            return Duration::from_secs(1);
+        }
+        earliest = Some(earliest.map(|cur| cur.min(ready_at)).unwrap_or(ready_at));
+    }
+    match earliest {
+        Some(at) => {
+            Duration::from_secs(((at - now) as u64).clamp(1, RECONCILE_SECS))
+        }
+        None => Duration::from_secs(RECONCILE_SECS),
+    }
 }
 
 /// 供设置页展示：哪些根正在监听、哪些失败、哪些降级。
 pub fn snapshot(state: &AppState) -> serde_json::Value {
     let Ok(registry) = state.watchers.lock() else {
-        return serde_json::json!({"watching": [], "errors": {}, "skipped": {}});
+        return serde_json::json!({"watching": [], "errors": {}, "skipped": {}, "retry_in": {}});
     };
+    let now = crate::util::now_unix();
     let watching: Vec<&String> = registry.roots.values().map(|w| &w.path).collect();
+    let retry_in: std::collections::BTreeMap<String, i64> = registry
+        .retry_at
+        .iter()
+        .map(|(key, until)| (key.clone(), (*until - now).max(0)))
+        .collect();
     serde_json::json!({
         "watching": watching,
         "errors": registry.errors,
         "skipped": registry.skipped,
+        "retry_in": retry_in,
     })
 }
 

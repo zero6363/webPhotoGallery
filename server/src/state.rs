@@ -292,6 +292,10 @@ pub struct AppState {
     pub scan_current_job: Arc<Mutex<Option<ScanJob>>>,
     /// 每个扫描目录的自动扫描运行状态（最近一次、下次尝试、失败计数）。
     pub auto_scan: Arc<Mutex<crate::auto_scan::AutoScanState>>,
+    /// 打断调度器等待：保存配置、监听发现变化时用它立刻重排，而不是等睡满。
+    pub auto_wake: Arc<crate::auto_scan::AutoWake>,
+    /// 打断监听循环的等待：文件来了就按“静默到期”重算下一次醒来的时刻。
+    pub watch_wake: Arc<crate::auto_scan::AutoWake>,
     /// 扫描根的文件变化监听器注册表。
     pub watchers: Arc<Mutex<crate::watch::Registry>>,
     pub scan_worker_running: Arc<AtomicBool>,
@@ -360,6 +364,8 @@ impl AppState {
             scan_queue_epoch: Arc::new(AtomicU64::new(1)),
             scan_current_job: Arc::new(Mutex::new(None)),
             auto_scan: Arc::new(Mutex::new(auto_scan_state)),
+            auto_wake: Arc::new(crate::auto_scan::AutoWake::new()),
+            watch_wake: Arc::new(crate::auto_scan::AutoWake::new()),
             watchers: Arc::new(Mutex::new(crate::watch::Registry::default())),
             scan_worker_running: Arc::new(AtomicBool::new(false)),
             scan_cancel_requested: Arc::new(AtomicBool::new(false)),

@@ -4383,6 +4383,8 @@ async fn put_settings(
         .as_deref()
         .and_then(|path| ffmpeg_cached_version(&state.db, path));
     *state.config.write().unwrap() = cfg.clone();
+    // 规则刚变：立刻重算每个目录的“下次尝试”，别等下一个 30 秒 tick。
+    crate::auto_scan::refresh_after_config_change(&state);
     state.set_ffmpeg(detected, detected_version);
 
     // 逐目录扫描内容是“当前可见内容”的一部分：关闭照片/视频或压缩包扫描后，

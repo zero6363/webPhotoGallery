@@ -160,6 +160,10 @@ impl RunningServer {
         // 自动扫描调度：间隔 / 定时 / 文件变化三类触发统一在这里排队。
         #[cfg(not(test))]
         auto_scan::spawn(state.clone());
+        // 监听对齐与变化收集独立成慢循环：调度器按阶梯降频后，
+        // 建立/重建监听仍然保持一分钟一次的节奏。
+        #[cfg(not(test))]
+        watch::spawn_reconciler(state.clone());
         Ok(Self {
             base: options.base,
             config: cfg,

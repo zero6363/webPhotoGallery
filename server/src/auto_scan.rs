@@ -16,7 +16,19 @@ use std::path::Path;
 use std::time::Duration;
 
 const STATE_FILE: &str = "auto_scan_state.json";
-const TICK_SECS: u64 = 30;
+/// 距下次任务越远，醒得越慢。单位：秒。最后一档 30 分钟是兜底——
+/// 系统时间被改、从长时间休眠恢复，半小时内都能自己纠正过来。
+/// 最细一档 5 秒是为了「间隔 1 分钟」这种配置也能准点。
+const TICK_LADDER_SECS: [(i64, u64); 6] = [
+    (60, 5),
+    (600, 30),
+    (3600, 120),
+    (6 * 3600, 600),
+    (24 * 3600, 900),
+    (i64::MAX, 1800),
+];
+/// 没有任何可计算的到期点时（没开自动扫描，或只开了文件监听）用的间隔。
+const IDLE_TICK_SECS: u64 = 1800;
 /// 磁盘连续繁忙时的推迟节奏（分钟）；8 次之后放弃本轮，等下一个正常到期点。
 const DEFER_LADDER_MIN: [i64; 8] = [15, 20, 30, 45, 60, 60, 60, 60];
 /// 定时扫描错过后的宽限：超过这个时间就不再补跑，
@@ -48,6 +60,17 @@ fn append_history(
     ms: u64,
     note: &str,
 ) {
+    // 同一原因被连续 tick 命中时不刷屏（例如禁止时段每 5 秒都拦一次），
+    // 2 分钟内只保留第一条，避免把真正的执行记录挤出上限。
+    if let Some(last) = record.history.first() {
+        if last.trigger == trigger
+            && last.result == result
+            && last.note == note
+            && at.saturating_sub(last.at) < 120
+        {
+            return;
+        }
+    }
     record
         .history
         .insert(0, AutoScanHistoryEntry {
@@ -102,6 +125,15 @@ pub struct AutoScanState {
     pub disk_available: bool,
     pub disk_note: String,
     pub last_tick_at: Option<i64>,
+    /// 最近一次**为启动自动任务**做磁盘检查的时间。
+    /// 磁盘占用不是常驻采样：只在某个任务真要启动前读一次，用来解释“为什么还没扫”。
+    pub disk_checked_at: Option<i64>,
+    /// 调度器当前采用的 tick 间隔（秒）。距离下次任务越远越大，供界面解释“它还醒着吗”。
+    pub tick_interval_secs: u64,
+    /// 调度器下一次醒来的时间。
+    pub next_wake_at: Option<i64>,
+    /// 累计 tick 次数：用来验证降频真的生效，不持久化。
+    pub tick_count: u64,
     /// 正在监听的目录（仅 watch 规则生效且监听成功的根）。
     pub watching: Vec<String>,
     /// 监听失败的根及原因。
@@ -528,7 +560,11 @@ fn refresh_next_try(cfg: &Config, auto: &mut AutoScanState) {
         }
         if !option.auto.is_enabled() {
             record.next_try_at = None;
-            record.note = "未开启自动扫描".into();
+            record.defer_until = None;
+            record.defer_streak = 0;
+            // 不要在这里写“未开启自动扫描”：界面用开关本身表达这件事，
+            // 写进 note 会和状态标签重复，也会被误读成“设置没生效”。
+            record.note.clear();
             continue;
         }
         let mut next: Option<i64> = None;
@@ -567,6 +603,26 @@ fn refresh_next_try(cfg: &Config, auto: &mut AutoScanState) {
     auto.records.retain(|key, _| valid_keys.contains(key));
 }
 
+/// 保存设置后立刻重算“下次尝试”。
+///
+/// 不重算的话，界面会在最长一个 tick（30 秒）里沿用上一轮算出来的 `next_try_at`：
+/// 用户刚关掉自动扫描，行里还挂着“下次 21:14”；反过来刚打开，也要等半分钟才有时间。
+pub fn refresh_after_config_change(state: &AppState) {
+    let cfg = match state.config.read() {
+        Ok(cfg) => cfg.clone(),
+        Err(_) => return,
+    };
+    if let Ok(mut auto) = state.auto_scan.lock() {
+        refresh_next_try(&cfg, &mut *auto);
+        auto.save(&state.base);
+    }
+    // 调度器可能正睡在 30 分钟那一档上；保存完必须立刻叫醒它重排，
+    // 否则用户会以为“设置没生效”。
+    state.auto_wake.notify();
+    // 监听对齐跟着一起重排：勾上「文件变化时自动扫描」不该等一分钟才建监听。
+    state.watch_wake.notify();
+}
+
 /// 跳过一轮后把到期基准往前推，避免同一轮反复重试。
 fn advance_after_skip(record: &mut AutoScanRecord, trigger: &str, now: i64, slot: &str) {
     match trigger {
@@ -596,6 +652,78 @@ fn scan_busy(state: &AppState) -> bool {
     running || queued
 }
 
+/// 调度器的唤醒开关：让「睡到下次任务」和「保存设置立刻生效」不冲突。
+///
+/// 没有它的话，tick 间隔放大到 30 分钟后，用户改完设置最坏要等半小时才生效。
+/// 用计数器而不是 bool，避免连续两次 notify 被合并掉。
+#[derive(Default)]
+pub struct AutoWake {
+    epoch: std::sync::Mutex<u64>,
+    cv: std::sync::Condvar,
+}
+
+impl AutoWake {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 打断当前等待，让调度器立刻重新算一遍间隔并 tick。
+    pub fn notify(&self) {
+        if let Ok(mut epoch) = self.epoch.lock() {
+            *epoch = epoch.wrapping_add(1);
+        }
+        self.cv.notify_all();
+    }
+
+    /// 最多等 `timeout`；返回 true 表示是被 notify 提前叫醒的。
+    pub fn wait(&self, timeout: Duration) -> bool {
+        let Ok(epoch) = self.epoch.lock() else {
+            std::thread::sleep(timeout);
+            return false;
+        };
+        let before = *epoch;
+        match self.cv.wait_timeout(epoch, timeout) {
+            Ok((guard, _)) => *guard != before,
+            Err(_) => false,
+        }
+    }
+}
+
+/// 按「距下次任务还有多久」选 tick 间隔。距离为负（已到期）按 0 算，走最细一档。
+pub fn tick_interval_secs(distance: Option<i64>) -> u64 {
+    let Some(distance) = distance else {
+        return IDLE_TICK_SECS;
+    };
+    let distance = distance.max(0);
+    for (limit, secs) in TICK_LADDER_SECS {
+        if distance <= limit {
+            return secs;
+        }
+    }
+    IDLE_TICK_SECS
+}
+
+/// 算出这一轮该睡多久，以及界面上要显示的「下次醒来」时间。
+///
+/// 取所有已开启目录里最近的一个 `next_try_at`：一个目录 40 分钟间隔、
+/// 另一个每天 03:00，就按 40 分钟那个走，不会漏掉任何一边。
+/// `defer_until` 已经被 `refresh_next_try` 折进 `next_try_at`，这里不重复计算。
+pub fn tick_plan(state: &AppState) -> (u64, Option<i64>) {
+    let now = crate::util::now_unix();
+    let Ok(auto) = state.auto_scan.lock() else {
+        return (IDLE_TICK_SECS, None);
+    };
+    let mut nearest: Option<i64> = None;
+    for record in auto.records.values() {
+        let Some(at) = record.next_try_at else {
+            continue;
+        };
+        nearest = Some(nearest.map(|cur| cur.min(at)).unwrap_or(at));
+    }
+    let secs = tick_interval_secs(nearest.map(|at| at - now));
+    (secs, Some(now + secs as i64))
+}
+
 /// 启动调度线程。测试环境不启动，避免后台线程干扰单元测试。
 pub fn spawn(state: AppState) {
     std::thread::spawn(move || {
@@ -604,7 +732,14 @@ pub fn spawn(state: AppState) {
         std::thread::sleep(Duration::from_secs(10));
         loop {
             tick(&state, &mut meter);
-            std::thread::sleep(Duration::from_secs(TICK_SECS));
+            let (secs, next_wake_at) = tick_plan(&state);
+            if let Ok(mut auto) = state.auto_scan.lock() {
+                auto.tick_interval_secs = secs;
+                auto.next_wake_at = next_wake_at;
+                auto.tick_count = auto.tick_count.saturating_add(1);
+            }
+            // 睡着的时候配置可能被改：notify 会立刻打断这里重排。
+            state.auto_wake.wait(Duration::from_secs(secs));
         }
     });
 }
@@ -616,22 +751,16 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
     };
     let now = crate::util::now_unix();
 
-    // 1. 采样磁盘占用；PDH 不可用时降级为“不门控”，并在界面标注。
-    let sample = meter.sample();
-    let busy = sample.percent >= f64::from(cfg.scan_disk_threshold);
+    // 1. 只刷新界面要解释的“下次尝试”。
+    //    磁盘占用**不在这里采样** —— 它只在下面真的要启动一次自动任务之前读一次。
     if let Ok(mut auto) = state.auto_scan.lock() {
-        auto.disk_percent = sample.percent;
-        auto.disk_available = sample.available;
-        auto.disk_busy = busy;
-        auto.disk_note = sample.note.clone();
         auto.last_tick_at = Some(now);
         // 2. 刷新每个根的“下次尝试”，保证设置页能解释为什么还没扫。
         refresh_next_try(&cfg, &mut *auto);
     }
 
-    // 3. 监听器对齐 + 把“静默足够久”的变化转成待扫描标记。
-    crate::watch::reconcile(state, &cfg);
-    crate::watch::collect_pending(state);
+    // 3. 监听器对齐与“静默足够久”的收集已经挪到独立的慢循环（`watch::spawn_reconciler`）：
+    //    调度器降到 30 分钟一次时，新增/恢复的目录不该等半小时才建监听。
 
     if scan_busy(state) {
         return;
@@ -678,7 +807,17 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
         return;
     }
 
-    // 5. 磁盘门控：繁忙则按阶梯推迟，连续 8 次后放弃本轮。
+    // 5. 磁盘门控：只在这一次真的要启动前采样一次，并记下检查时间。
+    //    采样失败（PDH 被禁用等）时降级为“不门控”，界面能看到原因。
+    let sample = meter.sample();
+    let busy = sample.percent >= f64::from(cfg.scan_disk_threshold);
+    if let Ok(mut auto) = state.auto_scan.lock() {
+        auto.disk_percent = sample.percent;
+        auto.disk_available = sample.available;
+        auto.disk_busy = busy;
+        auto.disk_note = sample.note.clone();
+        auto.disk_checked_at = Some(now);
+    }
     if busy {
         if let Ok(mut auto) = state.auto_scan.lock() {
             if let Some(record) = auto.records.get_mut(&key) {
@@ -782,6 +921,58 @@ mod tests {
     }
 
     #[test]
+    fn tick_ladder_tightens_as_the_next_run_gets_closer() {
+        // 没有任何到期点：闲时最慢一档。
+        assert_eq!(tick_interval_secs(None), IDLE_TICK_SECS);
+        // 已到期或一分钟内：最细一档，保证「间隔 1 分钟」也能准点。
+        assert_eq!(tick_interval_secs(Some(-5)), 5);
+        assert_eq!(tick_interval_secs(Some(0)), 5);
+        assert_eq!(tick_interval_secs(Some(60)), 5);
+        assert_eq!(tick_interval_secs(Some(61)), 30);
+        assert_eq!(tick_interval_secs(Some(600)), 30);
+        assert_eq!(tick_interval_secs(Some(601)), 120);
+        assert_eq!(tick_interval_secs(Some(3600)), 120);
+        assert_eq!(tick_interval_secs(Some(3601)), 600);
+        assert_eq!(tick_interval_secs(Some(6 * 3600)), 600);
+        assert_eq!(tick_interval_secs(Some(6 * 3600 + 1)), 900);
+        assert_eq!(tick_interval_secs(Some(24 * 3600)), 900);
+        assert_eq!(tick_interval_secs(Some(24 * 3600 + 1)), 1800);
+        // 档位必须单调不增：距离拉长只会更慢，不会忽然变密。
+        let mut last = 0;
+        for step in 0..(48 * 3600) {
+            let secs = tick_interval_secs(Some(step));
+            assert!(secs >= last, "间隔在 {step} 秒处回退了");
+            last = secs;
+        }
+    }
+
+    #[test]
+    fn wake_notify_interrupts_wait() {
+        use std::sync::Arc;
+        let wake = Arc::new(AutoWake::new());
+        let waiter = wake.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || waiter.wait(Duration::from_secs(5)));
+        // 给等待线程一点时间真正睡下去。
+        std::thread::sleep(Duration::from_millis(120));
+        wake.notify();
+        assert!(handle.join().unwrap(), "notify 没有打断等待");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "被唤醒得太慢：{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wake_wait_times_out_without_notify() {
+        let wake = AutoWake::new();
+        let started = std::time::Instant::now();
+        assert!(!wake.wait(Duration::from_millis(150)));
+        assert!(started.elapsed() >= Duration::from_millis(140));
+    }
+
+    #[test]
     fn windows_are_left_closed_right_open_and_support_overnight() {
         assert!(in_window(3 * 60, "02:00-04:00"));
         assert!(!in_window(4 * 60, "02:00-04:00"));
@@ -874,10 +1065,24 @@ mod tests {
     fn history_keeps_latest_thirty_entries() {
         let mut record = AutoScanRecord::default();
         for i in 0..HISTORY_LIMIT + 5 {
-            append_history(&mut record, i as i64, "scheduled", "ok", 100, "完成");
+            append_history(&mut record, i as i64 * 200, "scheduled", "ok", 100, "完成");
         }
         assert_eq!(record.history.len(), HISTORY_LIMIT);
-        assert_eq!(record.history[0].at, (HISTORY_LIMIT + 4) as i64);
+        assert_eq!(record.history[0].at, (HISTORY_LIMIT + 4) as i64 * 200);
         assert_eq!(record.history[0].result, "ok");
+    }
+
+    #[test]
+    fn repeated_same_reason_does_not_flood_history() {
+        let mut record = AutoScanRecord::default();
+        append_history(&mut record, 1000, "policy", "skipped", 0, "禁止时段");
+        append_history(&mut record, 1005, "policy", "skipped", 0, "禁止时段");
+        append_history(&mut record, 1010, "policy", "skipped", 0, "禁止时段");
+        assert_eq!(record.history.len(), 1);
+        assert_eq!(record.history[0].at, 1000);
+        // 原因变化或间隔超过 2 分钟仍要记一条。
+        append_history(&mut record, 1020, "policy", "skipped", 0, "允许时段外");
+        append_history(&mut record, 1200, "policy", "skipped", 0, "允许时段外");
+        assert_eq!(record.history.len(), 3);
     }
 }
