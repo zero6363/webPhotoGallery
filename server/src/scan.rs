@@ -393,11 +393,15 @@ fn append_scan_warning(status: &mut ScanStatus, message: String) {
     }
 }
 
+/// 缩略图失败后退避多久再重试（秒）。固定坏文件（错后缀、损坏等）不必每次扫描重解码。
+const THUMB_FAIL_BACKOFF_SECS: i64 = 24 * 3600;
+
 fn generate_scan_thumb(
     state: &AppState,
     ctx: &thumbs::ThumbContext,
     index: &thumbs::ThumbCacheIndex,
     item: &MediaFull,
+    failures: &HashMap<String, i64>,
 ) {
     let thumb_started = Instant::now();
     let kind = item.kind.as_str();
@@ -407,6 +411,17 @@ fn generate_scan_thumb(
     } else {
         "图片缩略图"
     };
+    // 退避期内跳过：避免固定坏文件反复消耗解码开销。
+    // 缓存已命中的文件 ensure_thumb_indexed 内部会立即返回，这里只多一次内存查找。
+    if let Some(&failed_at) = failures.get(&item.thumb_key) {
+        if crate::util::now_unix().saturating_sub(failed_at) < THUMB_FAIL_BACKOFF_SECS {
+            state.set_scan_status(|s| {
+                s.thumb_done += 1;
+                s.thumb_lazy = true;
+            });
+            return;
+        }
+    }
     state.set_scan_status(|s| {
         s.current = format!("生成{}：{}", label, name);
         s.message = format!(
@@ -419,6 +434,7 @@ fn generate_scan_thumb(
     });
     match thumbs::ensure_thumb_indexed(state, ctx, index, item, "grid", None) {
         Ok(_) => {
+            state.db.clear_thumb_failure(&item.thumb_key);
             state.set_scan_status(|s| {
                 s.thumb_done += 1;
                 let elapsed = thumb_started.elapsed().as_millis() as u64;
@@ -431,6 +447,8 @@ fn generate_scan_thumb(
             });
         }
         Err(err) => {
+            // 记录失败时间，之后 24h 内跳过这个坏文件，避免每次扫描重复解码。
+            state.db.mark_thumb_failure(&item.thumb_key, crate::util::now_unix());
             state.set_scan_status(|s| {
                 s.thumb_done += 1;
                 s.thumb_errors += 1;
@@ -548,6 +566,7 @@ fn scan_queue_worker(state: AppState) {
                 }
                 s.finished_at = Some(util::now_local_string());
             });
+            state.force_scan_revision();
             state.scan_worker_running.store(false, Ordering::Release);
             let has_more = state
                 .scan_queue
@@ -758,9 +777,12 @@ struct MediaJob {
     kind: &'static str,
     source: &'static str,
     thumb: bool,
+    /// 遍历时已从 WalkDir 取到的元数据，避免 prepare_media 再 stat 一次。
+    /// Windows 上 walkdir 复用 FindFirstFile 结果，取它不额外 syscall。
+    meta: Option<fs::Metadata>,
 }
 
-const SCAN_DB_BATCH: usize = 256;
+const SCAN_DB_BATCH: usize = 512;
 
 struct PreparedMedia {
     outcome: ProcessOutcome,
@@ -832,12 +854,23 @@ fn process_media_job(
     job: MediaJob,
     ctx: &thumbs::ThumbContext,
     index: &thumbs::ThumbCacheIndex,
+    media_index: Option<&ScanMediaIndex>,
+    thumb_failures: &HashMap<String, i64>,
     pending: &mut Vec<PendingMedia>,
     created_updates: &mut Vec<(String, i64)>,
 ) {
     let path_str = util::path_string(&job.path);
     let info_started = Instant::now();
-    match prepare_media(state, &job.path, job.kind, job.source, job.thumb) {
+    let walked_meta = job.meta.as_ref();
+    match prepare_media(
+        state,
+        &job.path,
+        job.kind,
+        job.source,
+        job.thumb,
+        media_index,
+        walked_meta,
+    ) {
         Ok(prepared) => {
             let info_ms = info_started.elapsed().as_millis() as u64;
             if let Some(item) = prepared.item {
@@ -845,7 +878,7 @@ fn process_media_job(
                     created_updates.push((item.path.clone(), prepared.created_at));
                 }
                 if job.thumb {
-                    generate_scan_thumb(state, ctx, index, &item);
+                    generate_scan_thumb(state, ctx, index, &item, thumb_failures);
                 }
                 record_media_outcome(
                     state,
@@ -885,6 +918,7 @@ fn flush_media_batch(
     state: &AppState,
     ctx: &thumbs::ThumbContext,
     index: &thumbs::ThumbCacheIndex,
+    thumb_failures: &HashMap<String, i64>,
     pending: &mut Vec<PendingMedia>,
     created_updates: &mut Vec<(String, i64)>,
 ) {
@@ -942,7 +976,7 @@ fn flush_media_batch(
                     let _ = state.db.mark_live_checked(&row.path);
                 }
                 if item.thumb {
-                    generate_scan_thumb(state, ctx, index, &row);
+                    generate_scan_thumb(state, ctx, index, &row, thumb_failures);
                 }
                 record_media_outcome(
                     state,
@@ -974,6 +1008,8 @@ fn run_media_jobs(
     threads: usize,
     ctx: &thumbs::ThumbContext,
     index: &thumbs::ThumbCacheIndex,
+    media_index: &ScanMediaIndex,
+    thumb_failures: &HashMap<String, i64>,
 ) -> bool {
     if jobs.is_empty() {
         return is_cancelled(state);
@@ -1000,7 +1036,16 @@ fn run_media_jobs(
                     if is_cancelled(state) {
                         break;
                     }
-                    process_media_job(state, job, ctx, index, &mut pending, &mut created_updates);
+                    process_media_job(
+                        state,
+                        job,
+                        ctx,
+                        index,
+                        Some(media_index),
+                        thumb_failures,
+                        &mut pending,
+                        &mut created_updates,
+                    );
                     if pending.len() >= SCAN_DB_BATCH
                         || created_updates.len() >= SCAN_DB_BATCH
                     {
@@ -1008,13 +1053,14 @@ fn run_media_jobs(
                             state,
                             ctx,
                             index,
+                            thumb_failures,
                             &mut pending,
                             &mut created_updates,
                         );
                     }
                 }
                 // 取消时也把已经探测好的记录落盘，避免下一次扫描重复 probe。
-                flush_media_batch(state, ctx, index, &mut pending, &mut created_updates);
+                flush_media_batch(state, ctx, index, thumb_failures, &mut pending, &mut created_updates);
             });
         }
     });
@@ -1146,8 +1192,8 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         }),
         None => favorite_root.clone(),
     };
-    let mut files: Vec<(PathBuf, &'static str)> = Vec::new();
-    let mut favorite_files: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut files: Vec<(PathBuf, &'static str, Option<fs::Metadata>)> = Vec::new();
+    let mut favorite_files: Vec<(PathBuf, &'static str, Option<fs::Metadata>)> = Vec::new();
     let mut archive_files: Vec<PathBuf> = Vec::new();
     for root in &kept {
         if is_cancelled(state) {
@@ -1186,9 +1232,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             }
             let ext = util::extension_lower(entry.path());
             if scan_options.photos && util::is_image_ext(&ext) {
-                files.push((entry.path().to_path_buf(), "image"));
+                files.push((entry.path().to_path_buf(), "image", entry.metadata().ok()));
             } else if scan_options.photos && util::is_video_ext(&ext) {
-                files.push((entry.path().to_path_buf(), "video"));
+                files.push((entry.path().to_path_buf(), "video", entry.metadata().ok()));
             } else if scan_options.archives && util::is_archive_ext(&ext) {
                 archive_files.push(entry.path().to_path_buf());
             }
@@ -1216,9 +1262,9 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             }
             let ext = util::extension_lower(entry.path());
             if util::is_image_ext(&ext) {
-                favorite_files.push((entry.path().to_path_buf(), "image"));
+                favorite_files.push((entry.path().to_path_buf(), "image", entry.metadata().ok()));
             } else if util::is_video_ext(&ext) {
-                favorite_files.push((entry.path().to_path_buf(), "video"));
+                favorite_files.push((entry.path().to_path_buf(), "video", entry.metadata().ok()));
             }
         }
     }
@@ -1228,10 +1274,10 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     }
     let collect_ms = scan_started.elapsed().as_millis() as u64;
     let total = files.len() + favorite_files.len() + archive_files.len();
-    let images = files.iter().filter(|(_, kind)| *kind == "image").count();
-    let videos = files.iter().filter(|(_, kind)| *kind == "video").count();
-    let image_total = images + favorite_files.iter().filter(|(_, kind)| *kind == "image").count();
-    let video_total = videos + favorite_files.iter().filter(|(_, kind)| *kind == "video").count();
+    let images = files.iter().filter(|(_, kind, _)| *kind == "image").count();
+    let videos = files.iter().filter(|(_, kind, _)| *kind == "video").count();
+    let image_total = images + favorite_files.iter().filter(|(_, kind, _)| *kind == "image").count();
+    let video_total = videos + favorite_files.iter().filter(|(_, kind, _)| *kind == "video").count();
     // 缩略图始终在扫描期后台生成（扫描可以慢慢跑），浏览期只读缓存、
     // 缺图回退原图，优先保障浏览速度。只有“缩略图”图片加载模式才生成
     // 图片缩略图；“原图”模式跳过。视频封面是视频卡片正常显示所必需的。
@@ -1325,25 +1371,37 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     let mut jobs: Vec<MediaJob> = Vec::with_capacity(files.len() + favorite_files.len());
     // 缩略图始终在扫描阶段生成或校验；原图模式只跳过图片，视频封面仍生成。
     let want_thumb = |kind: &str| kind == "video" || cfg.gallery_image_mode != "original";
-    for (path, kind) in &files {
+    for (path, kind, meta) in &files {
         seen_media.insert(util::path_string(path));
         jobs.push(MediaJob {
             path: path.clone(),
             kind,
             source: "library",
             thumb: want_thumb(kind),
+            meta: meta.clone(),
         });
     }
-    for (path, kind) in &favorite_files {
+    for (path, kind, meta) in &favorite_files {
         seen_media.insert(util::path_string(path));
         jobs.push(MediaJob {
             path: path.clone(),
             kind,
             source: "favorite",
             thumb: want_thumb(kind),
+            meta: meta.clone(),
         });
     }
 
+    // 一次性预加载全库媒体快照：把原本逐文件的 3 次 SQLite 查询（by_path +
+    // alias + live_checked）压成一次全表顺序读，prepare_media 全部查内存。
+    let media_index = match state.db.all_media_for_scan() {
+        Ok(index) => index,
+        Err(err) => {
+            return Err(anyhow::anyhow!("预加载媒体索引失败：{err}"));
+        }
+    };
+    // 一次读出缩略图失败标记，供退避判断；不逐文件查库。
+    let thumb_failures = state.db.all_thumb_failures();
     let media_started = Instant::now();
     let media_cancelled = run_media_jobs(
         state,
@@ -1351,6 +1409,8 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
         scan_threads,
         &thumb_ctx,
         &thumb_index,
+        &media_index,
+        &thumb_failures,
     );
     let media_ms = media_started.elapsed().as_millis() as u64;
     state.set_scan_status(|s| {
@@ -1568,6 +1628,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             s.added, s.updated, s.skipped, s.removed, s.errors, thumb_note
         );
     });
+    state.force_scan_revision();
     Ok(ScanOutcome::Completed)
 }
 
@@ -1729,7 +1790,7 @@ fn process_media(
     kind: &str,
     source: &str,
 ) -> anyhow::Result<ProcessOutcome> {
-    let prepared = prepare_media(state, path, kind, source, true)?;
+    let prepared = prepare_media(state, path, kind, source, true, None, None)?;
     if let Some(upsert) = &prepared.upsert {
         state.db.upsert_media(upsert)?;
     } else if let Some(item) = &prepared.item {
@@ -1743,19 +1804,49 @@ fn process_media(
 
 /// 探测并准备一条媒体记录。未变记录直接返回数据库中的完整行，供缩略图阶段
 /// 复用；新增/更新记录只在这里探测，真正落库交给扫描批次统一提交。
+/// 扫描开始时一次性预加载的全库媒体索引（path → 快照）。多线程 worker 只读共享。
+pub(crate) type ScanMediaIndex = HashMap<String, crate::db::ScanMediaEntry>;
+
 fn prepare_media(
     state: &AppState,
     path: &Path,
     kind: &str,
     source: &str,
     need_thumb: bool,
+    index: Option<&ScanMediaIndex>,
+    walked_meta: Option<&fs::Metadata>,
 ) -> anyhow::Result<PreparedMedia> {
-    let meta = fs::metadata(path)?;
-    let size = meta.len() as i64;
-    let (mtime, mtime_ns) = file_mtime(&meta);
-    let created_at = file_created(&meta, mtime);
+    let meta;
+    let meta_ref = if let Some(m) = walked_meta {
+        m
+    } else {
+        meta = fs::metadata(path)?;
+        &meta
+    };
+    let size = meta_ref.len() as i64;
+    let (mtime, mtime_ns) = file_mtime(meta_ref);
+    let created_at = file_created(meta_ref, mtime);
     let path_str = util::path_string(path);
-    let existing = state.db.media_by_path(&path_str);
+    // 有预加载索引时全查内存；无索引（收藏即时索引等单文件路径）回退到逐条查库。
+    let from_index = index.and_then(|m| m.get(&path_str));
+    let (existing, live_checked, name_alias) = if let Some(entry) = from_index {
+        // 命中索引：三个值一次拿到，零 DB 查询。
+        (
+            Some(entry.media.clone()),
+            entry.live_checked,
+            entry.name_alias.clone(),
+        )
+    } else if index.is_some() {
+        // 扫描路径但索引里没有 → 新增文件，库中不会有记录，全部用默认值。
+        (None, false, None)
+    } else {
+        // 无索引的单文件路径（收藏即时索引等）：回退到逐条查库。
+        (
+            state.db.media_by_path(&path_str),
+            state.db.live_checked(&path_str),
+            state.db.media_name_alias(&path_str),
+        )
+    };
     if let Some(old) = &existing {
         // 原图模式下的图片不需要缩略图；thumb_key 为空也仍然可以判定未变，
         // 否则每次扫描都会把整库图片重新 probe 一遍。
@@ -1768,7 +1859,7 @@ fn prepare_media(
         {
             // 实况图只在首次扫描检测一次：live_checked=1 的文件直接跳过，
             // 不再每次扫描都读文件头。老库（live_checked=0）补检一次即可。
-            if kind == "image" && !state.db.live_checked(&path_str) {
+            if kind == "image" && !live_checked {
                 match crate::live::detect_with_sidecar(path) {
                     Some(info) => {
                         let _ = state.db.set_live_info(
@@ -1817,10 +1908,7 @@ fn prepare_media(
         }
         _ => media::thumb_key(&path_str, size, mtime_ns),
     };
-    let name = state
-        .db
-        .media_name_alias(&path_str)
-        .unwrap_or_else(|| util::file_name(path));
+    let name = name_alias.unwrap_or_else(|| util::file_name(path));
     let item = MediaUpsert {
         path: path_str,
         source: source.to_string(),

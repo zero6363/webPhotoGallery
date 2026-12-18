@@ -283,6 +283,9 @@ pub struct AppState {
     pub scan: Arc<Mutex<ScanStatus>>,
     /// 扫描状态每次变更递增，前端可用它跳过没有变化的渲染。
     pub scan_revision: Arc<AtomicU64>,
+    /// 上次递增 scan_revision 的毫秒时间戳。扫描中每文件多次更新状态，
+    /// 节流 revision 递增（累加照常），避免前端轮询无意义的刷新风暴。
+    pub scan_revision_at: Arc<AtomicU64>,
     pub scan_queue: Arc<Mutex<VecDeque<ScanJob>>>,
     /// 队列任务的自增 id，用于前端按 id 删除单个排队项。
     pub scan_job_seq: Arc<AtomicU64>,
@@ -298,6 +301,9 @@ pub struct AppState {
     pub watch_wake: Arc<crate::auto_scan::AutoWake>,
     /// 扫描根的文件变化监听器注册表。
     pub watchers: Arc<Mutex<crate::watch::Registry>>,
+    /// 程序自身操作（移动/删除/恢复）对每个扫描根的 watch 抑制截止时间戳（unix 秒）。
+    /// 回调在截止前忽略事件，避免程序自己改文件触发一次无谓的自动扫描。
+    pub watch_suppress: Arc<Mutex<HashMap<String, i64>>>,
     pub scan_worker_running: Arc<AtomicBool>,
     /// 用户请求终止当前扫描后置位；扫描线程在安全边界检查并退出。
     pub scan_cancel_requested: Arc<AtomicBool>,
@@ -359,6 +365,7 @@ impl AppState {
             favorite_view_cache: Arc::new(Mutex::new(None)),
             scan: Arc::new(Mutex::new(ScanStatus::default())),
             scan_revision: Arc::new(AtomicU64::new(0)),
+            scan_revision_at: Arc::new(AtomicU64::new(0)),
             scan_queue: Arc::new(Mutex::new(VecDeque::new())),
             scan_job_seq: Arc::new(AtomicU64::new(1)),
             scan_queue_epoch: Arc::new(AtomicU64::new(1)),
@@ -367,6 +374,7 @@ impl AppState {
             auto_wake: Arc::new(crate::auto_scan::AutoWake::new()),
             watch_wake: Arc::new(crate::auto_scan::AutoWake::new()),
             watchers: Arc::new(Mutex::new(crate::watch::Registry::default())),
+            watch_suppress: Arc::new(Mutex::new(HashMap::new())),
             scan_worker_running: Arc::new(AtomicBool::new(false)),
             scan_cancel_requested: Arc::new(AtomicBool::new(false)),
             archive_progress: Arc::new(Mutex::new(HashMap::new())),
@@ -498,7 +506,35 @@ impl AppState {
         if let Ok(mut s) = self.scan.lock() {
             f(&mut s);
         }
+        // 扫描每文件会多次调用这里更新计数；计数在锁内照常累加，保证准确，
+        // 但 revision 只每 80ms 递增一次，避免前端轮询看到几百次无意义的跳变。
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let last = self.scan_revision_at.load(std::sync::atomic::Ordering::Relaxed);
+        if now_ms.saturating_sub(last) >= 80
+            && self.scan_revision_at.compare_exchange(
+                last,
+                now_ms,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ).is_ok()
+        {
+            self.scan_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// 强制让前端下一次轮询看到最新状态（扫描阶段切换/完成时用）。
+    pub fn force_scan_revision(&self) {
         self.scan_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.scan_revision_at.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// 轻量扫描快照；不克隆队列和耗时字段。

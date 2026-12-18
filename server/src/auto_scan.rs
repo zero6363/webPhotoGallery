@@ -31,6 +31,9 @@ const TICK_LADDER_SECS: [(i64, u64); 6] = [
 const IDLE_TICK_SECS: u64 = 1800;
 /// 磁盘连续繁忙时的推迟节奏（分钟）；8 次之后放弃本轮，等下一个正常到期点。
 const DEFER_LADDER_MIN: [i64; 8] = [15, 20, 30, 45, 60, 60, 60, 60];
+/// 连续多少次 watch 增量扫描后强制做一次全量，防止监听漏事件留下陈旧索引。
+/// 暂时放宽到 50，后续根据扫描日志再调整。
+const INCREMENTAL_BEFORE_FULL: u32 = 50;
 /// 定时扫描错过后的宽限：超过这个时间就不再补跑，
 /// 直接等下一个时刻，避免“晚上十点突然补跑凌晨三点的任务”。
 const DAILY_GRACE_SECS: i64 = 3600;
@@ -109,6 +112,10 @@ pub struct AutoScanRecord {
     pub daily_slot: String,
     /// 文件变化触发的待补跑标记（扫描期间来的事件结束后补一次）。
     pub watch_pending: bool,
+    /// watch 触发的增量扫描范围（多个脏目录的最近公共祖先）；None 表示扫整个根。
+    pub watch_scope: Option<String>,
+    /// 连续增量扫描次数，达到阈值后强制全量一次，防止 watch 漏事件留下陈旧索引。
+    pub incremental_streak: u32,
     /// 自上次扫描以来收到过文件变化事件（用于界面提示）。
     pub watch_last_event: Option<i64>,
     /// 最近执行历史，供设置页查询。
@@ -871,7 +878,25 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
         "watch" => JobOrigin::Watch,
         _ => JobOrigin::Interval,
     };
-    let started = scan::enqueue_scan(state, Some(option.path.clone()), origin);
+    // watch 触发时用脏目录的公共祖先做增量扫描；连续多次增量后强制全量兜底。
+    // 非 watch 触发（interval/daily）始终全量，作为漏事件的最终校准。
+    let (scan_scope, force_full) = if origin == JobOrigin::Watch {
+        let record = auto_snapshot.records.get(&key);
+        let streak = record.map(|r| r.incremental_streak).unwrap_or(0);
+        if streak >= INCREMENTAL_BEFORE_FULL {
+            (None, true)
+        } else {
+            // 脏目录可能已被删除（enqueue 要求目录存在）；此时回退全根，
+            // 让清理阶段按正常逻辑移除失效索引。
+            let scope = record
+                .and_then(|r| r.watch_scope.clone())
+                .filter(|p| std::path::Path::new(p).is_dir());
+            (scope.clone().or_else(|| Some(option.path.clone())), scope.is_none())
+        }
+    } else {
+        (Some(option.path.clone()), true)
+    };
+    let started = scan::enqueue_scan(state, scan_scope.clone(), origin);
     if started && origin == JobOrigin::Watch {
         // 这次扫描已经把当前变化纳入，清掉监听里的脏标记，
         // 避免扫描过程中积累的事件被误当成“又变了”。
@@ -880,7 +905,23 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
     if let Ok(mut auto) = state.auto_scan.lock() {
         if let Some(record) = auto.records.get_mut(&key) {
             if started {
-                record.note = format!("已加入队列（{}触发）", origin.label());
+                if origin == JobOrigin::Watch {
+                    // 增量扫一个子范围时累加，全量（含强制兜底）时归零。
+                    if force_full {
+                        record.incremental_streak = 0;
+                        record.watch_scope = None;
+                    } else {
+                        record.incremental_streak = record.incremental_streak.saturating_add(1);
+                    }
+                    record.note = if force_full {
+                        "已加入队列（文件变化·全量校准）".into()
+                    } else {
+                        format!("已加入队列（文件变化·增量 {}）", scan_scope.as_deref().unwrap_or("全库"))
+                    };
+                } else {
+                    record.note = format!("已加入队列（{}触发）", origin.label());
+                    record.incremental_streak = 0;
+                }
                 record.defer_streak = 0;
                 record.defer_until = None;
                 if !slot_label.is_empty() {

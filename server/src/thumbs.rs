@@ -12,6 +12,11 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
+/// 解码图片时允许的最大内存分配（2GiB）。image 0.25 默认仅 512MiB，
+/// 高分辨率照片解码成 RGBA 后体积会膨胀数倍，70MB+ 的图容易误报
+/// "Memory limit exceeded"。缩略图只需缩小尺寸，放宽上限是安全的。
+const DECODE_MAX_ALLOC: u64 = 2 * 1024 * 1024 * 1024;
+
 /// 缩略图/预览图的渲染参数版本。
 ///
 /// 除了写进数据库 meta，还会写进缩略图目录下的 `.render-spec` 标记文件。
@@ -343,9 +348,18 @@ fn decode_image_file(
     label: &str,
     ffmpeg: Option<&Path>,
 ) -> Result<image::DynamicImage> {
-    let result = image::ImageReader::open(path)
+    // image 0.25 默认 Limits.max_alloc = 512MiB：一张大图解码成 RGBA 后
+    // 像素体积会膨胀数倍，70MB+ 的 JPEG/PNG 很容易超限并报 "Memory limit exceeded"。
+    // 这里放宽到 DECODE_MAX_ALLOC；真正的 OOM 仍由操作系统兜底。
+    // Limits 是 #[non_exhaustive]，只能先取 Default 再改字段；
+    // limits() 原地修改 reader 后返回 ()，不能接在链式调用里。
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(DECODE_MAX_ALLOC);
+    let mut reader = image::ImageReader::open(path)
         .with_context(|| format!("打开图片失败: {}", label))?
-        .with_guessed_format()?
+        .with_guessed_format()?;
+    reader.limits(limits);
+    let result = reader
         .decode()
         .with_context(|| format!("解码图片失败: {}", label));
     match result {
@@ -1101,8 +1115,15 @@ pub fn wait_for_file(path: &Path, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_path_at, rename_key_files};
+    use super::{cache_path_at, rename_key_files, DECODE_MAX_ALLOC};
     use std::path::Path;
+
+    #[test]
+    fn decode_max_alloc_is_relaxed_above_image_default() {
+        // image 0.25 默认 512MiB；放宽到 2GiB 才能覆盖 70MB+ 大图的解码膨胀。
+        assert_eq!(DECODE_MAX_ALLOC, 2 * 1024 * 1024 * 1024);
+        assert!(DECODE_MAX_ALLOC > 512 * 1024 * 1024);
+    }
 
     #[test]
     fn cache_path_uses_media_folder_and_render_tag() {

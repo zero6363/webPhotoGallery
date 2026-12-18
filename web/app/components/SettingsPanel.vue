@@ -135,6 +135,7 @@ interface Settings {
   lightbox_show_folder: boolean
   scan_time_policy: ScanTimePolicy
   scan_disk_threshold: number
+  watch_quiet_secs: number
   version: string
 }
 
@@ -947,7 +948,8 @@ const form = reactive({
   lightbox_show_created_at: true,
   lightbox_show_folder: false,
   scan_time_policy: { enabled: false, allow: [] as string[], deny: [] as string[] },
-  scan_disk_threshold: 70
+  scan_disk_threshold: 70,
+  watch_quiet_secs: 300
 })
 
 const originalImageMode = computed(() => form.gallery_image_mode === 'original')
@@ -957,6 +959,12 @@ const UPDATE_CHECK_VALUES = ['never', 'startup', 'daily', 'weekly'] as const
 function normalizeUpdateCheck(value: unknown) {
   const text = String(value || '')
   return UPDATE_CHECK_VALUES.includes(text as (typeof UPDATE_CHECK_VALUES)[number]) ? text : 'daily'
+}
+
+// 静默时长后端限定 15~3600 秒；缺省/非法值回落到 5 分钟，避免 0 导致事件立刻触发扫描。
+function normalizeWatchQuiet(value: unknown): number {
+  const n = Math.round(Number(value))
+  return Number.isFinite(n) && n > 0 ? Math.max(15, Math.min(3600, n)) : 300
 }
 
 function normalizeSlideshowInterval() {
@@ -1030,7 +1038,8 @@ async function load() {
         allow: Array.isArray(data.scan_time_policy?.allow) ? [...data.scan_time_policy.allow] : [],
         deny: Array.isArray(data.scan_time_policy?.deny) ? [...data.scan_time_policy.deny] : []
       },
-      scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(data.scan_disk_threshold) || 0)))
+      scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(data.scan_disk_threshold) || 0))),
+      watch_quiet_secs: normalizeWatchQuiet(data.watch_quiet_secs)
     })
     passwordEnabled.value = data.password_required
     newPassword.value = ''
@@ -1736,7 +1745,8 @@ async function save(): Promise<boolean> {
       allow: [...form.scan_time_policy.allow],
       deny: [...form.scan_time_policy.deny]
     },
-    scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(form.scan_disk_threshold) || 0)))
+    scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(form.scan_disk_threshold) || 0))),
+    watch_quiet_secs: normalizeWatchQuiet(form.watch_quiet_secs)
   }
 
   if (!passwordEnabled.value) payload.password = ''
@@ -1820,7 +1830,8 @@ async function save(): Promise<boolean> {
       scan_disk_threshold: Math.max(
         0,
         Math.min(100, Math.round(Number(result.settings.scan_disk_threshold) || 0))
-      )
+      ),
+      watch_quiet_secs: normalizeWatchQuiet(result.settings.watch_quiet_secs)
     })
     passwordEnabled.value = result.settings.password_required
     newPassword.value = ''
@@ -2683,6 +2694,19 @@ onBeforeUnmount(() => {
                   class="field-input"
                 />
                 <small>按 % Disk Time 判断。超过阈值后会按 15/20/30/45/60 分钟依次推迟，最多 8 次后放弃本轮。</small>
+              </label>
+              <label class="field">
+                <span>文件变化后静默时长</span>
+                <select v-model.number="form.watch_quiet_secs" class="field-input">
+                  <option :value="15">15 秒（即时）</option>
+                  <option :value="30">30 秒</option>
+                  <option :value="60">1 分钟</option>
+                  <option :value="180">3 分钟</option>
+                  <option :value="300">5 分钟（推荐，适合批量复制）</option>
+                  <option :value="600">10 分钟</option>
+                  <option :value="1800">30 分钟</option>
+                </select>
+                <small>只影响「文件变化时自动扫描」。每收到一个新文件就重新计时，直到连续静默这么久才扫描——批量复制过程中不会中途扫盘。默认 5 分钟。</small>
               </label>
               <p class="scan-auto-state">
                 <UIcon name="i-lucide-hard-drive" />

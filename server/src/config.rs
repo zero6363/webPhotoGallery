@@ -183,6 +183,10 @@ pub struct Config {
     /// 自动扫描会推迟；手动扫描不受影响。
     #[serde(default = "default_disk_threshold")]
     pub scan_disk_threshold: u32,
+    /// 文件变化监听的静默时长（秒）：最后一个事件之后要安静这么久才触发扫描。
+    /// 每来一个新事件都会重新计时，所以批量复制期间不会中途扫描。
+    #[serde(default = "default_watch_quiet_secs")]
+    pub watch_quiet_secs: u32,
 }
 
 fn default_true() -> bool {
@@ -195,6 +199,15 @@ fn default_update_check() -> String {
 
 fn default_disk_threshold() -> u32 {
     70
+}
+
+fn default_watch_quiet_secs() -> u32 {
+    300
+}
+
+/// 静默时长的合法范围（秒）。太短会在批量复制中途触发扫描，太长则变化后迟迟不扫。
+pub fn clamp_watch_quiet_secs(secs: u32) -> u32 {
+    secs.clamp(15, 3600)
 }
 
 fn default_sort_key() -> String {
@@ -283,6 +296,7 @@ impl Default for Config {
             lightbox_show_folder: false,
             scan_time_policy: ScanTimePolicy::default(),
             scan_disk_threshold: default_disk_threshold(),
+            watch_quiet_secs: default_watch_quiet_secs(),
         }
     }
 }
@@ -654,6 +668,16 @@ mod tests {
         assert_eq!(super::clean_path("D:\\"), "D:\\");
         assert_eq!(super::clean_path(r"\\nas\share\"), r"\\nas\share");
         assert_eq!(super::clean_path("   "), "");
+    }
+
+    #[test]
+    fn watch_quiet_secs_defaults_to_five_minutes_and_clamps() {
+        // 老配置没有这个字段时，serde 默认值必须是 5 分钟，而不是 0（0 会导致每次事件立刻扫描）。
+        let cfg: Config = serde_json::from_str(r#"{"scan_roots":[]}"#).unwrap();
+        assert_eq!(cfg.watch_quiet_secs, 300);
+        assert_eq!(super::clamp_watch_quiet_secs(0), 15);
+        assert_eq!(super::clamp_watch_quiet_secs(60), 60);
+        assert_eq!(super::clamp_watch_quiet_secs(99999), 3600);
     }
 
     #[test]

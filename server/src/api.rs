@@ -296,6 +296,7 @@ struct SettingsView {
     lightbox_show_folder: bool,
     scan_time_policy: crate::config::ScanTimePolicy,
     scan_disk_threshold: u32,
+    watch_quiet_secs: u32,
     version: &'static str,
 }
 
@@ -346,6 +347,8 @@ struct SettingsUpdate {
     scan_time_policy: Option<crate::config::ScanTimePolicy>,
     /// 磁盘繁忙阈值（百分比）。
     scan_disk_threshold: Option<u32>,
+    /// 文件变化监听的静默时长（秒）。
+    watch_quiet_secs: Option<u32>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -2600,10 +2603,14 @@ async fn move_archive_item(
 
     let name = archive.name.clone();
     let src_for_move = src.clone();
+    // 程序自己移动压缩包：抑制源根与目标根的 watch，操作前后各一次覆盖跨盘 copy。
+    let suppress_after = [src.clone(), target_dir.clone()];
+    crate::watch::suppress_paths(&state, &suppress_after);
     let moved = tokio::task::spawn_blocking(move || move_into_dir(&src_for_move, &target_dir, &name))
         .await
         .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
         .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err))?;
+    crate::watch::suppress_paths(&state, &suppress_after);
     let new_path = util::path_string(&moved);
     let new_name = util::file_name(&moved);
     // 指纹里带路径，移动后按新路径重算，并把封面文件、解压缓存目录一起改名。
@@ -2805,10 +2812,14 @@ async fn delete_archive_files(
         };
         let dir = cfg.path(&state.base, &folder);
         let name = archive.name.clone();
+        // 程序自己删除压缩包：抑制源根 watch，操作前后各一次覆盖跨盘 copy。
+        let suppress_after = [src.clone()];
+        crate::watch::suppress_paths(&state, &suppress_after);
         let moved = tokio::task::spawn_blocking(move || move_to_dir(&src, &dir, &name))
             .await
             .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
             .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+        crate::watch::suppress_paths(&state, &suppress_after);
         trash = Some(util::path_string(&moved));
     }
 
@@ -3474,10 +3485,14 @@ async fn apply_delete(state: AppState, id: i64) -> ApiResult<JsonValue> {
     };
     let dir = cfg.path(&state.base, &folder);
     let name = item.name.clone();
+    // 程序自己删文件：抑制源根 watch，避免触发无谓的自动扫描。
+    let suppress_after = [src.clone()];
+    crate::watch::suppress_paths(&state, &suppress_after);
     let moved = tokio::task::spawn_blocking(move || move_to_dir(&src, &dir, &name))
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    crate::watch::suppress_paths(&state, &suppress_after);
     let key = media_item_key(&item.path);
     let thumb_key = item.thumb_key.clone();
     run_db_blocking(state, move |state| {
@@ -3517,10 +3532,15 @@ async fn apply_move(state: AppState, id: i64, target_raw: &str) -> ApiResult<Jso
     let name_for_db = name.clone();
     let name_for_resp = name.clone();
     let target_for_move = target_dir.clone();
+    // 程序自己移动文件：抑制源根与目标根的 watch（同盘 rename 会同时改两处）。
+    // 操作前后各抑制一次：跨盘 copy 大文件期间持续产生事件，收尾时再延一次窗口吞掉它们。
+    let suppress_after = [src.clone(), target_dir.clone()];
+    crate::watch::suppress_paths(&state, &suppress_after);
     let moved = tokio::task::spawn_blocking(move || move_to_dir(&src, &target_for_move, &name))
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    crate::watch::suppress_paths(&state, &suppress_after);
     let new_path = util::path_string(&moved);
     let folder = Path::new(&new_path)
         .parent()
@@ -4012,6 +4032,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         lightbox_show_folder: cfg.lightbox_show_folder,
         scan_time_policy: cfg.scan_time_policy.clone(),
         scan_disk_threshold: cfg.scan_disk_threshold,
+        watch_quiet_secs: cfg.watch_quiet_secs,
         version: state.version,
     }
 }
@@ -4443,6 +4464,9 @@ async fn put_settings(
     }
     if let Some(v) = payload.scan_disk_threshold {
         cfg.scan_disk_threshold = v.clamp(0, 100);
+    }
+    if let Some(v) = payload.watch_quiet_secs {
+        cfg.watch_quiet_secs = crate::config::clamp_watch_quiet_secs(v);
     }
 
     cfg.ensure_dirs(&state.base)?;

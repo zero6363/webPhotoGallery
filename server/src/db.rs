@@ -212,6 +212,15 @@ fn media_full_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaFull> {
     })
 }
 
+/// 扫描预加载用的单条媒体快照：完整记录 + 别名 + 实况检测标记。
+/// 一次扫描只读一次全库，之后 prepare_media 全查内存，不再逐文件查 SQLite。
+#[derive(Debug, Clone)]
+pub struct ScanMediaEntry {
+    pub media: MediaFull,
+    pub name_alias: Option<String>,
+    pub live_checked: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaUpsert {
     pub path: String,
@@ -715,6 +724,15 @@ impl Db {
             -- 首页/扫描摘要的计数只读索引，不再回表扫全表。
             CREATE INDEX IF NOT EXISTS idx_media_counts
                 ON media(source, missing, kind, is_live);
+            -- 实况视图：WHERE source/missing/is_live + ORDER BY mtime DESC, id DESC。
+            -- 46 万行库上 count 从 ~40ms 降到 ~0.2ms、列表排序从临时 B-Tree
+            -- 降为索引顺序读。is_live 必须在 kind 前面，因为实况查询不限制 kind。
+            CREATE INDEX IF NOT EXISTS idx_media_live_mtime
+                ON media(source, missing, is_live, mtime DESC, id DESC);
+            -- 视频视图：WHERE kind='video' + ORDER BY mtime DESC, id DESC。
+            -- 图片视图已被 idx_media_source_mtime 覆盖（is_live=0 过滤后顺序读）。
+            CREATE INDEX IF NOT EXISTS idx_media_kind_mtime
+                ON media(source, missing, kind, mtime DESC, id DESC);
             -- 收藏去重按大小/尺寸/时间分组；索引顺序与 GROUP BY 一致。
             CREATE INDEX IF NOT EXISTS idx_media_favorite_group
                 ON media(source, missing, size, width, height, mtime);
@@ -743,6 +761,11 @@ impl Db {
                 ON collection_items(item_key);
             CREATE INDEX IF NOT EXISTS idx_recent_viewed
                 ON recent(viewed_at DESC);
+            -- 缩略图失败退避：固定坏文件不必每次扫描都重试解码。
+            CREATE TABLE IF NOT EXISTS thumb_failures (
+                thumb_key TEXT PRIMARY KEY,
+                failed_at INTEGER NOT NULL
+            );
             "#,
         )?;
 
@@ -1443,6 +1466,86 @@ impl Db {
             .optional()
             .ok()
             .flatten()
+    }
+
+    /// 一次性读出全库媒体快照，供扫描阶段预加载。
+    /// 通过 LEFT JOIN 把别名和实况检测标记一并取出，避免逐文件查三次库。
+    /// 不按 missing 过滤，行为与 media_by_path 保持一致（缺失记录仍参与路径比对）。
+    pub fn all_media_for_scan(&self) -> Result<HashMap<String, ScanMediaEntry>> {
+        let conn = self.read();
+        let sql = "SELECT m.id, m.path, m.source, m.name, m.kind,
+                          COALESCE(m.thumb_key, ''), m.size, m.mtime,
+                          COALESCE(m.mtime_ns, 0), m.created_at, m.duration,
+                          COALESCE(m.orientation, 0),
+                          a.name, m.live_checked
+                   FROM media m
+                   LEFT JOIN media_name_aliases a ON a.path = m.path";
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            let media = MediaFull {
+                id: r.get(0)?,
+                path: r.get(1)?,
+                source: r.get(2)?,
+                name: r.get(3)?,
+                kind: r.get(4)?,
+                thumb_key: r.get(5)?,
+                size: r.get(6)?,
+                mtime: r.get(7)?,
+                mtime_ns: r.get(8)?,
+                created_at: r.get(9)?,
+                duration: r.get(10)?,
+                orientation: r.get::<_, i64>(11)? as u8,
+            };
+            let alias: Option<String> = r.get(12)?;
+            let name_alias = alias.filter(|s| !s.is_empty());
+            let live_checked = r.get::<_, i64>(13)? != 0;
+            Ok((media.path.clone(), ScanMediaEntry {
+                media,
+                name_alias,
+                live_checked,
+            }))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (path, entry) = row?;
+            map.insert(path, entry);
+        }
+        Ok(map)
+    }
+
+    /// 一次读出所有缩略图失败标记，供扫描预加载（避免逐文件查库）。
+    pub fn all_thumb_failures(&self) -> HashMap<String, i64> {
+        let conn = self.read();
+        let mut out = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare("SELECT thumb_key, failed_at FROM thumb_failures") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    out.insert(row.0, row.1);
+                }
+            }
+        }
+        out
+    }
+
+    /// 记录缩略图生成失败时间（写连接，低频）。
+    pub fn mark_thumb_failure(&self, thumb_key: &str, failed_at: i64) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT INTO thumb_failures(thumb_key, failed_at) VALUES(?1, ?2)
+             ON CONFLICT(thumb_key) DO UPDATE SET failed_at = excluded.failed_at",
+            rusqlite::params![thumb_key, failed_at],
+        );
+    }
+
+    /// 缩略图生成成功后清除失败标记。
+    pub fn clear_thumb_failure(&self, thumb_key: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM thumb_failures WHERE thumb_key = ?1",
+            [thumb_key],
+        );
     }
 
     pub fn remove_media_by_path(&self, path: &str) -> Result<()> {
@@ -2654,6 +2757,43 @@ mod tests {
         assert_eq!(info.kind, crate::live::LiveKind::EmbeddedMp4);
         assert_eq!(info.video_offset, 512);
         assert_eq!(info.video_len, Some(2048));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preload_scan_index_includes_alias_and_live_checked() {
+        let base = std::env::temp_dir().join(format!(
+            "gallery-db-scan-index-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = Db::open(&base.join("gallery.db")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO media(path, source, name, folder, kind, size, mtime, mtime_ns, live_checked)
+                 VALUES('D:\\p\\a.jpg','library','a.jpg','D:\\p','image',100,1700000000,123,1),
+                       ('D:\\p\\b.jpg','library','b.jpg','D:\\p','image',200,1700000001,456,0);
+                 INSERT INTO media_name_aliases(path, name) VALUES('D:\\p\\a.jpg','别名A');
+                 INSERT INTO thumb_failures(thumb_key, failed_at) VALUES('badkey', 1700000000);",
+            )
+            .unwrap();
+        }
+        let index = db.all_media_for_scan().unwrap();
+        assert_eq!(index.len(), 2);
+        let a = index.get(r"D:\p\a.jpg").unwrap();
+        assert_eq!(a.media.size, 100);
+        assert_eq!(a.media.mtime_ns, 123);
+        assert_eq!(a.name_alias.as_deref(), Some("别名A"));
+        assert!(a.live_checked);
+        let b = index.get(r"D:\p\b.jpg").unwrap();
+        assert_eq!(b.name_alias, None);
+        assert!(!b.live_checked);
+        let failures = db.all_thumb_failures();
+        assert_eq!(failures.get("badkey"), Some(&1700000000));
+        db.clear_thumb_failure("badkey");
+        assert!(db.all_thumb_failures().is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,20 +1,27 @@
 //! 扫描根的文件变化监听。
 //!
-//! 只负责“有没有变化”这一件事：事件进来记一个时间戳，静默 15 秒后交给
+//! 只负责“有没有变化”这一件事：事件进来记一个时间戳，静默足够久后交给
 //! 调度器置 `watch_pending`，由调度器按串行队列真正触发扫描。
-//! 这样监听回调永远不做重活，扫描期间来的事件也不会丢——扫描结束后补一次。
+//! 静默时长可配置（默认 5 分钟）且是滑动的：每来一个事件都重新计时，
+//! 批量复制期间不会中途扫描。监听回调永远不做重活，扫描期间来的事件也不会丢。
 
 use crate::config::{clean_path, scan_path_key_for_compare, Config};
 use crate::state::AppState;
 use notify::{RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 事件静默多久才算“变化停止”，避免拷贝大目录时连续触发。
-const QUIET_SECS: i64 = 15;
+/// 从配置读取（默认 5 分钟），每来一个新事件都会重新计时——这是滑动窗口：
+/// 批量复制时只要还在持续进文件，就一直不触发，直到最后一批安静够久。
+/// 只读内存里的 cfg，不碰磁盘/数据库。
+fn quiet_secs(state: &AppState) -> i64 {
+    crate::config::clamp_watch_quiet_secs(state.config().watch_quiet_secs) as i64
+}
 /// 单个根目录文件数超过它就降级为定时扫描：几十万文件的递归监听
 /// 会占用大量句柄与内存，收益远小于代价。
 const MAX_WATCH_ENTRIES: usize = 50_000;
@@ -31,6 +38,8 @@ struct RootWatcher {
     path: String,
     /// 最近一次相关事件的本地时间戳（0 表示还没有事件）。
     dirty_at: Arc<AtomicI64>,
+    /// 该根下收到事件的目录（绝对路径），用于增量扫描时只重扫这些子树。
+    dirty_dirs: Arc<Mutex<HashSet<String>>>,
     _watcher: notify::RecommendedWatcher,
 }
 
@@ -124,14 +133,26 @@ fn too_many_entries(path: &Path) -> bool {
 }
 
 fn build_watcher(
+    key: &str,
     path: &str,
     cfg: &Config,
     wake: Arc<crate::auto_scan::AutoWake>,
-) -> Result<(notify::RecommendedWatcher, Arc<AtomicI64>), String> {
+    suppress: Arc<std::sync::Mutex<HashMap<String, i64>>>,
+) -> Result<
+    (
+        notify::RecommendedWatcher,
+        Arc<AtomicI64>,
+        Arc<Mutex<HashSet<String>>>,
+    ),
+    String,
+> {
     let dirty_at = Arc::new(AtomicI64::new(0));
     let flag = dirty_at.clone();
+    let dirty_dirs = Arc::new(Mutex::new(HashSet::new()));
+    let dirs_for_cb = dirty_dirs.clone();
     let last_notify = Arc::new(AtomicI64::new(0));
     let excluded_cfg = cfg.clone();
+    let suppress_key = key.to_string();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else {
             return;
@@ -139,12 +160,33 @@ fn build_watcher(
         if event.paths.is_empty() {
             return;
         }
-        let relevant = event.paths.iter().any(|p| {
+        let now = crate::util::now_unix();
+        // 程序自己移动/删除文件时短暂抑制该根：这类事件不该触发无谓的自动扫描。
+        // 抑制截止时间按根保存，只影响对应根，不吞掉其它目录的真实变化。
+        let in_suppress = suppress
+            .lock()
+            .map(|m| is_suppressed(&m, &suppress_key, now))
+            .unwrap_or(false);
+        if in_suppress {
+            return;
+        }
+        // 收集脏目录：只记录非排除路径所在目录，供增量扫描只重扫这些子树。
+        let mut dirs_guard = dirs_for_cb.lock().ok();
+        let mut any_relevant = false;
+        for p in &event.paths {
             let text = p.to_string_lossy().replace('\\', "/");
-            !is_excluded(&text, &excluded_cfg)
-        });
-        if relevant {
-            let now = crate::util::now_unix();
+            if is_excluded(&text, &excluded_cfg) {
+                continue;
+            }
+            any_relevant = true;
+            if let Some(parent) = p.parent() {
+                if let Some(dirs) = dirs_guard.as_mut() {
+                    dirs.insert(crate::util::path_string(parent));
+                }
+            }
+        }
+        drop(dirs_guard);
+        if any_relevant {
             flag.store(now, Ordering::Release);
             // 拷贝一个目录会连出几千个事件：同一秒里只叫醒收集线程一次，
             // 它醒来会按“最后一个事件 + 静默时长”重新算该睡多久。
@@ -157,7 +199,7 @@ fn build_watcher(
     watcher
         .watch(Path::new(path), RecursiveMode::Recursive)
         .map_err(|err| err.to_string())?;
-    Ok((watcher, dirty_at))
+    Ok((watcher, dirty_at, dirty_dirs))
 }
 
 /// 对齐监听器：新增开启 watch 的根、移除已关闭的根、重建失败的根。
@@ -239,8 +281,14 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
             );
             continue;
         }
-        match build_watcher(&path, cfg, state.watch_wake.clone()) {
-            Ok((watcher, dirty_at)) => {
+        match build_watcher(
+            &key,
+            &path,
+            cfg,
+            state.watch_wake.clone(),
+            state.watch_suppress.clone(),
+        ) {
+            Ok((watcher, dirty_at, dirty_dirs)) => {
                 registry.errors.remove(&key);
                 registry.retry_at.remove(&key);
                 registry.fail_streak.remove(&key);
@@ -249,6 +297,7 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
                     RootWatcher {
                         path: path.clone(),
                         dirty_at,
+                        dirty_dirs,
                         _watcher: watcher,
                     },
                 );
@@ -274,23 +323,43 @@ fn bump_retry(registry: &mut Registry, key: &str, now: i64) {
         .insert(key.to_string(), now + RETRY_LADDER_SECS[index]);
 }
 
+/// 一个根目录是否已安静够久、可以收下（dirty_at 是最后一个事件的时间）。
+fn is_ready(dirty_at: i64, now: i64, quiet: i64) -> bool {
+    dirty_at > 0 && dirty_at <= now - quiet
+}
+
+/// 距离可以收下还要等多久（秒）。没有事件时返回 None。
+fn seconds_until_ready(dirty_at: i64, now: i64, quiet: i64) -> Option<i64> {
+    if dirty_at <= 0 {
+        return None;
+    }
+    Some((dirty_at + quiet - now).max(1))
+}
+
 /// 把“静默足够久”的变化转成待扫描标记。返回 true 表示有新变化被收下，
 /// 调用方应该立刻通知调度器，而不是等它睡到下一档。
 pub fn collect_pending(state: &AppState) -> bool {
-    let quiet = crate::util::now_unix() - QUIET_SECS;
+    let now = crate::util::now_unix();
+    let quiet = quiet_secs(state);
     let Ok(registry) = state.watchers.lock() else {
         return false;
     };
     if registry.roots.is_empty() {
         return false;
     }
-    let ready: Vec<(String, String)> = registry
+    let ready: Vec<(String, String, Vec<String>)> = registry
         .roots
         .iter()
         .filter_map(|(key, watcher)| {
             let at = watcher.dirty_at.load(Ordering::Acquire);
-            if at > 0 && at <= quiet {
-                Some((key.clone(), watcher.path.clone()))
+            if is_ready(at, now, quiet) {
+                // 取出并清空脏目录：这些变化已被本次收集消费。
+                let dirs = watcher
+                    .dirty_dirs
+                    .lock()
+                    .map(|mut m| std::mem::take(&mut *m).into_iter().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                Some((key.clone(), watcher.path.clone(), dirs))
             } else {
                 None
             }
@@ -304,17 +373,25 @@ pub fn collect_pending(state: &AppState) -> bool {
     let Ok(mut auto) = state.auto_scan.lock() else {
         return false;
     };
-    let now = crate::util::now_unix();
     let mut changed = false;
-    for (key, path) in ready {
+    for (key, path, dirs) in ready {
         let record = auto.records.entry(key).or_default();
         if record.path.is_empty() {
-            record.path = path;
+            record.path = path.clone();
         }
         if record.watch_last_event.map(|at| at >= now).unwrap_or(false) {
             continue;
         }
         record.watch_last_event = Some(now);
+        // 多个脏目录取最近公共祖先作为增量范围；LCA 必须落在扫描根之内且不等于根，
+        // 否则退化成全根扫描（None）。没有脏目录也是全根。
+        record.watch_scope = common_ancestor(&dirs).and_then(|scope| {
+            if path_in_root(Path::new(&scope), &path) && scope != path {
+                Some(scope)
+            } else {
+                None
+            }
+        });
         record.watch_pending = true;
         changed = true;
     }
@@ -326,7 +403,7 @@ pub fn collect_pending(state: &AppState) -> bool {
 /// 新增或恢复的目录也不该等半小时才建上监听。
 ///
 /// 等待时长不是固定一分钟：有目录刚收到事件时，就精确睡到「最后一个事件 + 静默时长」，
-/// 这样文件变化 15 秒后就能收下并叫醒调度器，而空闲时仍然是一分钟才醒一次。
+/// 这样文件变化并安静够配置时长后就能收下并叫醒调度器，而空闲时仍然是一分钟才醒一次。
 #[cfg(not(test))]
 pub fn spawn_reconciler(state: AppState) {
     std::thread::spawn(move || {
@@ -351,21 +428,17 @@ fn next_collect_wait(state: &AppState) -> Duration {
         return Duration::from_secs(RECONCILE_SECS);
     };
     let mut earliest: Option<i64> = None;
+    let quiet = quiet_secs(state);
     for watcher in registry.roots.values() {
         let at = watcher.dirty_at.load(Ordering::Acquire);
-        if at <= 0 {
-            continue;
+        if let Some(secs) = seconds_until_ready(at, now, quiet) {
+            earliest = Some(earliest.map(|cur| cur.min(secs)).unwrap_or(secs));
         }
-        let ready_at = at + QUIET_SECS;
-        if ready_at <= now {
-            return Duration::from_secs(1);
-        }
-        earliest = Some(earliest.map(|cur| cur.min(ready_at)).unwrap_or(ready_at));
     }
+    // 最多睡 RECONCILE_SECS 就醒一次：静默可能是 5 分钟甚至 30 分钟，
+    // 但中途若有新事件会通过 watch_wake 打断睡眠；定期醒来也便于对齐配置变化。
     match earliest {
-        Some(at) => {
-            Duration::from_secs(((at - now) as u64).clamp(1, RECONCILE_SECS))
-        }
+        Some(secs) => Duration::from_secs((secs as u64).clamp(1, RECONCILE_SECS)),
         None => Duration::from_secs(RECONCILE_SECS),
     }
 }
@@ -388,6 +461,98 @@ pub fn snapshot(state: &AppState) -> serde_json::Value {
         "skipped": registry.skipped,
         "retry_in": retry_in,
     })
+}
+
+/// 程序自身操作（移动/删除/恢复）抑制 watch 的时长（秒）。
+/// 要覆盖“copy+delete 跨盘移动”的整个写入过程以及事件传递延迟。
+const SUPPRESS_SECS: i64 = 8;
+
+/// 某根当前是否处于抑制期（now 早于其抑制截止时间）。
+fn is_suppressed(map: &HashMap<String, i64>, key: &str, now: i64) -> bool {
+    map.get(key).map(|&deadline| now < deadline).unwrap_or(false)
+}
+
+/// 求多条绝对路径的最近公共祖先。用于把多个脏目录收敛成一个扫描范围。
+/// 输入统一用 `/` 分隔；返回规范化后的路径字符串。
+fn common_ancestor(paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let norm = |s: &str| {
+        s.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let first = norm(&paths[0]);
+    let mut common: Vec<String> = first
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_string())
+        .collect();
+    for p in &paths[1..] {
+        let normalized = norm(p);
+        let parts: Vec<&str> = normalized.split('/').filter(|c| !c.is_empty()).collect();
+        let mut i = 0;
+        while i < common.len() && i < parts.len() && common[i].eq_ignore_ascii_case(parts[i]) {
+            i += 1;
+        }
+        common.truncate(i);
+        if common.is_empty() {
+            return None;
+        }
+    }
+    if common.is_empty() {
+        return None;
+    }
+    // Windows 盘符组件形如 "D:"，直接拼回 "D:/..."。
+    let joined = common.join("/");
+    Some(if joined.contains(':') {
+        joined
+    } else {
+        format!("/{joined}")
+    })
+}
+
+/// 路径 p 是否位于根目录 root 之下（含自身）。统一分隔符与大小写后做前缀比较。
+fn path_in_root(p: &Path, root: &str) -> bool {
+    let norm = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_ascii_lowercase();
+    let p = norm(&p.to_string_lossy());
+    let root = norm(root);
+    if root.is_empty() {
+        return false;
+    }
+    p == root || p.starts_with(&format!("{root}/"))
+}
+
+/// 抑制这些路径所属扫描根的 watch 事件，直到 now + SUPPRESS_SECS。
+/// 移动/删除等程序自身改动文件后调用，避免触发一次无谓的自动扫描。
+/// 传入源文件与目标路径；不在任何扫描根内的路径自动忽略。
+pub fn suppress_paths(state: &AppState, paths: &[std::path::PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let cfg = state.config();
+    let mut keys = Vec::new();
+    for option in &cfg.scan_root_options {
+        if !option.auto.watch {
+            continue;
+        }
+        if paths.iter().any(|p| path_in_root(p, &option.path)) {
+            keys.push(scan_path_key_for_compare(&option.path));
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    let deadline = crate::util::now_unix() + SUPPRESS_SECS;
+    if let Ok(mut map) = state.watch_suppress.lock() {
+        for key in keys {
+            // 只延后、不提前：操作可能调用多次（开始前与结束后），
+            // 取最晚的截止才能让收尾事件也落在抑制窗口内。
+            let entry = map.entry(key).or_insert(0);
+            *entry = (*entry).max(deadline);
+        }
+    }
 }
 
 /// 清理计时用的辅助：把监听里的 dirty 标记归零（扫描已经开始，事件算已消费）。
@@ -418,5 +583,67 @@ mod tests {
     #[test]
     fn unc_paths_are_treated_as_network() {
         assert!(is_network_path(r"\\NAS\Photos"));
+    }
+
+    #[test]
+    fn suppress_matches_only_paths_under_the_root() {
+        assert!(path_in_root(Path::new(r"D:\Photos\2024\a.jpg"), "D:/Photos"));
+        assert!(path_in_root(Path::new(r"D:\Photos"), "D:/Photos/"));
+        assert!(path_in_root(Path::new("d:/photos/sub/a.jpg"), "D:\\Photos"));
+        // 前缀相同但不是子目录（D:\Photos2 不应匹配 D:\Photos 根）。
+        assert!(!path_in_root(Path::new(r"D:\Photos2\a.jpg"), "D:/Photos"));
+        assert!(!path_in_root(Path::new(r"E:\Other\a.jpg"), "D:/Photos"));
+    }
+
+    #[test]
+    fn suppress_is_per_root_and_time_bounded() {
+        let mut map = HashMap::new();
+        map.insert("root-a".to_string(), 1008); // 1000 + 8 秒
+        assert!(is_suppressed(&map, "root-a", 1000));
+        assert!(is_suppressed(&map, "root-a", 1007));
+        assert!(!is_suppressed(&map, "root-a", 1008), "截止时刻起不再抑制");
+        assert!(!is_suppressed(&map, "root-b", 1000), "其它根不受影响");
+        assert!(!is_suppressed(&map, "unknown", 1000));
+    }
+
+    #[test]
+    fn quiet_window_slides_forward_on_each_event() {
+        // 静默 5 分钟：t=1000 来第一张图，t=1100 又来第二张。
+        // 滑动语义要求以最后一个事件为准——t=1350 时还不能收（1100+300=1400 才到期）。
+        let quiet = 300;
+        assert!(!is_ready(1000, 1100, quiet));
+        assert!(!is_ready(1100, 1350, quiet), "新事件应把计时推后，不能按第一张算");
+        assert!(!is_ready(1100, 1399, quiet));
+        assert!(is_ready(1100, 1400, quiet), "静默满 5 分钟才收下");
+        // 剩余等待也随新事件重算：t=1100 时还要等 300 秒，而不是按第一张算的 200 秒。
+        assert_eq!(seconds_until_ready(1000, 1100, quiet), Some(200));
+        assert_eq!(seconds_until_ready(1100, 1100, quiet), Some(300));
+        assert_eq!(seconds_until_ready(1100, 1350, quiet), Some(50));
+        assert_eq!(seconds_until_ready(0, 1100, quiet), None, "dirty_at=0 是哨兵，表示无事件");
+    }
+
+    #[test]
+    fn common_ancestor_finds_shared_directory() {
+        let a = common_ancestor(&[
+            r"D:\Photos\2024\a.jpg".into(),
+            r"D:\Photos\2024\sub\b.jpg".into(),
+        ]);
+        assert_eq!(a.as_deref(), Some("D:/Photos/2024"));
+        let b = common_ancestor(&[
+            r"D:\Photos\2024\a.jpg".into(),
+            r"D:\Photos\2025\b.jpg".into(),
+        ]);
+        assert_eq!(b.as_deref(), Some("D:/Photos"));
+        // 单个路径返回自身；空集返回 None。
+        assert_eq!(
+            common_ancestor(&[r"D:\Photos\x".into()]).as_deref(),
+            Some("D:/Photos/x")
+        );
+        assert_eq!(common_ancestor(&[]), None);
+        // 不同盘符没有公共祖先。
+        assert_eq!(
+            common_ancestor(&[r"D:\a".into(), r"E:\b".into()]),
+            None
+        );
     }
 }
