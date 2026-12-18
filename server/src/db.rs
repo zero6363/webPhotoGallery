@@ -392,6 +392,8 @@ impl Db {
                 live_kind TEXT,
                 live_path TEXT,
                 live_offset INTEGER,
+                live_len INTEGER,
+                live_checked INTEGER NOT NULL DEFAULT 0,
                 size INTEGER NOT NULL DEFAULT 0,
                 mtime INTEGER NOT NULL DEFAULT 0,
                 mtime_ns INTEGER NOT NULL DEFAULT 0,
@@ -559,6 +561,30 @@ impl Db {
                 "ALTER TABLE media ADD COLUMN local_hour TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
+        }
+        // 实况图信息扩展：live_len 记录 XMP 声明的视频长度；live_checked 标记
+        // 该图片是否已做过实况检测，避免每次扫描重复读取文件头。老库默认 0，
+        // 扫描时对未检测的图片补一次即可，不需要全表立即重扫。
+        let has_live_len = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "live_len")
+        };
+        if !has_live_len {
+            conn.execute("ALTER TABLE media ADD COLUMN live_len INTEGER", [])?;
+        }
+        let has_live_checked = {
+            let mut stmt = conn.prepare("PRAGMA table_info(media)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.flatten().any(|name| name == "live_checked")
+        };
+        if !has_live_checked {
+            conn.execute(
+                "ALTER TABLE media ADD COLUMN live_checked INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            // 已经标记为实况图的记录视为检测过；普通图片留给扫描补检。
+            conn.execute("UPDATE media SET live_checked = 1 WHERE is_live = 1", [])?;
         }
         // 时区变化后旧的本地日期会失真。用一个固定时刻的本地时间作为探针，
         // 只有时区（或夏令时规则）变化时才整表重算，正常启动不做全表更新。
@@ -1196,6 +1222,94 @@ impl Db {
             [name, path],
         )?;
         Ok(())
+    }
+
+    /// 标记一条媒体为实况图，写入方案类型、视频偏移/长度或独立视频路径。
+    /// 由扫描阶段检测到实况图后调用；普通图片不应调用。
+    pub fn set_live_info(
+        &self,
+        path: &str,
+        kind: &str,
+        video_offset: u64,
+        video_len: Option<u64>,
+        video_path: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET is_live = 1, live_kind = ?1, live_offset = ?2, \
+             live_len = ?3, live_path = ?4, live_checked = 1 WHERE path = ?5",
+            rusqlite::params![
+                kind,
+                video_offset as i64,
+                video_len.map(|n| n as i64),
+                video_path,
+                path
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 文件内容变化后清除旧的实况标记，等待本次扫描重新检测。
+    pub fn clear_live_info(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET is_live = 0, live_kind = NULL, live_offset = NULL, \
+             live_len = NULL, live_path = NULL, live_checked = 0 WHERE path = ?1",
+            [path],
+        )?;
+        Ok(())
+    }
+
+    /// 标记一张图片已做过实况检测，但不是实况图。
+    /// 这样后续扫描可直接跳过，不再重复读取文件头。
+    pub fn mark_live_checked(&self, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE media SET live_checked = 1 WHERE path = ?1 AND live_checked = 0",
+            [path],
+        )?;
+        Ok(())
+    }
+
+    /// 这张图片是否已做过实况检测。
+    pub fn live_checked(&self, path: &str) -> bool {
+        let conn = self.read();
+        conn.query_row(
+            "SELECT live_checked FROM media WHERE path = ?1",
+            [path],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+            != 0
+    }
+
+    /// 实况图的视频读取信息：源文件路径、方案类型、偏移、长度、独立视频路径。
+    pub fn media_live_info(&self, id: i64) -> Option<crate::live::LiveMediaInfo> {
+        let conn = self.read();
+        conn.query_row(
+            "SELECT path, COALESCE(live_kind, 'motion_photo'), live_offset, live_len, live_path \
+             FROM media WHERE id = ?1 AND is_live = 1",
+            [id],
+            |r| {
+                let offset: Option<i64> = r.get(2)?;
+                let len: Option<i64> = r.get(3)?;
+                let path: Option<String> = r.get(4)?;
+                Ok(crate::live::LiveMediaInfo {
+                    path: r.get(0)?,
+                    kind: crate::live::LiveKind::from_str(&r.get::<_, String>(1)?)
+                        .unwrap_or(crate::live::LiveKind::MotionPhoto),
+                    video_offset: offset.unwrap_or(0).max(0) as u64,
+                    video_len: len.filter(|n| *n > 0).map(|n| n as u64),
+                    video_path: path.filter(|s| !s.is_empty()),
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     /// 移动媒体后同步更新路径、所在目录与文件名。thumb_key 由路径派生，
@@ -2487,6 +2601,59 @@ mod tests {
         assert_eq!(db.favorite_library_count(), 2);
         db.set_favorite(r"media:D:\lib\a.jpg", false).unwrap();
         assert_eq!(db.favorite_library_count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn migrates_legacy_media_live_columns() {
+        let base = std::env::temp_dir().join(format!(
+            "gallery-db-live-migrate-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("gallery.db");
+        // 手动建一张旧的 media 表：没有 live_len / live_checked 列。
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE media (
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
+                    name TEXT NOT NULL, folder TEXT NOT NULL, kind TEXT NOT NULL,
+                    is_live INTEGER NOT NULL DEFAULT 0, live_kind TEXT, live_path TEXT,
+                    live_offset INTEGER, size INTEGER NOT NULL DEFAULT 0,
+                    mtime INTEGER NOT NULL DEFAULT 0, mtime_ns INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0,
+                    height INTEGER NOT NULL DEFAULT 0, duration REAL, orientation INTEGER NOT NULL DEFAULT 0,
+                    local_day TEXT NOT NULL DEFAULT '', local_hour TEXT NOT NULL DEFAULT '',
+                    thumb_key TEXT, missing INTEGER NOT NULL DEFAULT 0, indexed_at TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media(path, source, name, folder, kind, is_live, live_kind, live_offset)
+                 VALUES('D:\\a.jpg','library','a.jpg','D:\\','image',1,'motion_photo',100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media(path, source, name, folder, kind, is_live)
+                 VALUES('D:\\b.jpg','library','b.jpg','D:\\','image',0)",
+                [],
+            )
+            .unwrap();
+        }
+        // 打开时自动迁移补列。
+        let db = Db::open(&db_path).unwrap();
+        assert!(db.live_checked(r"D:\a.jpg")); // 已是实况图 → 视为检测过
+        assert!(!db.live_checked(r"D:\b.jpg")); // 普通图 → 等待扫描补检
+        // 迁移后写入完整实况信息应成功。
+        db.set_live_info(r"D:\b.jpg", "embedded_mp4", 512, Some(2048), None)
+            .unwrap();
+        assert!(db.live_checked(r"D:\b.jpg"));
+        let info = db.media_live_info(2).unwrap();
+        assert_eq!(info.kind, crate::live::LiveKind::EmbeddedMp4);
+        assert_eq!(info.video_offset, 512);
+        assert_eq!(info.video_len, Some(2048));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

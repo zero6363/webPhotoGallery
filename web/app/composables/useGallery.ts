@@ -443,6 +443,11 @@ export function useGallery() {
     return `/api/media/${item.id}/file${query ? `?${query}` : ''}`
   }
 
+  function liveVideoUrl(item: PhotoItem) {
+    const version = item.thumb_key ? `?v=${encodeURIComponent(item.thumb_key)}` : ''
+    return `/api/media/${item.id}/live-video${version}`
+  }
+
   return {
     view,
     displayMode,
@@ -482,6 +487,7 @@ export function useGallery() {
     toggleDir,
     thumbUrl,
     previewUrl,
-    fileUrl
+    fileUrl,
+    liveVideoUrl
   }
 }

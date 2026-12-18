@@ -768,6 +768,8 @@ struct PreparedMedia {
     item: Option<MediaFull>,
     upsert: Option<MediaUpsert>,
     created_at: i64,
+    /// 实况图检测结果；None 表示这张图片不是实况图。
+    live: Option<crate::live::LiveInfo>,
 }
 
 struct PendingMedia {
@@ -776,6 +778,7 @@ struct PendingMedia {
     probe_ms: u64,
     info_ms: u64,
     thumb: bool,
+    live: Option<crate::live::LiveInfo>,
 }
 
 fn record_media_outcome(
@@ -859,6 +862,7 @@ fn process_media_job(
                     probe_ms: prepared.probe_ms,
                     info_ms,
                     thumb: job.thumb,
+                    live: prepared.live,
                 });
             } else {
                 record_media_error(
@@ -917,6 +921,26 @@ fn flush_media_batch(
                     );
                     continue;
                 };
+                if let Some(live) = &item.live {
+                    if let Err(err) = state.db.set_live_info(
+                        &row.path,
+                        live.kind.as_str(),
+                        live.video_offset,
+                        live.video_len,
+                        live.video_path.as_deref().and_then(|p| p.to_str()),
+                    ) {
+                        record_media_error(
+                            state,
+                            &row.path,
+                            item.thumb,
+                            item.info_ms,
+                            &anyhow::anyhow!("写入实况图信息失败: {err}"),
+                        );
+                    }
+                } else if row.kind == "image" {
+                    // 已探测但非实况图，打标记避免下次扫描重复检测。
+                    let _ = state.db.mark_live_checked(&row.path);
+                }
                 if item.thumb {
                     generate_scan_thumb(state, ctx, index, &row);
                 }
@@ -1742,14 +1766,35 @@ fn prepare_media(
             && thumb_ready
             && old.source == source
         {
+            // 实况图只在首次扫描检测一次：live_checked=1 的文件直接跳过，
+            // 不再每次扫描都读文件头。老库（live_checked=0）补检一次即可。
+            if kind == "image" && !state.db.live_checked(&path_str) {
+                match crate::live::detect_with_sidecar(path) {
+                    Some(info) => {
+                        let _ = state.db.set_live_info(
+                            &path_str,
+                            info.kind.as_str(),
+                            info.video_offset,
+                            info.video_len,
+                            info.video_path.as_deref().and_then(|p| p.to_str()),
+                        );
+                    }
+                    None => {
+                        let _ = state.db.mark_live_checked(&path_str);
+                    }
+                }
+            }
             return Ok(PreparedMedia {
                 outcome: ProcessOutcome::Unchanged,
                 probe_ms: 0,
                 item: Some(old.clone()),
                 upsert: None,
                 created_at,
+                live: None,
             });
         }
+        // 文件发生变化：清除旧的实况标记，本次探测后重新判定。
+        let _ = state.db.clear_live_info(&path_str);
     }
 
     let probe_started = Instant::now();
@@ -1757,6 +1802,12 @@ fn prepare_media(
         media::probe_video(path, state.ffmpeg_path().as_deref())
     } else {
         media::probe_image(path, state.ffmpeg_path().as_deref())
+    };
+    // 实况图检测：只对图片做，兼容多厂商方案；读文件头的轻量嗅探。
+    let live = if kind == "image" {
+        crate::live::detect_with_sidecar(path)
+    } else {
+        None
     };
     let probe_ms = probe_started.elapsed().as_millis() as u64;
     // 旧库第一次扫描只回填 mtime_ns，继续复用旧缓存键，避免全库重新生成缩略图。
@@ -1796,6 +1847,7 @@ fn prepare_media(
         item: None,
         upsert: Some(item),
         created_at,
+        live,
     })
 }
 

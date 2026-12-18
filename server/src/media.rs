@@ -41,7 +41,7 @@ pub fn probe_image(path: &Path, ffmpeg: Option<&Path>) -> Probe {
         }
     }
     #[cfg(windows)]
-    if probe.width == 0 && crate::heic::is_heif_path(path) {
+    if probe.width == 0 && crate::heic::is_heif_file(path) {
         if let Ok((w, h)) = crate::heic::dimensions(path) {
             probe.width = w;
             probe.height = h;

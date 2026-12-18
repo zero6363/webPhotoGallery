@@ -407,6 +407,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/{id}/thumb", get(media_thumb))
         .route("/api/media/{id}/preview", get(media_preview))
         .route("/api/media/{id}/file", get(media_file))
+        .route("/api/media/{id}/live-video", get(media_live_video))
         .route("/api/media/{id}/favorite", post(set_media_favorite))
         .route("/api/media/{id}/delete", post(delete_media_item))
         .route("/api/media/batch", post(batch_media))
@@ -3185,6 +3186,74 @@ async fn media_file(
                 .insert(header::CONTENT_DISPOSITION, value);
         }
     }
+    response
+}
+
+/// 返回实况图的视频：内嵌方案按 offset 从源文件切出，sidecar 方案直接读独立视频文件。
+/// 视频通常几 MB，一次性返回即可；浏览器视频元素可正常播放。
+async fn media_live_video(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    let Some(info) = state.db.media_live_info(id) else {
+        return (StatusCode::NOT_FOUND, "不是实况图").into_response();
+    };
+
+    // 独立文件方案（Apple / vivo 双文件）：视频路径已单独存库。
+    if let Some(video_path) = info.video_path.as_ref() {
+        let video_file = PathBuf::from(video_path);
+        if !video_file.is_file() {
+            return (StatusCode::NOT_FOUND, "实况视频文件不存在或已被移动").into_response();
+        }
+        let bytes = match tokio::fs::read(&video_file).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response()
+            }
+        };
+        let mut response = Response::new(Body::from(bytes));
+        let content_type = if video_file
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("mov"))
+            .unwrap_or(false)
+        {
+            "video/quicktime"
+        } else {
+            "video/mp4"
+        };
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=604800, immutable"),
+        );
+        return response;
+    }
+
+    // 内嵌方案：从源文件偏移处切出视频字节。
+    let full_path = resolve_media_path(&state, &info.path);
+    let offset = info.video_offset;
+    let len = info.video_len;
+    let bytes = match tokio::task::spawn_blocking(move || {
+        crate::live::read_video(&full_path, offset, len)
+    })
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let mut response = Response::new(Body::from(bytes));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("video/mp4"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=604800, immutable"),
+    );
     response
 }
 

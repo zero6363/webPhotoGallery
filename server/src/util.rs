@@ -277,13 +277,18 @@ pub fn folder_string(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// 扫描时跳过的目录：只列明确的系统/工具生成目录，不按 `.` 前缀一刀切。
+/// `.` 开头常被用户自己用来命名相册（如 `.私房照`、`.2024旅行`），
+/// 宽泛跳过会误伤；真正需要排除的是版本控制与已知系统目录。
 pub fn is_hidden_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || name.starts_with('$')
+    name.starts_with('$')
         || name.eq_ignore_ascii_case("System Volume Information")
         || name.eq_ignore_ascii_case("@eaDir")
         || name.eq_ignore_ascii_case("node_modules")
         || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case(".svn")
+        || name.eq_ignore_ascii_case(".hg")
 }
 
 #[cfg(test)]
@@ -313,5 +318,25 @@ mod tests {
         assert!(value.contains("filename*=UTF-8''"));
         assert!(!value.contains('\n'));
         assert!(!value.contains('\r'));
+    }
+
+    #[test]
+    fn hidden_dir_only_skips_known_system_dirs() {
+        // 用户自建的 . 开头相册应当被扫描，不再一刀切跳过。
+        assert!(!is_hidden_dir(".私房照"));
+        assert!(!is_hidden_dir(".2024旅行"));
+        assert!(!is_hidden_dir(".hidden-photos"));
+        // 明确的版本控制/系统目录仍跳过。
+        assert!(is_hidden_dir(".git"));
+        assert!(is_hidden_dir(".SVN"));
+        assert!(is_hidden_dir(".hg"));
+        assert!(is_hidden_dir("$RECYCLE.BIN"));
+        assert!(is_hidden_dir("System Volume Information"));
+        assert!(is_hidden_dir("@eaDir"));
+        assert!(is_hidden_dir("node_modules"));
+        assert!(is_hidden_dir("target"));
+        // 普通目录正常扫描。
+        assert!(!is_hidden_dir("Photos"));
+        assert!(!is_hidden_dir("我的照片"));
     }
 }

@@ -3975,6 +3975,61 @@ html.light .reader-cache-clear {
   z-index: 1;
 }
 
+/* 实况图角标：舞台左上角留白区的小圆圈，独立于图片容器。
+   不随图片缩放/平移、不遮挡画面；进入即自动播放，点击从头重播。
+   top 需避开 absolute 定位的顶部栏（约 60-90px 高）。 */
+.lightbox-live-badge {
+  position: absolute;
+  top: 82px;
+  left: 16px;
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 50%;
+  background: rgba(8, 11, 14, 0.5);
+  color: #fff;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+  transition:
+    background 150ms ease,
+    transform 150ms ease;
+}
+
+.lightbox-live-badge:hover {
+  background: rgba(8, 11, 14, 0.72);
+  transform: scale(1.08);
+}
+
+.lightbox-live-badge:active {
+  transform: scale(0.94);
+}
+
+.lightbox-live-badge:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.lightbox-live-badge svg {
+  width: 15px;
+  height: 15px;
+  color: #fff;
+}
+
+@media (max-width: 640px) {
+  .lightbox-live-badge {
+    top: 66px;
+    left: 10px;
+    width: 32px;
+    height: 32px;
+  }
+}
+
 .lightbox-error {
   position: absolute;
   inset: 0;
@@ -15309,6 +15364,16 @@ html.light .client-service-card {
   font-size: 11.5px;
 }
 
+/* 图片序号：从顶栏下移到尺寸信息下方，弱化处理的等宽数字标签。 */
+.lightbox-caption-count {
+  margin-top: 1px;
+  color: rgba(236, 239, 231, 0.55);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
 .lightbox-strip {
   gap: 8px;
   padding: 2px 0 0;
@@ -15458,45 +15523,51 @@ html.light .client-service-card {
 
 /* ---------- 图片灯箱顶部菜单：横向右收 ---------- */
 
+/* 顶栏只保留右上角的菜单/关闭两个按钮，恒固定不移动。
+   计数已下移到底部 caption；操作按钮改为从右上角弹出的面板。 */
 .lightbox-bar.is-docked {
   flex-direction: row;
   align-items: center;
   justify-content: flex-end;
-  gap: 10px;
+  gap: 8px;
   padding: 9px 14px 18px;
 }
 
 .lightbox-bar.is-docked .lightbox-title {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-
-.lightbox-bar.is-docked .lightbox-actions {
-  width: auto;
-  min-width: 0;
-  max-width: calc(100vw - 200px);
-  flex: 0 1 auto;
-  flex-wrap: nowrap;
-  justify-content: flex-end;
-  gap: 6px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  transition:
-    max-width 260ms cubic-bezier(0.22, 0.8, 0.2, 1),
-    opacity 160ms ease,
-    transform 260ms cubic-bezier(0.22, 0.8, 0.2, 1);
-  transform-origin: right center;
-}
-
-.lightbox-bar.is-docked .lightbox-actions::-webkit-scrollbar {
   display: none;
 }
 
+/* 弹出面板：绝对定位在菜单按钮下方，多行 flex-wrap 排列，
+   按钮完整可见、无横向滚动（避免手机端横滑误触浏览器返回）。 */
+.lightbox-bar.is-docked .lightbox-actions {
+  position: absolute;
+  top: calc(100% - 8px);
+  right: 14px;
+  z-index: 6;
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  min-width: 0;
+  max-width: min(340px, calc(100vw - 28px));
+  padding: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  background: rgba(18, 22, 25, 0.94);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(16px) saturate(1.1);
+  transform-origin: top right;
+  transition:
+    opacity 180ms ease,
+    transform 240ms cubic-bezier(0.22, 0.8, 0.2, 1);
+}
+
 .lightbox-bar.is-docked.is-collapsed .lightbox-actions {
-  max-width: 0;
   opacity: 0;
-  transform: translateX(14px);
+  transform: translateY(-8px) scale(0.96);
   pointer-events: none;
 }
 
@@ -15533,37 +15604,39 @@ html.light .client-service-card {
 }
 
 @media (max-width: 720px) {
+  /* 顶栏恒为右上角两个按钮，一行不换行。 */
   .lightbox-bar.is-docked {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: flex-end;
     gap: 6px;
     padding: 6px 10px 10px;
   }
 
   .lightbox-bar.is-docked .lightbox-title {
-    flex: 1 0 100%;
+    display: none;
   }
 
-  .lightbox-bar.is-docked.is-collapsed .lightbox-title {
-    flex: 1 1 auto;
-  }
-
+  /* 弹出面板右对齐，宽度铺满可用区，按钮多行排列。 */
   .lightbox-bar.is-docked .lightbox-actions {
-    flex: 0 1 auto;
-    max-width: calc(100vw - 120px);
-    gap: 0;
+    position: absolute;
+    top: calc(100% - 6px);
+    right: 10px;
+    justify-content: flex-end;
+    gap: 6px;
+    width: max-content;
+    max-width: calc(100vw - 20px);
   }
 
   .lightbox-bar.is-docked .lightbox-bar-toggle {
     width: 44px;
     height: 44px;
-    flex-basis: 44px;
+    flex: 0 0 44px;
   }
 
   .lightbox-bar.is-docked .lightbox-bar-close {
     width: 44px;
     height: 44px;
-    flex-basis: 44px;
+    flex: 0 0 44px;
   }
 
   .archive-lightbox .lightbox-bar.is-docked .lightbox-btn {
@@ -15580,8 +15653,9 @@ html.light .client-service-card {
   }
 
   .lightbox-bar.is-docked .lightbox-actions {
-    max-width: calc(100vw - 86px);
-    gap: 0;
+    right: 4px;
+    max-width: calc(100vw - 8px);
+    gap: 4px;
   }
 
   .lightbox-bar.is-docked .lightbox-btn {

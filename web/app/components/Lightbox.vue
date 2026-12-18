@@ -38,12 +38,15 @@ const busy = ref(false)
 const actionError = ref('')
 const deleteConfirmOpen = ref(false)
 const infoOpen = ref(false)
-const barCollapsed = ref(false)
+// 菜单默认收起：顶栏只留右上角菜单/关闭按钮，操作面板点菜单才弹出。
+const barCollapsed = ref(true)
 const lightboxRef = ref<HTMLElement | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const collapseButton = ref<HTMLButtonElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
+// 实况图（Motion Photo）播放开关：false 显示静态 JPEG，true 播放内嵌视频。
+const livePlaying = ref(false)
 const videoSpeed = ref(1)
 const videoSpeedOptions = [0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5]
 const videoListLoop = ref(false)
@@ -90,6 +93,12 @@ const ambientStyle = computed(() => {
 })
 const isImage = computed(() => current.value?.kind === 'image' && !failed.value)
 const isPhoto = computed(() => current.value?.kind === 'image')
+// 雾图占位只在普通静态图片加载期间显示。实况图渲染的是 video（有 poster）
+// 或播完回静态图，不会触发 img 的 load 事件，loaded 一直是 false；
+// 若不过滤就会把雾图叠在视频上，或播完回静态时闪一下雾。
+const showImageSpinner = computed(
+  () => !loaded.value && isPhoto.value && !current.value?.is_live
+)
 const displayName = computed(() => fileName(current.value?.name || ''))
 const ext = computed(() => {
   const name = current.value?.name || ''
@@ -307,9 +316,18 @@ function cancelBlankClose() {
 }
 
 function onBackdropClick() {
-  // 面板打开时第一次点空白先收起面板；若紧接着第二次点空白，仍按双击切档处理。
+  // 详情面板打开时第一次点空白先收起面板；若紧接着第二次点空白，仍按双击切档处理。
   if (infoOpen.value) {
     infoOpen.value = false
+    if (blankClickTimer) clearTimeout(blankClickTimer)
+    blankClickTimer = setTimeout(() => {
+      blankClickTimer = null
+    }, BLANK_CLICK_MS)
+    return
+  }
+  // 顶部菜单展开时，点图片空白先收起菜单，不误关灯箱。
+  if (!barCollapsed.value) {
+    barCollapsed.value = true
     if (blankClickTimer) clearTimeout(blankClickTimer)
     blankClickTimer = setTimeout(() => {
       blankClickTimer = null
@@ -335,6 +353,8 @@ function onBackdropClick() {
 function onMediaClick() {
   // 点在图片/视频上不是“点空白”，取消已经挂起的空白关闭。
   cancelBlankClose()
+  // 菜单面板展开时，点图片先收起面板，不切换图片也不关闭灯箱。
+  if (!barCollapsed.value) barCollapsed.value = true
 }
 
 // 双击三态：适应屏幕 → 中间档 → 原图 100% → 适应屏幕。
@@ -801,7 +821,27 @@ function toggleVideoListLoop() {
   saveVideoListLoop()
 }
 
+// 点击左上角实况角标：从头重新播放；若当前是静态图则切到视频并播放。
+async function replayLive() {
+  if (!current.value?.is_live || current.value.kind !== 'image') return
+  livePlaying.value = true
+  await nextTick()
+  const video = videoRef.value
+  if (!video) return
+  try {
+    video.currentTime = 0
+    await video.play()
+  } catch {
+    // 浏览器阻止自动播放时保留 video 控件，用户可手动点播放。
+  }
+}
+
 function onVideoEnded() {
+  // 实况图播完回到静态图，不按视频列表循环切下一张。
+  if (current.value?.is_live && livePlaying.value) {
+    livePlaying.value = false
+    return
+  }
   if (!videoListLoop.value || !hasMultiple.value) return
   if (atEnd.value) {
     emit('update:index', 0)
@@ -847,6 +887,8 @@ watch(
     loaded.value = false
     failed.value = false
     thumbFallback.value = false
+    // 实况图进入即自动播放；普通图保持静态。播完由 onVideoEnded 回到静态。
+    livePlaying.value = !!current.value?.is_live && current.value.kind === 'image'
     actionError.value = ''
     naturalWidth.value = 0
     naturalHeight.value = 0
@@ -890,8 +932,10 @@ watch(
     if (value) {
       pendingHundred.value = false
       infoOpen.value = false
-      barCollapsed.value = false
+      barCollapsed.value = true
       thumbFallback.value = false
+      // 进入即自动播放实况图（关闭后重开同一张时 watch id 不会触发）。
+      livePlaying.value = !!current.value?.is_live && current.value.kind === 'image'
       wheelLockedUntil = 0
       resetView()
       opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -903,7 +947,7 @@ watch(
       clearKeyHint()
       deleteConfirmOpen.value = false
       infoOpen.value = false
-      barCollapsed.value = false
+      barCollapsed.value = true
       resetView()
       const target = opener
       opener = null
@@ -979,9 +1023,7 @@ onBeforeUnmount(() => {
     >
         <div class="lightbox-ambient" :style="ambientStyle" aria-hidden="true" />
         <header class="lightbox-bar is-docked" :class="{ 'is-collapsed': barCollapsed }" @click.self="close">
-          <div class="lightbox-title">
-            <span class="lightbox-count">{{ globalIndex }} / {{ totalCount }}</span>
-          </div>
+          <!-- 操作面板：从右上角弹出，多行排列不横滑；菜单/关闭按钮恒在右上角 -->
           <div
             id="lightbox-actions"
             class="lightbox-actions"
@@ -1116,7 +1158,7 @@ onBeforeUnmount(() => {
             aria-controls="lightbox-actions"
             @click="toggleBar"
           >
-            <LightboxIcon :name="barCollapsed ? 'menu' : 'chevron-right'" />
+            <LightboxIcon :name="barCollapsed ? 'menu' : 'chevron-up'" />
           </button>
           <button
             ref="closeButton"
@@ -1143,6 +1185,17 @@ onBeforeUnmount(() => {
           @touchmove="onTouchMove"
           @touchend="onTouchEnd"
           @touchcancel="onTouchCancel">
+          <!-- 实况角标独立于图片容器：固定在舞台左上角留白区，不随图片缩放/平移，也不遮挡画面。 -->
+          <button
+            v-if="current.is_live && current.kind === 'image'"
+            type="button"
+            class="lightbox-live-badge"
+            :title="livePlaying ? '重新播放实况' : '播放实况'"
+            :aria-label="livePlaying ? '重新播放实况' : '播放实况'"
+            @click.stop="replayLive"
+          >
+            <UIcon name="i-lucide-radio" />
+          </button>
           <button
             v-if="hasMultiple"
             type="button"
@@ -1166,15 +1219,15 @@ onBeforeUnmount(() => {
             @pointerup="endPan"
             @pointercancel="endPan"
           >
-            <div v-if="!loaded && current.kind === 'image'" class="lightbox-spinner">
+            <div v-if="showImageSpinner" class="lightbox-spinner">
               <UIcon name="i-lucide-loader-circle" class="animate-spin" />
             </div>
 
             <video
-              v-if="current.kind === 'video'"
+              v-if="current.kind === 'video' || (current.is_live && livePlaying)"
               ref="videoRef"
-              :key="current.id"
-              :src="gallery.fileUrl(current)"
+              :key="`${current.id}-${livePlaying}`"
+              :src="current.kind === 'video' ? gallery.fileUrl(current) : gallery.liveVideoUrl(current)"
               :poster="gallery.thumbUrl(current)"
               class="lightbox-video"
               controls
@@ -1290,10 +1343,7 @@ onBeforeUnmount(() => {
           <p v-if="actionError" class="lightbox-action-error">
             <UIcon name="i-lucide-circle-alert" /> {{ actionError }}
           </p>
-          <div
-            v-if="!infoOpen && (showName || showSize || (showDimensions && current.width && current.height))"
-            class="lightbox-caption"
-          >
+          <div v-if="!infoOpen" class="lightbox-caption">
             <span v-if="showName" class="lightbox-caption-name" :title="current.name">
               {{ current.name }}
             </span>
@@ -1305,6 +1355,7 @@ onBeforeUnmount(() => {
               <span v-if="showSize && showDimensions && current.width && current.height" class="lightbox-caption-dot">·</span>
               <span v-if="showDimensions && current.width && current.height">{{ current.width }} × {{ current.height }}</span>
             </span>
+            <span class="lightbox-caption-count">{{ globalIndex }} / {{ totalCount }}</span>
           </div>
 
           <div v-if="items.length > 1" class="lightbox-strip">

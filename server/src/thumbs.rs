@@ -352,7 +352,7 @@ fn decode_image_file(
         Ok(img) => Ok(img),
         Err(err) => {
             #[cfg(windows)]
-            if crate::heic::is_heif_path(path) {
+            if crate::heic::is_heif_file(path) {
                 return decode_heif(path, label, ffmpeg);
             }
             let _ = ffmpeg;

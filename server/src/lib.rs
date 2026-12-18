@@ -7,6 +7,7 @@ pub mod db;
 pub mod disk;
 #[cfg(windows)]
 pub mod heic;
+pub mod live;
 pub mod media;
 pub mod migrate;
 pub mod scan;
