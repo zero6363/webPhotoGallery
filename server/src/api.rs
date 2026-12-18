@@ -297,6 +297,7 @@ struct SettingsView {
     scan_time_policy: crate::config::ScanTimePolicy,
     scan_disk_threshold: u32,
     watch_quiet_secs: u32,
+    min_media_size_kb: u32,
     version: &'static str,
 }
 
@@ -349,6 +350,8 @@ struct SettingsUpdate {
     scan_disk_threshold: Option<u32>,
     /// 文件变化监听的静默时长（秒）。
     watch_quiet_secs: Option<u32>,
+    /// 扫描时跳过小于该体积的媒体文件（KB），0 关闭。
+    min_media_size_kb: Option<u32>,
 }
 
 #[derive(rust_embed::RustEmbed)]
@@ -4033,6 +4036,7 @@ fn settings_view(state: &AppState) -> SettingsView {
         scan_time_policy: cfg.scan_time_policy.clone(),
         scan_disk_threshold: cfg.scan_disk_threshold,
         watch_quiet_secs: cfg.watch_quiet_secs,
+        min_media_size_kb: cfg.min_media_size_kb,
         version: state.version,
     }
 }
@@ -4467,6 +4471,9 @@ async fn put_settings(
     }
     if let Some(v) = payload.watch_quiet_secs {
         cfg.watch_quiet_secs = crate::config::clamp_watch_quiet_secs(v);
+    }
+    if let Some(v) = payload.min_media_size_kb {
+        cfg.min_media_size_kb = crate::config::clamp_min_media_size_kb(v);
     }
 
     cfg.ensure_dirs(&state.base)?;

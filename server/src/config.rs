@@ -187,6 +187,10 @@ pub struct Config {
     /// 每来一个新事件都会重新计时，所以批量复制期间不会中途扫描。
     #[serde(default = "default_watch_quiet_secs")]
     pub watch_quiet_secs: u32,
+    /// 扫描时跳过小于该体积的媒体文件（KB）。0 表示关闭过滤。
+    /// 隐藏目录/系统目录里常有 256B 之类的占位图，它们无法解码且会污染图库。
+    #[serde(default = "default_min_media_size_kb")]
+    pub min_media_size_kb: u32,
 }
 
 fn default_true() -> bool {
@@ -208,6 +212,16 @@ fn default_watch_quiet_secs() -> u32 {
 /// 静默时长的合法范围（秒）。太短会在批量复制中途触发扫描，太长则变化后迟迟不扫。
 pub fn clamp_watch_quiet_secs(secs: u32) -> u32 {
     secs.clamp(15, 3600)
+}
+
+fn default_min_media_size_kb() -> u32 {
+    1
+}
+
+/// 1KB 足以滤掉 256B 占位图，又不会误伤常见的极小缩略图；
+/// 上限 1MB 防止误填大数值把正常照片全部排除。0 表示关闭过滤。
+pub fn clamp_min_media_size_kb(kb: u32) -> u32 {
+    kb.clamp(0, 1024)
 }
 
 fn default_sort_key() -> String {
@@ -297,6 +311,7 @@ impl Default for Config {
             scan_time_policy: ScanTimePolicy::default(),
             scan_disk_threshold: default_disk_threshold(),
             watch_quiet_secs: default_watch_quiet_secs(),
+            min_media_size_kb: default_min_media_size_kb(),
         }
     }
 }
@@ -678,6 +693,18 @@ mod tests {
         assert_eq!(super::clamp_watch_quiet_secs(0), 15);
         assert_eq!(super::clamp_watch_quiet_secs(60), 60);
         assert_eq!(super::clamp_watch_quiet_secs(99999), 3600);
+    }
+
+    #[test]
+    fn min_media_size_kb_defaults_to_one_and_clamps() {
+        // 老配置没有字段时必须默认为 1KB；0 是用户主动关闭过滤，不能被默认值覆盖。
+        let cfg: Config = serde_json::from_str(r#"{"scan_roots":[]}"#).unwrap();
+        assert_eq!(cfg.min_media_size_kb, 1);
+        let disabled: Config = serde_json::from_str(r#"{"min_media_size_kb":0}"#).unwrap();
+        assert_eq!(disabled.min_media_size_kb, 0);
+        assert_eq!(super::clamp_min_media_size_kb(0), 0);
+        assert_eq!(super::clamp_min_media_size_kb(4), 4);
+        assert_eq!(super::clamp_min_media_size_kb(99999), 1024);
     }
 
     #[test]

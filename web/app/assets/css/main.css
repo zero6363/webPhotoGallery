@@ -15603,6 +15603,35 @@ html.light .client-service-card {
   color: #fff;
 }
 
+/* PC 端：工具栏按钮直接平铺在顶部，始终可见，不需要折叠/弹出面板。
+   窄屏（≤720px）仍用菜单按钮 + 弹出面板，避免挤占画面。 */
+@media (min-width: 721px) {
+  .lightbox-bar.is-docked .lightbox-bar-toggle {
+    display: none;
+  }
+
+  .lightbox-bar.is-docked .lightbox-actions,
+  .lightbox-bar.is-docked.is-collapsed .lightbox-actions {
+    position: static;
+    top: auto;
+    right: auto;
+    z-index: auto;
+    flex-wrap: nowrap;
+    width: auto;
+    max-width: none;
+    gap: 8px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+}
+
 @media (max-width: 720px) {
   /* 顶栏恒为右上角两个按钮，一行不换行。 */
   .lightbox-bar.is-docked {

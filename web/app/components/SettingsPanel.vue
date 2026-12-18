@@ -136,6 +136,7 @@ interface Settings {
   scan_time_policy: ScanTimePolicy
   scan_disk_threshold: number
   watch_quiet_secs: number
+  min_media_size_kb: number
   version: string
 }
 
@@ -949,7 +950,8 @@ const form = reactive({
   lightbox_show_folder: false,
   scan_time_policy: { enabled: false, allow: [] as string[], deny: [] as string[] },
   scan_disk_threshold: 70,
-  watch_quiet_secs: 300
+  watch_quiet_secs: 300,
+  min_media_size_kb: 1
 })
 
 const originalImageMode = computed(() => form.gallery_image_mode === 'original')
@@ -965,6 +967,13 @@ function normalizeUpdateCheck(value: unknown) {
 function normalizeWatchQuiet(value: unknown): number {
   const n = Math.round(Number(value))
   return Number.isFinite(n) && n > 0 ? Math.max(15, Math.min(3600, n)) : 300
+}
+
+// 后端限制 0~1024 KB；0 是用户主动关闭过滤，不能被默认值吃掉。
+function normalizeMinMediaSize(value: unknown): number {
+  if (value === undefined || value === null || value === '') return 1
+  const n = Math.round(Number(value))
+  return Number.isFinite(n) && n >= 0 ? Math.min(1024, n) : 1
 }
 
 function normalizeSlideshowInterval() {
@@ -1039,7 +1048,8 @@ async function load() {
         deny: Array.isArray(data.scan_time_policy?.deny) ? [...data.scan_time_policy.deny] : []
       },
       scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(data.scan_disk_threshold) || 0))),
-      watch_quiet_secs: normalizeWatchQuiet(data.watch_quiet_secs)
+      watch_quiet_secs: normalizeWatchQuiet(data.watch_quiet_secs),
+      min_media_size_kb: normalizeMinMediaSize(data.min_media_size_kb)
     })
     passwordEnabled.value = data.password_required
     newPassword.value = ''
@@ -1746,7 +1756,8 @@ async function save(): Promise<boolean> {
       deny: [...form.scan_time_policy.deny]
     },
     scan_disk_threshold: Math.max(0, Math.min(100, Math.round(Number(form.scan_disk_threshold) || 0))),
-    watch_quiet_secs: normalizeWatchQuiet(form.watch_quiet_secs)
+    watch_quiet_secs: normalizeWatchQuiet(form.watch_quiet_secs),
+    min_media_size_kb: normalizeMinMediaSize(form.min_media_size_kb)
   }
 
   if (!passwordEnabled.value) payload.password = ''
@@ -1831,7 +1842,8 @@ async function save(): Promise<boolean> {
         0,
         Math.min(100, Math.round(Number(result.settings.scan_disk_threshold) || 0))
       ),
-      watch_quiet_secs: normalizeWatchQuiet(result.settings.watch_quiet_secs)
+      watch_quiet_secs: normalizeWatchQuiet(result.settings.watch_quiet_secs),
+      min_media_size_kb: normalizeMinMediaSize(result.settings.min_media_size_kb)
     })
     passwordEnabled.value = result.settings.password_required
     newPassword.value = ''
@@ -2694,6 +2706,18 @@ onBeforeUnmount(() => {
                   class="field-input"
                 />
                 <small>按 % Disk Time 判断。超过阈值后会按 15/20/30/45/60 分钟依次推迟，最多 8 次后放弃本轮。</small>
+              </label>
+              <label class="field">
+                <span>最小媒体文件大小（KB）</span>
+                <input
+                  v-model.number="form.min_media_size_kb"
+                  type="number"
+                  min="0"
+                  max="1024"
+                  step="1"
+                  class="field-input"
+                />
+                <small>小于该值的图片/视频/压缩包不入库，默认 1 KB（推荐，可挡掉 256B 的占位 jpg）；0 表示关闭过滤。保存时会清掉已入库的过小文件。</small>
               </label>
               <label class="field">
                 <span>文件变化后静默时长</span>

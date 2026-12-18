@@ -277,6 +277,17 @@ fn scan_scope_label(path: Option<&str>) -> String {
     }
 }
 
+/// 扫描阶段的最小文件体积（字节）。0 表示关闭过滤。
+fn min_media_bytes(cfg: &Config) -> u64 {
+    u64::from(cfg.min_media_size_kb) * 1024
+}
+
+/// 体积过小且能读到元数据的文件直接跳过；元数据读不到时交给后续探测报错，
+/// 不在这里把可能有效的文件误杀。
+fn is_too_small(meta: Option<&fs::Metadata>, min_bytes: u64) -> bool {
+    min_bytes > 0 && meta.is_some_and(|m| m.len() < min_bytes)
+}
+
 /// 设置页保存扫描内容后立即移除已关闭/已删除目录下的旧索引。
 /// 只处理原本或现在属于某个扫描根目录的记录，避免误删旧版导入数据。
 /// 返回（清理的媒体数，清理的压缩包数）。
@@ -287,13 +298,17 @@ pub fn purge_scope_changes(
 ) -> (usize, usize) {
     // 大多数“保存设置”只改了缩略图、主题、密码等，扫描范围完全没变。
     // 先比较范围签名，避免为了确认“无需清理”而把所有媒体/压缩包路径读一遍。
+    // 最小体积阈值变化时也要复查一次：之前入库的 256B 占位图应立即消失。
+    let min_size_changed = old_cfg.min_media_size_kb != new_cfg.min_media_size_kb;
     let scope_unchanged = old_cfg.scan_roots == new_cfg.scan_roots
         && old_cfg.scan_root_options == new_cfg.scan_root_options
         && old_cfg.scan_photos == new_cfg.scan_photos
-        && old_cfg.scan_archives == new_cfg.scan_archives;
+        && old_cfg.scan_archives == new_cfg.scan_archives
+        && !min_size_changed;
     if scope_unchanged {
         return (0, 0);
     }
+    let new_min_bytes = min_media_bytes(new_cfg);
 
     // 只收集待删除的 id，按页读取，避免把全库行一次性装进内存。
     // 缩略图、封面和解压缓存这里故意不删：用户可能只是暂时把目录移出
@@ -306,7 +321,7 @@ pub fn purge_scope_changes(
         if rows.is_empty() {
             break;
         }
-        for (id, path, _, _, _, source, missing) in rows {
+        for (id, path, size, _, _, source, missing) in rows {
             after_id = id;
             // 收藏目录独立管理；missing 记录是旧库导入时明确保留的条目。
             if source == "favorite" || missing != 0 {
@@ -319,7 +334,11 @@ pub fn purge_scope_changes(
                 continue;
             }
             let still_allowed = new_scope.as_ref().is_some_and(|option| option.photos);
-            if still_allowed {
+            let too_small = min_size_changed
+                && new_min_bytes > 0
+                && size >= 0
+                && (size as u64) < new_min_bytes;
+            if still_allowed && !too_small {
                 continue;
             }
             media_to_delete.push(id);
@@ -1074,6 +1093,7 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
     }
     let cfg = state.config();
     let scan_threads = cfg.scan_threads.clamp(1, 16) as usize;
+    let min_bytes = min_media_bytes(&cfg);
     let base = state.base.as_ref();
     let favorite_root = {
         let raw = if cfg.favorite_dir.trim().is_empty() {
@@ -1232,10 +1252,21 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
             }
             let ext = util::extension_lower(entry.path());
             if scan_options.photos && util::is_image_ext(&ext) {
-                files.push((entry.path().to_path_buf(), "image", entry.metadata().ok()));
+                let meta = entry.metadata().ok();
+                if is_too_small(meta.as_ref(), min_bytes) {
+                    continue;
+                }
+                files.push((entry.path().to_path_buf(), "image", meta));
             } else if scan_options.photos && util::is_video_ext(&ext) {
-                files.push((entry.path().to_path_buf(), "video", entry.metadata().ok()));
+                let meta = entry.metadata().ok();
+                if is_too_small(meta.as_ref(), min_bytes) {
+                    continue;
+                }
+                files.push((entry.path().to_path_buf(), "video", meta));
             } else if scan_options.archives && util::is_archive_ext(&ext) {
+                if is_too_small(entry.metadata().ok().as_ref(), min_bytes) {
+                    continue;
+                }
                 archive_files.push(entry.path().to_path_buf());
             }
         }
@@ -1261,10 +1292,13 @@ fn scan_worker(state: &AppState, target: Option<&Path>) -> anyhow::Result<ScanOu
                 continue;
             }
             let ext = util::extension_lower(entry.path());
-            if util::is_image_ext(&ext) {
-                favorite_files.push((entry.path().to_path_buf(), "image", entry.metadata().ok()));
-            } else if util::is_video_ext(&ext) {
-                favorite_files.push((entry.path().to_path_buf(), "video", entry.metadata().ok()));
+            if util::is_image_ext(&ext) || util::is_video_ext(&ext) {
+                let meta = entry.metadata().ok();
+                if is_too_small(meta.as_ref(), min_bytes) {
+                    continue;
+                }
+                let kind = if util::is_image_ext(&ext) { "image" } else { "video" };
+                favorite_files.push((entry.path().to_path_buf(), kind, meta));
             }
         }
     }
@@ -2015,6 +2049,28 @@ mod tests {
                 epoch,
             });
         id
+    }
+
+    #[test]
+    fn min_size_filter_skips_tiny_files() {
+        let (state, base) = temp_state("min-size");
+        let tiny = base.join("tiny.jpg");
+        let normal = base.join("normal.jpg");
+        fs::write(&tiny, vec![0; 256]).unwrap();
+        fs::write(&normal, vec![0; 2048]).unwrap();
+
+        let cfg = Config::default();
+        let min_bytes = min_media_bytes(&cfg);
+        assert_eq!(min_bytes, 1024);
+        assert!(is_too_small(fs::metadata(&tiny).ok().as_ref(), min_bytes));
+        assert!(!is_too_small(fs::metadata(&normal).ok().as_ref(), min_bytes));
+        // 0 表示关闭过滤：256B 文件也应放行。
+        assert!(!is_too_small(fs::metadata(&tiny).ok().as_ref(), 0));
+        // 元数据不可读时不误杀。
+        assert!(!is_too_small(None, min_bytes));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

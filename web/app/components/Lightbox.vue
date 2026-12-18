@@ -60,6 +60,13 @@ const panning = ref(false)
 const naturalWidth = ref(0)
 const naturalHeight = ref(0)
 const fitScale = ref(1)
+// 视频/实况视频的渲染尺寸：浏览器默认 <video> 只有 300×150，
+// 手机窄屏尚可接受，桌面宽屏就缩成小黑块。这里在 loadedmetadata 后
+// 按视频原始宽高等比 fit 到舞台可用区，和图片走同一套 measureStage。
+const videoNaturalWidth = ref(0)
+const videoNaturalHeight = ref(0)
+// 舞台可用尺寸（响应式）：窗口 resize / 面板开合时更新，驱动 videoStyle 重算。
+const stageSize = ref<{ width: number; height: number } | null>(null)
 const pendingHundred = ref(false)
 const slideshowPlaying = ref(false)
 const keyHintVisible = ref(false)
@@ -231,6 +238,27 @@ function calculateFitScale() {
   const stage = measureStage()
   if (!stage) return fitScale.value
   return Math.min(MAX_FIT_SCALE, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
+}
+
+// 视频尺寸：按原始宽高比缩放，填满舞台可用区但不放大超过原始分辨率。
+// 没有元数据时返回空样式，让浏览器用默认布局（300×150）兜底。
+const videoStyle = computed<Record<string, string>>(() => {
+  const vw = videoNaturalWidth.value
+  const vh = videoNaturalHeight.value
+  if (!vw || !vh) return {}
+  const stage = stageSize.value
+  if (!stage) return {}
+  const scale = Math.min(stage.width / vw, stage.height / vh, 1)
+  return {
+    width: `${Math.round(vw * scale)}px`,
+    height: `${Math.round(vh * scale)}px`
+  }
+})
+
+function fitVideo(video: HTMLVideoElement) {
+  if (!video.videoWidth || !video.videoHeight) return
+  videoNaturalWidth.value = video.videoWidth
+  videoNaturalHeight.value = video.videoHeight
 }
 
 function fitToScreen() {
@@ -413,6 +441,16 @@ function onWheel(event: WheelEvent) {
   if (now < wheelLockedUntil) return
   wheelLockedUntil = now + 320
   go(delta > 0 ? 1 : -1)
+}
+
+// 窄屏（手机）才需要折叠工具栏；PC 端按钮直接平铺、始终可交互。
+const isNarrow = ref(false)
+let narrowMql: MediaQueryList | null = null
+function onNarrowChange(e: MediaQueryListEvent | MediaQueryList) {
+  isNarrow.value = e.matches
+  // 宽屏：工具栏平铺，强制展开避免 inert 把按钮锁死；
+  // 窄屏：回到折叠弹出面板，避免展开的面板挡住画面。
+  barCollapsed.value = e.matches
 }
 
 function isMobileSwipe() {
@@ -725,7 +763,13 @@ function normalizeVideoSpeed(value: number) {
 }
 
 function applyVideoSpeed() {
-  if (videoRef.value) videoRef.value.playbackRate = videoSpeed.value
+  const video = videoRef.value
+  if (!video) return
+  video.playbackRate = videoSpeed.value
+  // 拿到视频原始宽高后按舞台尺寸 fit；手机窄屏与桌面宽屏都能铺满可用区。
+  fitVideo(video)
+  const stage = measureStage()
+  if (stage) stageSize.value = { width: stage.width, height: stage.height }
 }
 
 function cancelVideoLongPress() {
@@ -760,7 +804,10 @@ function onVideoTouchStart(event: TouchEvent) {
     videoLongPressTimer = null
     if (!videoRef.value || !props.open) return
     videoLongPressActive = true
-    videoRef.value.playbackRate = 2
+    // 长按临时 2× 必须同步到下拉值，否则工具栏显示的倍速与实际播放不一致。
+    // 只改当前值、不写 localStorage，避免临时快进变成永久记忆。
+    videoSpeed.value = 2
+    videoRef.value.playbackRate = videoSpeed.value
   }, 500)
 }
 
@@ -893,6 +940,8 @@ watch(
     naturalWidth.value = 0
     naturalHeight.value = 0
     fitScale.value = 1
+    videoNaturalWidth.value = 0
+    videoNaturalHeight.value = 0
     pendingHundred.value = false
     resetView()
     if (slideshowPlaying.value) scheduleSlideshow()
@@ -932,7 +981,8 @@ watch(
     if (value) {
       pendingHundred.value = false
       infoOpen.value = false
-      barCollapsed.value = true
+      // 窄屏折叠成弹出面板；PC 端工具栏平铺，始终展开。
+      barCollapsed.value = isNarrow.value
       thumbFallback.value = false
       // 进入即自动播放实况图（关闭后重开同一张时 watch id 不会触发）。
       livePlaying.value = !!current.value?.is_live && current.value.kind === 'image'
@@ -958,9 +1008,12 @@ watch(
 )
 
 function onResize() {
-  if (!props.open || !isImage.value || !naturalWidth.value || !naturalHeight.value) return
+  if (!props.open) return
   const stage = measureStage()
   if (!stage) return
+  // 视频尺寸依赖舞台可用区，窗口/面板变化时先刷新它。
+  stageSize.value = { width: stage.width, height: stage.height }
+  if (!isImage.value || !naturalWidth.value || !naturalHeight.value) return
   const wasFit = Math.abs(zoom.value - fitScale.value) < 0.005
   const next = Math.min(MAX_FIT_SCALE, stage.width / naturalWidth.value, stage.height / naturalHeight.value)
   fitScale.value = next
@@ -992,6 +1045,13 @@ watch(infoOpen, async (open) => {
 onMounted(() => {
   loadVideoSpeed()
   loadVideoListLoop()
+  if (import.meta.client) {
+    narrowMql = window.matchMedia('(max-width: 720px)')
+    isNarrow.value = narrowMql.matches
+    // PC 端不需要折叠，初始即展开；窄屏保持折叠弹出。
+    if (!isNarrow.value) barCollapsed.value = false
+    narrowMql.addEventListener('change', onNarrowChange)
+  }
   window.addEventListener('keydown', onKey)
   window.addEventListener('resize', onResize)
 })
@@ -999,6 +1059,8 @@ onBeforeUnmount(() => {
   clearSlideshowTimer()
   clearKeyHint()
   if (infoResizeTimer) clearTimeout(infoResizeTimer)
+  narrowMql?.removeEventListener('change', onNarrowChange)
+  narrowMql = null
   window.removeEventListener('keydown', onKey)
   window.removeEventListener('resize', onResize)
   if (import.meta.client) document.body.style.overflow = ''
@@ -1027,8 +1089,8 @@ onBeforeUnmount(() => {
           <div
             id="lightbox-actions"
             class="lightbox-actions"
-            :inert="barCollapsed"
-            :aria-hidden="barCollapsed ? 'true' : 'false'"
+            :inert="isNarrow && barCollapsed"
+            :aria-hidden="isNarrow && barCollapsed ? 'true' : 'false'"
           >
             <div v-if="isPhoto" class="lightbox-zoom lightbox-zoom--bar" aria-label="缩放控制">
               <button type="button" class="lightbox-zoom-btn" title="缩小 (-)" aria-label="缩小" @click="zoomBy(-0.25)">
@@ -1065,7 +1127,11 @@ onBeforeUnmount(() => {
             >
               <LightboxIcon :name="slideshowPlaying ? 'pause' : 'play'" />
             </button>
-            <label v-if="current.kind === 'video'" class="lightbox-speed" title="视频播放速度">
+            <label
+              v-if="current.kind === 'video' || (current.is_live && livePlaying)"
+              class="lightbox-speed"
+              title="视频播放速度"
+            >
               <span>倍速</span>
               <select
                 v-model.number="videoSpeed"
@@ -1229,6 +1295,7 @@ onBeforeUnmount(() => {
               :key="`${current.id}-${livePlaying}`"
               :src="current.kind === 'video' ? gallery.fileUrl(current) : gallery.liveVideoUrl(current)"
               :poster="gallery.thumbUrl(current)"
+              :style="videoStyle"
               class="lightbox-video"
               controls
               autoplay
