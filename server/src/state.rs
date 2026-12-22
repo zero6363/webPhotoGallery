@@ -80,6 +80,9 @@ impl JobOrigin {
 pub struct ScanJob {
     pub id: u64,
     pub path: Option<String>,
+    /// 自动扫描所属的扫描根（配置里的原始根路径）；手动任务为 None。
+    /// 完成回报时用它定位自动扫描记录，而 `path` 仍表示本次实际扫描范围。
+    pub auto_root: Option<String>,
     pub origin: JobOrigin,
     pub requested_at: i64,
     pub epoch: u64,

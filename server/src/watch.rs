@@ -11,8 +11,7 @@ use notify::{RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 事件静默多久才算“变化停止”，避免拷贝大目录时连续触发。
@@ -34,12 +33,46 @@ const RETRY_LADDER_SECS: [i64; 5] = [30, 120, 300, 900, 1800];
 /// 监听对齐本身跑多快：和调度器的 tick 解耦，调度器降到 30 分钟时它仍然每分钟一次。
 const RECONCILE_SECS: u64 = 60;
 
+/// 单个扫描根“尚未封存”的监听脏状态。
+///
+/// 时间戳和目录集合必须在同一把锁里：静默到期时一次性取走并清零，
+/// 之后新到的事件自然进入下一批，不会被旧批次重复收集或覆盖范围。
+#[derive(Default)]
+struct DirtyTracker {
+    /// 最近一次相关事件的本地时间戳（0 表示没有未封存事件）。
+    last_event_at: i64,
+    /// 该根下收到事件的目录（绝对路径，统一 `/`），用于增量扫描时只重扫这些子树。
+    dirs: HashSet<String>,
+}
+
+impl DirtyTracker {
+    fn record(&mut self, now: i64, dirs: impl IntoIterator<Item = String>) {
+        self.last_event_at = now;
+        self.dirs.extend(dirs);
+    }
+
+    /// 静默满后原子取走当前批次并清零时间戳。
+    fn take_ready(&mut self, now: i64, quiet: i64) -> Option<(i64, Vec<String>)> {
+        if self.last_event_at <= 0 || self.last_event_at > now - quiet {
+            return None;
+        }
+        let at = self.last_event_at;
+        self.last_event_at = 0;
+        let dirs = std::mem::take(&mut self.dirs).into_iter().collect();
+        Some((at, dirs))
+    }
+
+    fn seconds_until_ready(&self, now: i64, quiet: i64) -> Option<i64> {
+        if self.last_event_at <= 0 {
+            return None;
+        }
+        Some((self.last_event_at + quiet - now).max(1))
+    }
+}
+
 struct RootWatcher {
     path: String,
-    /// 最近一次相关事件的本地时间戳（0 表示还没有事件）。
-    dirty_at: Arc<AtomicI64>,
-    /// 该根下收到事件的目录（绝对路径），用于增量扫描时只重扫这些子树。
-    dirty_dirs: Arc<Mutex<HashSet<String>>>,
+    dirty: Arc<Mutex<DirtyTracker>>,
     _watcher: notify::RecommendedWatcher,
 }
 
@@ -138,18 +171,9 @@ fn build_watcher(
     cfg: &Config,
     wake: Arc<crate::auto_scan::AutoWake>,
     suppress: Arc<std::sync::Mutex<HashMap<String, i64>>>,
-) -> Result<
-    (
-        notify::RecommendedWatcher,
-        Arc<AtomicI64>,
-        Arc<Mutex<HashSet<String>>>,
-    ),
-    String,
-> {
-    let dirty_at = Arc::new(AtomicI64::new(0));
-    let flag = dirty_at.clone();
-    let dirty_dirs = Arc::new(Mutex::new(HashSet::new()));
-    let dirs_for_cb = dirty_dirs.clone();
+) -> Result<(notify::RecommendedWatcher, Arc<Mutex<DirtyTracker>>), String> {
+    let dirty = Arc::new(Mutex::new(DirtyTracker::default()));
+    let dirty_for_cb = dirty.clone();
     let last_notify = Arc::new(AtomicI64::new(0));
     let excluded_cfg = cfg.clone();
     let suppress_key = key.to_string();
@@ -171,7 +195,8 @@ fn build_watcher(
             return;
         }
         // 收集脏目录：只记录非排除路径所在目录，供增量扫描只重扫这些子树。
-        let mut dirs_guard = dirs_for_cb.lock().ok();
+        // 不按扩展名或事件类型过滤，保留所有非排除路径的变化。
+        let mut dirs = Vec::new();
         let mut any_relevant = false;
         for p in &event.paths {
             let text = p.to_string_lossy().replace('\\', "/");
@@ -179,15 +204,18 @@ fn build_watcher(
                 continue;
             }
             any_relevant = true;
-            if let Some(parent) = p.parent() {
-                if let Some(dirs) = dirs_guard.as_mut() {
-                    dirs.insert(crate::util::path_string(parent));
-                }
+            // 目录自身的元数据事件（Windows 会在子文件变化时发一条目录 Modify）
+            // 应记录该目录本身；文件事件才记录其父目录。否则一个子目录里的变化
+            // 会被目录事件的父路径拉宽成整根扫描。
+            let dirty_dir = if p.is_dir() { Some(p.as_path()) } else { p.parent() };
+            if let Some(dir) = dirty_dir {
+                dirs.push(crate::util::path_string(dir));
             }
         }
-        drop(dirs_guard);
         if any_relevant {
-            flag.store(now, Ordering::Release);
+            if let Ok(mut tracker) = dirty_for_cb.lock() {
+                tracker.record(now, dirs.into_iter());
+            }
             // 拷贝一个目录会连出几千个事件：同一秒里只叫醒收集线程一次，
             // 它醒来会按“最后一个事件 + 静默时长”重新算该睡多久。
             if last_notify.swap(now, Ordering::AcqRel) != now {
@@ -199,7 +227,7 @@ fn build_watcher(
     watcher
         .watch(Path::new(path), RecursiveMode::Recursive)
         .map_err(|err| err.to_string())?;
-    Ok((watcher, dirty_at, dirty_dirs))
+    Ok((watcher, dirty))
 }
 
 /// 对齐监听器：新增开启 watch 的根、移除已关闭的根、重建失败的根。
@@ -288,7 +316,7 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
             state.watch_wake.clone(),
             state.watch_suppress.clone(),
         ) {
-            Ok((watcher, dirty_at, dirty_dirs)) => {
+            Ok((watcher, dirty)) => {
                 registry.errors.remove(&key);
                 registry.retry_at.remove(&key);
                 registry.fail_streak.remove(&key);
@@ -296,8 +324,7 @@ pub fn reconcile(state: &AppState, cfg: &Config) {
                     key,
                     RootWatcher {
                         path: path.clone(),
-                        dirty_at,
-                        dirty_dirs,
+                        dirty,
                         _watcher: watcher,
                     },
                 );
@@ -323,49 +350,33 @@ fn bump_retry(registry: &mut Registry, key: &str, now: i64) {
         .insert(key.to_string(), now + RETRY_LADDER_SECS[index]);
 }
 
-/// 一个根目录是否已安静够久、可以收下（dirty_at 是最后一个事件的时间）。
-fn is_ready(dirty_at: i64, now: i64, quiet: i64) -> bool {
-    dirty_at > 0 && dirty_at <= now - quiet
-}
-
-/// 距离可以收下还要等多久（秒）。没有事件时返回 None。
-fn seconds_until_ready(dirty_at: i64, now: i64, quiet: i64) -> Option<i64> {
-    if dirty_at <= 0 {
-        return None;
-    }
-    Some((dirty_at + quiet - now).max(1))
-}
-
-/// 把“静默足够久”的变化转成待扫描标记。返回 true 表示有新变化被收下，
-/// 调用方应该立刻通知调度器，而不是等它睡到下一档。
+/// 把“静默足够久”的变化转成待扫描批次。返回 true 表示有新变化被收下，
+/// 调用方应该刷新调度并通知它，而不是等它睡到下一档。
+///
+/// 每个根的 `take_ready` 在同一把锁里完成“判断到期 + 取走目录 + 清零时间戳”：
+/// 同一批事件只会被封存一次；封存之后到达的新事件属于下一批，不会丢失，
+/// 也不会与已封存批次混在一起。
 pub fn collect_pending(state: &AppState) -> bool {
     let now = crate::util::now_unix();
     let quiet = quiet_secs(state);
-    let Ok(registry) = state.watchers.lock() else {
-        return false;
-    };
-    if registry.roots.is_empty() {
-        return false;
-    }
-    let ready: Vec<(String, String, Vec<String>)> = registry
-        .roots
-        .iter()
-        .filter_map(|(key, watcher)| {
-            let at = watcher.dirty_at.load(Ordering::Acquire);
-            if is_ready(at, now, quiet) {
-                // 取出并清空脏目录：这些变化已被本次收集消费。
-                let dirs = watcher
-                    .dirty_dirs
-                    .lock()
-                    .map(|mut m| std::mem::take(&mut *m).into_iter().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                Some((key.clone(), watcher.path.clone(), dirs))
-            } else {
-                None
+    let ready: Vec<(String, String, i64, Vec<String>)> = {
+        let Ok(registry) = state.watchers.lock() else {
+            return false;
+        };
+        if registry.roots.is_empty() {
+            return false;
+        }
+        let mut ready = Vec::new();
+        for (key, watcher) in registry.roots.iter() {
+            let Ok(mut tracker) = watcher.dirty.lock() else {
+                continue;
+            };
+            if let Some((event_at, dirs)) = tracker.take_ready(now, quiet) {
+                ready.push((key.clone(), watcher.path.clone(), event_at, dirs));
             }
-        })
-        .collect();
-    drop(registry);
+        }
+        ready
+    };
 
     if ready.is_empty() {
         return false;
@@ -373,30 +384,69 @@ pub fn collect_pending(state: &AppState) -> bool {
     let Ok(mut auto) = state.auto_scan.lock() else {
         return false;
     };
-    let mut changed = false;
-    for (key, path, dirs) in ready {
+    for (key, path, event_at, dirs) in ready {
         let record = auto.records.entry(key).or_default();
         if record.path.is_empty() {
             record.path = path.clone();
         }
-        if record.watch_last_event.map(|at| at >= now).unwrap_or(false) {
-            continue;
+        record.watch_last_event = Some(
+            record
+                .watch_last_event
+                .map(|at| at.max(event_at))
+                .unwrap_or(event_at),
+        );
+        let incoming = scope_for_dirs(&path, &dirs);
+        if record.watch_pending {
+            // 尚未被调度器领取的批次可以合并：任一方向覆盖整根就是整根，
+            // 两个子目录则收敛到它们的最近公共祖先。
+            record.watch_scope =
+                merge_watch_scope(&path, record.watch_scope.clone(), incoming);
+        } else {
+            record.watch_pending = true;
+            record.watch_scope = incoming;
         }
-        record.watch_last_event = Some(now);
-        // 多个脏目录取最近公共祖先作为增量范围；LCA 必须落在扫描根之内且不等于根，
-        // 否则退化成全根扫描（None）。没有脏目录也是全根。
-        record.watch_scope = common_ancestor(&dirs).and_then(|scope| {
-            if path_in_root(Path::new(&scope), &path) && scope != path {
-                Some(scope)
-            } else {
-                None
-            }
-        });
-        record.watch_pending = true;
-        changed = true;
     }
-    auto.save(&state.base);
-    changed
+    // 这里不自己 save：调用方随即调用 refresh_after_config_change，
+    // 由它统一刷新 next_try_at、保存一次状态并唤醒调度器。
+    true
+}
+
+/// 多个脏目录收敛成的增量范围；LCA 必须严格落在扫描根之内，
+/// 否则返回 None 表示扫描整个根。
+fn scope_for_dirs(root: &str, dirs: &[String]) -> Option<String> {
+    let scope = common_ancestor(dirs)?;
+    if path_in_root(Path::new(&scope), root) && !same_path(&scope, root) {
+        Some(scope)
+    } else {
+        None
+    }
+}
+
+/// 合并两个“已封存、未领取”的 watch 范围。
+/// `None` 的语义是当前扫描根全量，优先级最高。
+pub fn merge_watch_scope(
+    root: &str,
+    current: Option<String>,
+    incoming: Option<String>,
+) -> Option<String> {
+    let (Some(a), Some(b)) = (current, incoming) else {
+        return None;
+    };
+    let scope = common_ancestor(&[a, b])?;
+    if path_in_root(Path::new(&scope), root) && !same_path(&scope, root) {
+        Some(scope)
+    } else {
+        None
+    }
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// 监听对齐独立成一个慢循环：调度器降到 30 分钟一档时，
@@ -430,8 +480,10 @@ fn next_collect_wait(state: &AppState) -> Duration {
     let mut earliest: Option<i64> = None;
     let quiet = quiet_secs(state);
     for watcher in registry.roots.values() {
-        let at = watcher.dirty_at.load(Ordering::Acquire);
-        if let Some(secs) = seconds_until_ready(at, now, quiet) {
+        let Ok(tracker) = watcher.dirty.lock() else {
+            continue;
+        };
+        if let Some(secs) = tracker.seconds_until_ready(now, quiet) {
             earliest = Some(earliest.map(|cur| cur.min(secs)).unwrap_or(secs));
         }
     }
@@ -555,16 +607,6 @@ pub fn suppress_paths(state: &AppState, paths: &[std::path::PathBuf]) {
     }
 }
 
-/// 清理计时用的辅助：把监听里的 dirty 标记归零（扫描已经开始，事件算已消费）。
-pub fn clear_dirty(state: &AppState, path: &str) {
-    let Ok(registry) = state.watchers.lock() else {
-        return;
-    };
-    let key = scan_path_key_for_compare(path);
-    if let Some(watcher) = registry.roots.get(&key) {
-        watcher.dirty_at.store(0, Ordering::Release);
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,15 +653,225 @@ mod tests {
         // 静默 5 分钟：t=1000 来第一张图，t=1100 又来第二张。
         // 滑动语义要求以最后一个事件为准——t=1350 时还不能收（1100+300=1400 才到期）。
         let quiet = 300;
-        assert!(!is_ready(1000, 1100, quiet));
-        assert!(!is_ready(1100, 1350, quiet), "新事件应把计时推后，不能按第一张算");
-        assert!(!is_ready(1100, 1399, quiet));
-        assert!(is_ready(1100, 1400, quiet), "静默满 5 分钟才收下");
-        // 剩余等待也随新事件重算：t=1100 时还要等 300 秒，而不是按第一张算的 200 秒。
-        assert_eq!(seconds_until_ready(1000, 1100, quiet), Some(200));
-        assert_eq!(seconds_until_ready(1100, 1100, quiet), Some(300));
-        assert_eq!(seconds_until_ready(1100, 1350, quiet), Some(50));
-        assert_eq!(seconds_until_ready(0, 1100, quiet), None, "dirty_at=0 是哨兵，表示无事件");
+        let mut tracker = DirtyTracker::default();
+        tracker.record(1000, [String::from("D:/Photos/2024")]);
+        assert!(tracker.take_ready(1100, quiet).is_none());
+        tracker.record(1100, [String::from("D:/Photos/2025")]);
+        assert!(tracker.take_ready(1350, quiet).is_none(), "新事件应把计时推后，不能按第一张算");
+        assert_eq!(tracker.seconds_until_ready(1350, quiet), Some(50));
+        assert_eq!(tracker.seconds_until_ready(1100, quiet), Some(300));
+        assert!(tracker.take_ready(1399, quiet).is_none());
+
+        // 到期后原子取走目录并清零时间戳：同一批不会被收集第二次。
+        let (at, mut dirs) = tracker.take_ready(1400, quiet).expect("静默满 5 分钟才收下");
+        assert_eq!(at, 1100);
+        dirs.sort();
+        assert_eq!(dirs, vec!["D:/Photos/2024", "D:/Photos/2025"]);
+        assert!(tracker.take_ready(1400, quiet).is_none());
+        assert_eq!(tracker.seconds_until_ready(1400, quiet), None);
+
+        // 封存之后的新事件进入下一批，不会被上一批的取走动作吞掉。
+        tracker.record(1401, [String::from("D:/Photos/2026")]);
+        let (at, dirs) = tracker.take_ready(1701, quiet).expect("下一批独立封存");
+        assert_eq!(at, 1401);
+        assert_eq!(dirs, vec!["D:/Photos/2026"]);
+    }
+
+    #[test]
+    fn watcher_records_non_media_events_without_extension_filter() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "gallery-watch-raw-{}-{stamp}",
+            std::process::id()
+        ));
+        let root = base.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let key = scan_path_key_for_compare(&root_str);
+        let cfg = Config::default();
+        let wake = Arc::new(crate::auto_scan::AutoWake::new());
+        let suppress = Arc::new(Mutex::new(HashMap::new()));
+        let (_watcher, dirty) = build_watcher(
+            &key,
+            &root_str,
+            &cfg,
+            wake,
+            suppress,
+        )
+        .unwrap();
+        // 非媒体后缀的普通文件也必须被监听并记录所属目录，不做扩展名过滤。
+        let note = root.join("note.txt");
+        std::fs::write(&note, b"hello").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if dirty.lock().map(|t| t.last_event_at > 0).unwrap_or(false) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("监听回调没有记录 note.txt 的变化");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let tracker = dirty.lock().unwrap();
+        assert!(
+            tracker.dirs.iter().any(|dir| same_path(dir, &root_str)),
+            "脏目录应包含文件所在目录：{:?}",
+            tracker.dirs
+        );
+        drop(tracker);
+        drop(_watcher);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn watcher_tracks_nested_event_and_keeps_incremental_scope() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "gallery-watch-nested-{}-{stamp}",
+            std::process::id()
+        ));
+        let root = base.join("library");
+        let sub = root.join("2024");
+        std::fs::create_dir_all(&sub).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let sub_str = sub.to_string_lossy().to_string();
+        let key = scan_path_key_for_compare(&root_str);
+        let cfg = Config::default();
+        let wake = Arc::new(crate::auto_scan::AutoWake::new());
+        let suppress = Arc::new(Mutex::new(HashMap::new()));
+        let (_watcher, dirty) =
+            build_watcher(&key, &root_str, &cfg, wake, suppress).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // 非媒体文件 + 目录 Modify 事件同时到来，不能把范围拉宽成整根。
+        std::fs::write(sub.join("note.txt"), b"hello").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if dirty.lock().map(|t| t.last_event_at > 0).unwrap_or(false) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!("监听回调没有记录子目录里的变化");
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // 给同一轮目录/文件事件一点时间收齐后再检查。
+        std::thread::sleep(Duration::from_millis(300));
+        let tracker = dirty.lock().unwrap();
+        assert!(
+            tracker.dirs.iter().any(|dir| same_path(dir, &sub_str)),
+            "脏目录应包含变化所在子目录：{:?}",
+            tracker.dirs
+        );
+        assert!(
+            !tracker.dirs.iter().any(|dir| same_path(dir, &root_str)),
+            "目录自身的 Modify 事件不应被算成根目录变化：{:?}",
+            tracker.dirs
+        );
+        let dirs: Vec<String> = tracker.dirs.iter().cloned().collect();
+        drop(tracker);
+        let scope = scope_for_dirs(&root_str, &dirs);
+        assert!(
+            scope.as_deref().map(|s| same_path(s, &sub_str)).unwrap_or(false),
+            "增量范围应落在变化子目录：{scope:?}"
+        );
+        drop(_watcher);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn collect_pending_seals_each_batch_once_and_merges_scope() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "gallery-watch-collect-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = AppState::new(base.clone(), Config::default()).unwrap();
+        let root = r"D:\Photos";
+        let key = scan_path_key_for_compare(root);
+        let dirty = Arc::new(Mutex::new(DirtyTracker::default()));
+        let now = crate::util::now_unix();
+        dirty
+            .lock()
+            .unwrap()
+            .record(now - 400, [format!(r"{root}\2024")]);
+        state.watchers.lock().unwrap().roots.insert(
+            key.clone(),
+            RootWatcher {
+                path: root.into(),
+                dirty: dirty.clone(),
+                _watcher: notify::recommended_watcher(|_| {}).unwrap(),
+            },
+        );
+
+        assert!(collect_pending(&state));
+        {
+            let auto = state.auto_scan.lock().unwrap();
+            let record = auto.records.get(&key).unwrap();
+            assert!(record.watch_pending);
+            assert_eq!(record.watch_scope.as_deref(), Some("D:/Photos/2024"));
+        }
+        // 同一批已经被封存并取走，不能每轮重复收集/覆盖范围。
+        assert!(!collect_pending(&state));
+        assert_eq!(
+            state.auto_scan.lock().unwrap().records[&key]
+                .watch_scope
+                .as_deref(),
+            Some("D:/Photos/2024")
+        );
+
+        // 下一批新事件与未领取批次合并：兄弟目录归并到扫描根全量。
+        dirty
+            .lock()
+            .unwrap()
+            .record(now - 400, [format!(r"{root}\2025")]);
+        assert!(collect_pending(&state));
+        let auto = state.auto_scan.lock().unwrap();
+        let record = &auto.records[&key];
+        assert!(record.watch_pending);
+        assert_eq!(record.watch_scope, None);
+        drop(auto);
+        drop(state);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn watch_scope_merges_with_lca_and_full_root_wins() {
+        let root = r"D:\Photos";
+        assert_eq!(
+            merge_watch_scope(
+                root,
+                Some("D:/Photos/2024".into()),
+                Some("D:/Photos/2024/sub".into())
+            )
+            .as_deref(),
+            Some("D:/Photos/2024")
+        );
+        assert_eq!(
+            merge_watch_scope(
+                root,
+                Some("D:/Photos/2024".into()),
+                Some("D:/Photos/2025".into())
+            ),
+            None
+        );
+        assert_eq!(merge_watch_scope(root, None, Some("D:/Photos/2024".into())), None);
+        assert_eq!(merge_watch_scope(root, Some("D:/Photos/2024".into()), None), None);
+        // 扫描根自身的直接变化退化为整根。
+        assert_eq!(scope_for_dirs(root, &[r"D:\Photos".into()]), None);
+        assert_eq!(
+            scope_for_dirs(root, &[r"D:\Photos\2024".into()]).as_deref(),
+            Some("D:/Photos/2024")
+        );
     }
 
     #[test]

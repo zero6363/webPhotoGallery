@@ -36,26 +36,57 @@ fn queue_items(queue: &VecDeque<ScanJob>) -> Vec<QueueItem> {
         .collect()
 }
 
+/// 自动任务入队结果。只有 `Enqueued` 才算真正领取了本轮待扫批次；
+/// 同范围任务已在运行/排队或被拒绝时，调用方必须保留待扫状态等待重试。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Enqueued,
+    /// 已有同范围任务正在运行或排队，本次没有新建任务。
+    AlreadyScheduled,
+    /// 被拒绝（正在终止收尾或目录不可用等）。
+    Rejected,
+}
+
 /// 把一次扫描加入队列。手动与自动扫描共用同一个队列，
 /// 所以自动任务不会和手动任务并行抢磁盘。
 pub fn enqueue_scan(state: &AppState, path: Option<String>, origin: JobOrigin) -> bool {
+    enqueue_job(state, path, origin, None) != EnqueueOutcome::Rejected
+}
+
+/// 自动扫描入队：`scope` 是实际扫描范围（当前根或子目录），
+/// `auto_root` 始终是配置里的扫描根，用来把完成结果写回根记录。
+pub fn enqueue_auto_scan(
+    state: &AppState,
+    scope: String,
+    auto_root: String,
+    origin: JobOrigin,
+) -> EnqueueOutcome {
+    enqueue_job(state, Some(scope), origin, Some(auto_root))
+}
+
+fn enqueue_job(
+    state: &AppState,
+    path: Option<String>,
+    origin: JobOrigin,
+    auto_root: Option<String>,
+) -> EnqueueOutcome {
     // 上一次扫描还在终止收尾时不允许再入队，避免新旧任务共用取消标志。
     if state.scan_cancel_requested.load(Ordering::Acquire) {
-        return false;
+        return EnqueueOutcome::Rejected;
     }
     let requested = path
         .map(|value| crate::config::clean_path(&value))
         .filter(|value| !value.is_empty());
     if let Some(target) = &requested {
         if !Path::new(target).is_dir() {
-            return false;
+            return EnqueueOutcome::Rejected;
         }
     }
 
     let label = scan_scope_label(requested.as_deref());
     let items = {
         let Ok(mut queue) = state.scan_queue.lock() else {
-            return false;
+            return EnqueueOutcome::Rejected;
         };
         let active_same = state
             .scan
@@ -67,13 +98,14 @@ pub fn enqueue_scan(state: &AppState, path: Option<String>, origin: JobOrigin) -
                 .iter()
                 .any(|job| scan_scope_label(job.path.as_deref()) == label)
         {
-            return true;
+            return EnqueueOutcome::AlreadyScheduled;
         }
         let id = state.scan_job_seq.fetch_add(1, Ordering::AcqRel);
         let epoch = state.scan_queue_epoch.load(Ordering::Acquire);
         queue.push_back(ScanJob {
             id,
             path: requested.clone(),
+            auto_root,
             origin,
             requested_at: util::now_unix(),
             epoch,
@@ -99,7 +131,7 @@ pub fn enqueue_scan(state: &AppState, path: Option<String>, origin: JobOrigin) -
         let state = state.clone();
         std::thread::spawn(move || scan_queue_worker(state));
     }
-    true
+    EnqueueOutcome::Enqueued
 }
 
 /// 只停止当前正在执行的扫描，队列里的其它任务保留并继续执行。
@@ -705,6 +737,7 @@ fn scan_queue_worker(state: AppState) {
         state.refresh_scan_counts();
         crate::auto_scan::record_scan_finished(
             &state,
+            job.auto_root.as_deref(),
             job.path.as_deref(),
             job.origin,
             outcome == ScanOutcome::Cancelled,
@@ -2044,11 +2077,142 @@ mod tests {
             .push_back(ScanJob {
                 id,
                 path,
+                auto_root: None,
                 origin: JobOrigin::Interval,
                 requested_at: util::now_unix(),
                 epoch,
             });
         id
+    }
+
+    #[test]
+    fn auto_enqueue_reports_duplicate_and_rejection_explicitly() {
+        let (state, base) = temp_state("enqueue-outcome");
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        // 同范围任务已排队时不能假装入队成功。
+        push_job(&state, Some(root_str.clone()));
+        assert_eq!(
+            enqueue_auto_scan(
+                &state,
+                root_str.clone(),
+                root_str.clone(),
+                JobOrigin::Watch
+            ),
+            EnqueueOutcome::AlreadyScheduled
+        );
+        // 目录不存在直接拒绝。
+        let missing = base.join("missing").to_string_lossy().to_string();
+        assert_eq!(
+            enqueue_auto_scan(&state, missing.clone(), missing, JobOrigin::Watch),
+            EnqueueOutcome::Rejected
+        );
+        // 正常入队会记录 auto_root，并保持手动/自动共用的队列语义。
+        let sub = root.join("2024");
+        fs::create_dir_all(&sub).unwrap();
+        let sub_str = sub.to_string_lossy().to_string();
+        // 测试里不启动后台扫描线程，只验证入队结果与任务字段。
+        state.scan_worker_running.store(true, Ordering::Release);
+        assert_eq!(
+            enqueue_auto_scan(
+                &state,
+                sub_str.clone(),
+                root_str.clone(),
+                JobOrigin::Watch
+            ),
+            EnqueueOutcome::Enqueued
+        );
+        let queue = state.scan_queue.lock().unwrap();
+        let job = queue.back().unwrap();
+        assert_eq!(job.path.as_deref(), Some(sub_str.as_str()));
+        assert_eq!(job.auto_root.as_deref(), Some(root_str.as_str()));
+        drop(queue);
+        // 清空队列，避免临时目录里留下后台扫描线程。
+        clear_queue(&state);
+        drop(state);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn auto_scan_finish_writes_to_root_and_keeps_new_watch_pending() {
+        let (state, base) = temp_state("auto-root-record");
+        let root = base.join("root");
+        let sub = root.join("2024");
+        fs::create_dir_all(&sub).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let sub_str = sub.to_string_lossy().to_string();
+        let root_key = crate::config::scan_path_key_for_compare(&root_str);
+        let sub_key = crate::config::scan_path_key_for_compare(&sub_str);
+        {
+            let mut auto = state.auto_scan.lock().unwrap();
+            let record = auto.records.entry(root_key.clone()).or_default();
+            record.path = root_str.clone();
+            // 扫描进行期间新封存了一批变化，收尾时必须原样保留。
+            record.watch_pending = true;
+            record.watch_scope = Some(sub_str.clone());
+            record.incremental_streak = 2;
+        }
+        crate::auto_scan::record_scan_finished(
+            &state,
+            Some(&root_str),
+            Some(&sub_str),
+            JobOrigin::Watch,
+            false,
+            1234,
+        );
+        {
+            let auto = state.auto_scan.lock().unwrap();
+            let record = auto.records.get(&root_key).expect("结果应写回扫描根记录");
+            assert_eq!(record.last_ms, 1234);
+            assert_eq!(record.history[0].trigger, "watch");
+            assert_eq!(record.history[0].scope.as_deref(), Some(sub_str.as_str()));
+            assert_eq!(record.incremental_streak, 3);
+            assert!(record.watch_pending, "扫描期间的新变化不能被收尾清掉");
+            assert_eq!(record.watch_scope.as_deref(), Some(sub_str.as_str()));
+            assert!(
+                !auto.records.contains_key(&sub_key),
+                "增量范围不能生成一条会被下一 tick 清掉的伪扫描根记录"
+            );
+        }
+
+        // 整根全量完成会归零连续增量计数；取消/失败不改变计数。
+        {
+            let mut auto = state.auto_scan.lock().unwrap();
+            let record = auto.records.get_mut(&root_key).unwrap();
+            record.watch_pending = false;
+            record.watch_scope = None;
+            record.incremental_streak = 5;
+        }
+        crate::auto_scan::record_scan_finished(
+            &state,
+            Some(&root_str),
+            Some(&sub_str),
+            JobOrigin::Watch,
+            true,
+            10,
+        );
+        {
+            let auto = state.auto_scan.lock().unwrap();
+            let record = auto.records.get(&root_key).unwrap();
+            assert_eq!(record.incremental_streak, 5, "取消不能改变增量计数");
+            assert_eq!(record.last_result, "cancelled");
+        }
+        crate::auto_scan::record_scan_finished(
+            &state,
+            Some(&root_str),
+            Some(&root_str),
+            JobOrigin::Watch,
+            false,
+            10,
+        );
+        let auto = state.auto_scan.lock().unwrap();
+        let record = auto.records.get(&root_key).unwrap();
+        assert_eq!(record.incremental_streak, 0);
+        assert_eq!(record.history[0].scope.as_deref(), Some(root_str.as_str()));
+        drop(auto);
+        drop(state);
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

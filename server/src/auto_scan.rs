@@ -51,27 +51,45 @@ pub struct AutoScanHistoryEntry {
     pub result: String,
     pub ms: u64,
     pub note: String,
+    /// 本次实际扫描范围（绝对路径）；旧记录没有该字段时为空。
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub updated: u32,
+    #[serde(default)]
+    pub removed: u32,
+    #[serde(default)]
+    pub errors: u32,
 }
 
 const HISTORY_LIMIT: usize = 30;
 
-fn append_history(
+fn append_history_full(
     record: &mut AutoScanRecord,
     at: i64,
     trigger: &str,
     result: &str,
     ms: u64,
     note: &str,
+    scope: Option<String>,
+    added: u32,
+    updated: u32,
+    removed: u32,
+    errors: u32,
 ) {
-    // 同一原因被连续 tick 命中时不刷屏（例如禁止时段每 5 秒都拦一次），
-    // 2 分钟内只保留第一条，避免把真正的执行记录挤出上限。
-    if let Some(last) = record.history.first() {
-        if last.trigger == trigger
-            && last.result == result
-            && last.note == note
-            && at.saturating_sub(last.at) < 120
-        {
-            return;
+    // 只对“跳过”类重复原因限频（例如禁止时段每 5 秒都拦一次）；
+    // 真正执行过的扫描（ok/error/cancelled）即使间隔很短也必须逐条保留。
+    if result == "skipped" {
+        if let Some(last) = record.history.first() {
+            if last.trigger == trigger
+                && last.result == result
+                && last.note == note
+                && at.saturating_sub(last.at) < 120
+            {
+                return;
+            }
         }
     }
     record
@@ -82,8 +100,24 @@ fn append_history(
             result: result.to_string(),
             ms,
             note: note.to_string(),
+            scope,
+            added,
+            updated,
+            removed,
+            errors,
         });
     record.history.truncate(HISTORY_LIMIT);
+}
+
+fn append_history(
+    record: &mut AutoScanRecord,
+    at: i64,
+    trigger: &str,
+    result: &str,
+    ms: u64,
+    note: &str,
+) {
+    append_history_full(record, at, trigger, result, ms, note, None, 0, 0, 0, 0);
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -200,7 +234,8 @@ pub fn state_snapshot(state: &AppState) -> serde_json::Value {
 /// 否则会打乱间隔基准，让自动任务以为刚扫过。
 pub fn record_scan_finished(
     state: &AppState,
-    path: Option<&str>,
+    auto_root: Option<&str>,
+    scan_scope: Option<&str>,
     origin: JobOrigin,
     cancelled: bool,
     elapsed_ms: u64,
@@ -208,57 +243,93 @@ pub fn record_scan_finished(
     if origin == JobOrigin::Manual {
         return;
     }
-    let Some(path) = path else {
+    // 自动任务的完成结果必须写回配置里的扫描根记录；
+    // `scan_scope` 只是本次实际扫描的子范围，不能拿它当记录 key。
+    let Some(root_path) = auto_root else {
         return;
     };
-    let key = scan_path_key_for_compare(path);
-    let phase = state
+    let key = scan_path_key_for_compare(root_path);
+    let (phase, message, added, updated, removed, errors) = state
         .scan
         .lock()
-        .map(|s| s.phase.clone())
+        .map(|s| {
+            (
+                s.phase.clone(),
+                s.message.clone(),
+                s.added as u32,
+                s.updated as u32,
+                s.removed as u32,
+                s.errors as u32,
+            )
+        })
         .unwrap_or_default();
     let (result, error) = if cancelled {
         ("cancelled", String::new())
     } else if phase == "error" {
-        (
-            "error",
-            state
-                .scan
-                .lock()
-                .map(|s| s.message.clone())
-                .unwrap_or_default(),
-        )
+        ("error", message)
     } else {
         ("ok", String::new())
     };
 
-    let Ok(mut auto) = state.auto_scan.lock() else {
-        return;
+    let has_pending = {
+        let Ok(mut auto) = state.auto_scan.lock() else {
+            return;
+        };
+        let entry = auto.records.entry(key.clone()).or_default();
+        if entry.path.is_empty() {
+            entry.path = root_path.to_string();
+        }
+        let now = crate::util::now_unix();
+        entry.last_run_at = Some(now);
+        entry.last_result = result.to_string();
+        entry.last_error = error.clone();
+        append_history_full(
+            entry,
+            now,
+            origin.as_str(),
+            result,
+            elapsed_ms,
+            &error,
+            scan_scope.map(str::to_string),
+            added,
+            updated,
+            removed,
+            errors,
+        );
+        entry.last_ms = elapsed_ms;
+        entry.last_trigger = origin.as_str().to_string();
+        entry.defer_streak = 0;
+        entry.defer_until = None;
+        // 不碰 watch_pending / watch_scope：扫描进行期间新封存的批次
+        // 属于下一轮补扫，由调度器领取，不能被收尾逻辑清掉。
+        entry.note.clear();
+        if entry.watch_pending {
+            entry.note = "有新的文件变化，等待补扫".into();
+        }
+        if result == "ok" {
+            entry.fail_streak = 0;
+            let incremental_watch = origin == JobOrigin::Watch
+                && scan_scope
+                    .map(|scope| scan_path_key_for_compare(scope) != key)
+                    .unwrap_or(false);
+            if incremental_watch {
+                entry.incremental_streak = entry.incremental_streak.saturating_add(1);
+            } else {
+                entry.incremental_streak = 0;
+            }
+        } else if result == "error" {
+            entry.fail_streak = entry.fail_streak.saturating_add(1);
+        }
+        if origin == JobOrigin::Daily && entry.daily_slot.is_empty() {
+            entry.daily_slot = now_slot_label();
+        }
+        let has_pending = entry.watch_pending;
+        auto.save(&state.base);
+        has_pending
     };
-    let entry = auto.records.entry(key).or_default();
-    if entry.path.is_empty() {
-        entry.path = path.to_string();
+    if has_pending {
+        state.auto_wake.notify();
     }
-    let now = crate::util::now_unix();
-    entry.last_run_at = Some(now);
-    entry.last_result = result.to_string();
-    entry.last_error = error.clone();
-    append_history(entry, now, origin.as_str(), result, elapsed_ms, &error);
-    entry.last_ms = elapsed_ms;
-    entry.last_trigger = origin.as_str().to_string();
-    entry.defer_streak = 0;
-    entry.defer_until = None;
-    entry.watch_pending = false;
-    entry.note.clear();
-    if result == "ok" {
-        entry.fail_streak = 0;
-    } else if result == "error" {
-        entry.fail_streak = entry.fail_streak.saturating_add(1);
-    }
-    if origin == JobOrigin::Daily && entry.daily_slot.is_empty() {
-        entry.daily_slot = now_slot_label();
-    }
-    auto.save(&state.base);
 }
 
 fn now_slot_label() -> String {
@@ -569,10 +640,18 @@ fn refresh_next_try(cfg: &Config, auto: &mut AutoScanState) {
             record.next_try_at = None;
             record.defer_until = None;
             record.defer_streak = 0;
+            record.watch_pending = false;
+            record.watch_scope = None;
+            record.incremental_streak = 0;
             // 不要在这里写“未开启自动扫描”：界面用开关本身表达这件事，
             // 写进 note 会和状态标签重复，也会被误读成“设置没生效”。
             record.note.clear();
             continue;
+        }
+        if !option.auto.watch {
+            record.watch_pending = false;
+            record.watch_scope = None;
+            record.incremental_streak = 0;
         }
         let mut next: Option<i64> = None;
         let base = record.last_run_at.unwrap_or(record.created_at);
@@ -641,7 +720,10 @@ fn advance_after_skip(record: &mut AutoScanRecord, trigger: &str, now: i64, slot
                 record.daily_slot = slot.to_string();
             }
         }
-        "watch" => record.watch_pending = false,
+        "watch" => {
+            record.watch_pending = false;
+            record.watch_scope = None;
+        }
         _ => {}
     }
     append_history(record, now, trigger, "skipped", 0, &record.note.clone());
@@ -790,6 +872,8 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
                 record.last_error = "目录不存在或不可访问".into();
                 record.last_trigger = trigger.clone();
                 record.note = "目录不存在或不可访问，已跳过本次自动扫描".into();
+                record.watch_pending = false;
+                record.watch_scope = None;
                 advance_after_skip(record, &trigger, now, &slot_label);
             }
             auto.save(&state.base);
@@ -853,6 +937,7 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
                     }
                     if trigger == "watch" {
                         record.watch_pending = false;
+                        record.watch_scope = None;
                     }
                 } else {
                     let delay = DEFER_LADDER_MIN[streak - 1] * 60;
@@ -872,70 +957,143 @@ fn tick(state: &AppState, meter: &mut crate::disk::DiskMeter) {
         return;
     }
 
-    // 6. 入队。enqueue 自己会做 scope 去重、起 worker。
+    // 6. 在 auto_scan 锁内原子领取本轮待扫批次。
+    //    - watch：取走待扫范围和标记，决定本轮增量/全量；
+    //    - interval/daily：本轮本来就是全根扫描，顺带覆盖并清掉启动前积压的 watch 批次；
+    //      但领取之后（扫描进行中）新封存的批次会继续保留，完成后立即补扫。
     let origin = match trigger.as_str() {
         "scheduled" => JobOrigin::Daily,
         "watch" => JobOrigin::Watch,
         _ => JobOrigin::Interval,
     };
-    // watch 触发时用脏目录的公共祖先做增量扫描；连续多次增量后强制全量兜底。
-    // 非 watch 触发（interval/daily）始终全量，作为漏事件的最终校准。
-    let (scan_scope, force_full) = if origin == JobOrigin::Watch {
-        let record = auto_snapshot.records.get(&key);
-        let streak = record.map(|r| r.incremental_streak).unwrap_or(0);
-        if streak >= INCREMENTAL_BEFORE_FULL {
-            (None, true)
-        } else {
-            // 脏目录可能已被删除（enqueue 要求目录存在）；此时回退全根，
-            // 让清理阶段按正常逻辑移除失效索引。
-            let scope = record
-                .and_then(|r| r.watch_scope.clone())
-                .filter(|p| std::path::Path::new(p).is_dir());
-            (scope.clone().or_else(|| Some(option.path.clone())), scope.is_none())
+    let claim = {
+        let Ok(mut auto) = state.auto_scan.lock() else {
+            return;
+        };
+        let Some(record) = auto.records.get_mut(&key) else {
+            return;
+        };
+        match claim_auto_batch(record, &option.path, origin, |scope| {
+            Path::new(scope).is_dir()
+        }) {
+            Some(claim) => claim,
+            None => return,
         }
-    } else {
-        (Some(option.path.clone()), true)
     };
-    let started = scan::enqueue_scan(state, scan_scope.clone(), origin);
-    if started && origin == JobOrigin::Watch {
-        // 这次扫描已经把当前变化纳入，清掉监听里的脏标记，
-        // 避免扫描过程中积累的事件被误当成“又变了”。
-        crate::watch::clear_dirty(state, &option.path);
-    }
+    // 不持有 auto_scan 锁时入队，避免与扫描 worker 的回调形成锁顺序问题。
+    let outcome = scan::enqueue_auto_scan(state, claim.scan_scope.clone(), option.path.clone(), origin);
+    let mut notify_retry = false;
     if let Ok(mut auto) = state.auto_scan.lock() {
         if let Some(record) = auto.records.get_mut(&key) {
-            if started {
-                if origin == JobOrigin::Watch {
-                    // 增量扫一个子范围时累加，全量（含强制兜底）时归零。
-                    if force_full {
-                        record.incremental_streak = 0;
-                        record.watch_scope = None;
+            match outcome {
+                scan::EnqueueOutcome::Enqueued => {
+                    record.note = if origin == JobOrigin::Watch {
+                        if claim.force_full {
+                            "已加入队列（文件变化·全量校准）".into()
+                        } else {
+                            format!("已加入队列（文件变化·增量 {}）", claim.scan_scope)
+                        }
                     } else {
-                        record.incremental_streak = record.incremental_streak.saturating_add(1);
-                    }
-                    record.note = if force_full {
-                        "已加入队列（文件变化·全量校准）".into()
-                    } else {
-                        format!("已加入队列（文件变化·增量 {}）", scan_scope.as_deref().unwrap_or("全库"))
+                        format!("已加入队列（{}触发）", origin.label())
                     };
-                } else {
-                    record.note = format!("已加入队列（{}触发）", origin.label());
-                    record.incremental_streak = 0;
+                    record.defer_streak = 0;
+                    record.defer_until = None;
+                    if !slot_label.is_empty() {
+                        record.daily_slot = slot_label.clone();
+                    }
                 }
-                record.defer_streak = 0;
-                record.defer_until = None;
-                if !slot_label.is_empty() {
-                    record.daily_slot = slot_label.clone();
+                scan::EnqueueOutcome::AlreadyScheduled => {
+                    // 没有真正新建任务就不算领取成功：把本轮取走的待扫批次还回去，
+                    // 等待同范围任务结束后重试，不能提前清掉变化。
+                    restore_claimed_pending(record, &option.path, &claim);
+                    record.note = if origin == JobOrigin::Watch {
+                        "同范围扫描正在进行，变化已保留等待补扫".into()
+                    } else {
+                        "同范围扫描正在进行，稍后重试".into()
+                    };
+                    notify_retry = record.watch_pending;
                 }
-                if origin == JobOrigin::Watch {
-                    record.watch_pending = false;
+                scan::EnqueueOutcome::Rejected => {
+                    restore_claimed_pending(record, &option.path, &claim);
+                    record.note = "无法加入队列，待扫变化已保留，稍后重试".into();
+                    notify_retry = record.watch_pending;
                 }
-            } else {
-                record.note = "无法加入队列（上一轮还在收尾）".into();
-                advance_after_skip(record, &trigger, now, &slot_label);
             }
         }
         auto.save(&state.base);
+    }
+    if notify_retry {
+        state.auto_wake.notify();
+    }
+}
+
+/// 本轮从自动记录里领取到的扫描批次；入队失败时按它恢复待扫状态。
+#[derive(Debug, PartialEq, Eq)]
+struct ClaimedBatch {
+    scan_scope: String,
+    force_full: bool,
+    had_pending: bool,
+    watch_scope: Option<String>,
+}
+
+/// 原子领取待扫批次（调用方持有 auto_scan 锁）。
+fn claim_auto_batch(
+    record: &mut AutoScanRecord,
+    root_path: &str,
+    origin: JobOrigin,
+    scope_exists: impl Fn(&str) -> bool,
+) -> Option<ClaimedBatch> {
+    let had_pending = record.watch_pending;
+    let pending_scope = record.watch_scope.take();
+    match origin {
+        JobOrigin::Watch => {
+            if !had_pending {
+                return None;
+            }
+            record.watch_pending = false;
+            let root_key = scan_path_key_for_compare(root_path);
+            let incremental = pending_scope.as_deref().is_some_and(|scope| {
+                scan_path_key_for_compare(scope) != root_key && scope_exists(scope)
+            });
+            let force_full =
+                record.incremental_streak >= INCREMENTAL_BEFORE_FULL || !incremental;
+            Some(ClaimedBatch {
+                scan_scope: if force_full {
+                    root_path.to_string()
+                } else {
+                    pending_scope.clone().unwrap_or_else(|| root_path.to_string())
+                },
+                force_full,
+                had_pending,
+                watch_scope: pending_scope,
+            })
+        }
+        _ => {
+            record.watch_pending = false;
+            Some(ClaimedBatch {
+                scan_scope: root_path.to_string(),
+                force_full: true,
+                had_pending,
+                watch_scope: pending_scope,
+            })
+        }
+    }
+}
+
+/// 把本轮领取的 watch 批次恢复回记录；若入队期间又封存了新批次，则合并范围。
+fn restore_claimed_pending(record: &mut AutoScanRecord, root_path: &str, claim: &ClaimedBatch) {
+    if !claim.had_pending {
+        return;
+    }
+    if record.watch_pending {
+        record.watch_scope = crate::watch::merge_watch_scope(
+            root_path,
+            record.watch_scope.clone(),
+            claim.watch_scope.clone(),
+        );
+    } else {
+        record.watch_pending = true;
+        record.watch_scope = claim.watch_scope.clone();
     }
 }
 
@@ -1111,6 +1269,155 @@ mod tests {
         assert_eq!(record.history.len(), HISTORY_LIMIT);
         assert_eq!(record.history[0].at, (HISTORY_LIMIT + 4) as i64 * 200);
         assert_eq!(record.history[0].result, "ok");
+    }
+
+    #[test]
+    fn append_history_full_keeps_scope_and_counts() {
+        let mut record = AutoScanRecord::default();
+        append_history_full(
+            &mut record,
+            1000,
+            "watch",
+            "ok",
+            1500,
+            "",
+            Some("D:\\Photos\\2024".into()),
+            3,
+            2,
+            1,
+            0,
+        );
+        let entry = &record.history[0];
+        assert_eq!(entry.scope.as_deref(), Some("D:\\Photos\\2024"));
+        assert_eq!((entry.added, entry.updated, entry.removed, entry.errors), (3, 2, 1, 0));
+    }
+
+    #[test]
+    fn claim_watch_batch_takes_scope_once_and_falls_back_to_full() {
+        let root = r"D:\Photos";
+        let sub = "D:/Photos/2024";
+        let mut record = AutoScanRecord {
+            watch_pending: true,
+            watch_scope: Some(sub.into()),
+            incremental_streak: 3,
+            ..Default::default()
+        };
+        let claim = claim_auto_batch(&mut record, root, JobOrigin::Watch, |p| p == sub).unwrap();
+        assert_eq!(claim.scan_scope, sub);
+        assert!(!claim.force_full);
+        assert!(claim.had_pending);
+        assert_eq!(claim.watch_scope.as_deref(), Some(sub));
+        assert!(!record.watch_pending);
+        assert_eq!(record.watch_scope, None);
+        // 同一批已被领取，第二次拿不到，不能反复触发。
+        assert!(claim_auto_batch(&mut record, root, JobOrigin::Watch, |_| true).is_none());
+
+        // 待扫范围是整个根（None）→ 当前根全量校准。
+        let mut full = AutoScanRecord {
+            watch_pending: true,
+            watch_scope: None,
+            ..Default::default()
+        };
+        let claim = claim_auto_batch(&mut full, root, JobOrigin::Watch, |_| true).unwrap();
+        assert_eq!(claim.scan_scope, root);
+        assert!(claim.force_full);
+
+        // 子范围目录已被删除 → 回退当前根全量。
+        let mut gone = AutoScanRecord {
+            watch_pending: true,
+            watch_scope: Some(sub.into()),
+            ..Default::default()
+        };
+        let claim = claim_auto_batch(&mut gone, root, JobOrigin::Watch, |_| false).unwrap();
+        assert_eq!(claim.scan_scope, root);
+        assert!(claim.force_full);
+
+        // 连续增量达到阈值 → 强制当前根全量校准。
+        let mut streak = AutoScanRecord {
+            watch_pending: true,
+            watch_scope: Some(sub.into()),
+            incremental_streak: INCREMENTAL_BEFORE_FULL,
+            ..Default::default()
+        };
+        let claim = claim_auto_batch(&mut streak, root, JobOrigin::Watch, |_| true).unwrap();
+        assert_eq!(claim.scan_scope, root);
+        assert!(claim.force_full);
+    }
+
+    #[test]
+    fn non_watch_full_scan_claims_and_clears_backlog_pending() {
+        let root = r"D:\Photos";
+        let mut record = AutoScanRecord {
+            watch_pending: true,
+            watch_scope: Some("D:/Photos/2024".into()),
+            ..Default::default()
+        };
+        let claim = claim_auto_batch(&mut record, root, JobOrigin::Interval, |_| true).unwrap();
+        assert_eq!(claim.scan_scope, root);
+        assert!(claim.force_full);
+        assert!(claim.had_pending);
+        assert_eq!(claim.watch_scope.as_deref(), Some("D:/Photos/2024"));
+        assert!(!record.watch_pending);
+        assert_eq!(record.watch_scope, None);
+    }
+
+    #[test]
+    fn restoring_failed_enqueue_merges_with_new_pending_batch() {
+        let root = r"D:\Photos";
+        let claim = ClaimedBatch {
+            scan_scope: "D:/Photos/2024".into(),
+            force_full: false,
+            had_pending: true,
+            watch_scope: Some("D:/Photos/2024".into()),
+        };
+        // 入队失败期间又封存了新变化：恢复时取最近公共祖先。
+        let mut record = AutoScanRecord {
+            watch_pending: true,
+            watch_scope: Some("D:/Photos/2024/sub".into()),
+            ..Default::default()
+        };
+        restore_claimed_pending(&mut record, root, &claim);
+        assert!(record.watch_pending);
+        assert_eq!(record.watch_scope.as_deref(), Some("D:/Photos/2024"));
+
+        // 没有新事件时原样恢复。
+        let mut record = AutoScanRecord::default();
+        restore_claimed_pending(&mut record, root, &claim);
+        assert!(record.watch_pending);
+        assert_eq!(record.watch_scope.as_deref(), Some("D:/Photos/2024"));
+    }
+
+    #[test]
+    fn completed_scans_are_never_deduped_as_skipped_entries() {
+        let mut record = AutoScanRecord::default();
+        append_history_full(
+            &mut record,
+            1000,
+            "watch",
+            "ok",
+            100,
+            "",
+            Some("D:/Photos/2024".into()),
+            1,
+            0,
+            0,
+            0,
+        );
+        append_history_full(
+            &mut record,
+            1030,
+            "watch",
+            "ok",
+            80,
+            "",
+            Some("D:/Photos/2024/sub".into()),
+            2,
+            0,
+            0,
+            0,
+        );
+        assert_eq!(record.history.len(), 2, "真实完成的扫描记录不能被跳过限频吞掉");
+        assert_eq!(record.history[0].scope.as_deref(), Some("D:/Photos/2024/sub"));
     }
 
     #[test]
