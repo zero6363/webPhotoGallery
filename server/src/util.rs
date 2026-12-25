@@ -261,8 +261,45 @@ pub fn content_disposition(name: &str) -> String {
     }
 }
 
+/// 把 Windows 路径统一成反斜杠形式，并折叠重复分隔符。
+///
+/// 同一个文件必须始终得到同一个路径字符串，否则 SQLite 的 `path UNIQUE`
+/// 会把 `/` 与 `\` 混用的路径当成两条记录。开头的 `\\` 是 UNC 或 `\\?\`
+/// 扩展路径前缀，需要原样保留。
+pub fn normalize_path_text(value: &str) -> String {
+    #[cfg(windows)]
+    {
+        let replaced = value.replace('/', "\\");
+        let keep_leading_pair = replaced.starts_with("\\\\");
+        let mut out = String::with_capacity(replaced.len());
+        let mut prev_sep = false;
+        for (index, ch) in replaced.chars().enumerate() {
+            if ch == '\\' {
+                if keep_leading_pair && index < 2 {
+                    out.push(ch);
+                    prev_sep = true;
+                    continue;
+                }
+                if prev_sep {
+                    continue;
+                }
+                prev_sep = true;
+                out.push(ch);
+            } else {
+                prev_sep = false;
+                out.push(ch);
+            }
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        value.to_string()
+    }
+}
+
 pub fn path_string(path: &Path) -> String {
-    path.to_string_lossy().to_string()
+    normalize_path_text(&path.to_string_lossy())
 }
 
 pub fn file_name(path: &Path) -> String {
@@ -273,7 +310,7 @@ pub fn file_name(path: &Path) -> String {
 
 pub fn folder_string(path: &Path) -> String {
     path.parent()
-        .map(|s| s.to_string_lossy().to_string())
+        .map(|p| normalize_path_text(&p.to_string_lossy()))
         .unwrap_or_default()
 }
 
@@ -294,6 +331,18 @@ pub fn is_hidden_dir(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_path_text_unifies_slashes_and_collapses_duplicates() {
+        assert_eq!(
+            normalize_path_text("S:/bak/pictures/QQ\\a.jpg"),
+            r"S:\bak\pictures\QQ\a.jpg"
+        );
+        assert_eq!(normalize_path_text("S:\\\\bak//pictures"), r"S:\bak\pictures");
+        assert_eq!(normalize_path_text("//nas/share/a"), r"\\nas\share\a");
+        assert_eq!(normalize_path_text("//?/C:/a/b"), r"\\?\C:\a\b");
+    }
 
     #[test]
     fn sanitizes_invalid_and_reserved_names() {

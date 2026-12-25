@@ -4,7 +4,7 @@ use rusqlite::{
     params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
 };
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, RwLock, RwLockReadGuard};
@@ -347,6 +347,197 @@ pub struct ArchiveCardExtras {
     pub progress: Option<(i64, String)>,
     pub preview: Vec<ArchiveEntryView>,
     pub cover_size: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct PathNormalizeReport {
+    pub media_normalized: usize,
+    pub media_merged: usize,
+    pub archives_normalized: usize,
+    pub archives_merged: usize,
+    pub references: usize,
+}
+
+fn move_media_alias(
+    tx: &rusqlite::Transaction<'_>,
+    old_path: &str,
+    new_path: &str,
+) -> Result<bool> {
+    if old_path == new_path {
+        return Ok(false);
+    }
+    let alias: Option<String> = tx
+        .query_row(
+            "SELECT name FROM media_name_aliases WHERE path = ?1",
+            [old_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(name) = alias else {
+        return Ok(false);
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO media_name_aliases(path, name) VALUES(?1, ?2)",
+        params![new_path, name],
+    )?;
+    tx.execute(
+        "DELETE FROM media_name_aliases WHERE path = ?1",
+        [old_path],
+    )?;
+    Ok(true)
+}
+
+fn normalize_media_references(tx: &rusqlite::Transaction<'_>) -> Result<usize> {
+    let mut changed = 0usize;
+    // 集合里的媒体 key 形如 media:<path>，旧路径的 '/' 需要跟着规范化，
+    // 否则迁移后收藏会引用不到规范路径。
+    let collection_keys: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT item_key FROM collection_items
+             WHERE item_key LIKE 'media:%' AND instr(item_key, '/') > 0",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for old_key in collection_keys {
+        let Some(path) = old_key.strip_prefix("media:") else {
+            continue;
+        };
+        let new_key = format!("media:{}", crate::util::normalize_path_text(path));
+        if new_key == old_key {
+            continue;
+        }
+        tx.execute(
+            "UPDATE OR IGNORE collection_items SET item_key = ?2 WHERE item_key = ?1",
+            params![&old_key, &new_key],
+        )?;
+        tx.execute(
+            "DELETE FROM collection_items WHERE item_key = ?1",
+            [&old_key],
+        )?;
+        changed += 1;
+    }
+    let recent_keys: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT item_key FROM recent
+             WHERE item_key LIKE 'media:%' AND instr(item_key, '/') > 0",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for old_key in recent_keys {
+        let Some(path) = old_key.strip_prefix("media:") else {
+            continue;
+        };
+        let new_key = format!("media:{}", crate::util::normalize_path_text(path));
+        if new_key == old_key {
+            continue;
+        }
+        tx.execute(
+            "UPDATE OR IGNORE recent SET item_key = ?2 WHERE item_key = ?1",
+            params![&old_key, &new_key],
+        )?;
+        tx.execute("DELETE FROM recent WHERE item_key = ?1", [&old_key])?;
+        changed += 1;
+    }
+    let favorite_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT favorite_path, original_key FROM favorite_origins
+             WHERE instr(favorite_path, '/') > 0 OR instr(original_key, '/') > 0",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (old_path, old_key) in favorite_rows {
+        let new_path = crate::util::normalize_path_text(&old_path);
+        let new_key = if let Some(rest) = old_key.strip_prefix("media:") {
+            format!("media:{}", crate::util::normalize_path_text(rest))
+        } else {
+            old_key.clone()
+        };
+        if new_path == old_path && new_key == old_key {
+            continue;
+        }
+        if new_path != old_path {
+            tx.execute(
+                "UPDATE OR IGNORE favorite_origins
+                 SET favorite_path = ?2, original_key = ?3 WHERE favorite_path = ?1",
+                params![&old_path, &new_path, &new_key],
+            )?;
+            tx.execute(
+                "DELETE FROM favorite_origins WHERE favorite_path = ?1",
+                [&old_path],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE favorite_origins SET original_key = ?2 WHERE favorite_path = ?1",
+                params![&old_key, &new_key],
+            )?;
+        }
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+fn remap_archive_keys(
+    tx: &rusqlite::Transaction<'_>,
+    old_id: i64,
+    new_id: i64,
+) -> Result<usize> {
+    if old_id == new_id {
+        return Ok(0);
+    }
+    let old_base = format!("archive:{old_id}");
+    let old_prefix = format!("{old_base}:");
+    let new_base = format!("archive:{new_id}");
+    let mut changed = 0usize;
+
+    let collection_keys: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT item_key FROM collection_items WHERE item_key LIKE 'archive:%'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for old_key in collection_keys {
+        let new_key = if old_key == old_base {
+            new_base.clone()
+        } else if let Some(rest) = old_key.strip_prefix(&old_prefix) {
+            format!("{new_base}:{rest}")
+        } else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE OR IGNORE collection_items SET item_key = ?2 WHERE item_key = ?1",
+            params![&old_key, &new_key],
+        )?;
+        tx.execute(
+            "DELETE FROM collection_items WHERE item_key = ?1",
+            [&old_key],
+        )?;
+        changed += 1;
+    }
+    let recent_keys: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT item_key FROM recent WHERE item_key LIKE 'archive:%'")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for old_key in recent_keys {
+        let new_key = if old_key == old_base {
+            new_base.clone()
+        } else if let Some(rest) = old_key.strip_prefix(&old_prefix) {
+            format!("{new_base}:{rest}")
+        } else {
+            continue;
+        };
+        tx.execute(
+            "UPDATE OR IGNORE recent SET item_key = ?2 WHERE item_key = ?1",
+            params![&old_key, &new_key],
+        )?;
+        tx.execute("DELETE FROM recent WHERE item_key = ?1", [&old_key])?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 impl Db {
@@ -782,6 +973,182 @@ impl Db {
         // 让刚创建的复合索引尽快有统计信息；PRAGMA optimize 只在需要时分析。
         let _ = conn.execute_batch("PRAGMA optimize;");
         Ok(())
+    }
+
+    /// 旧版本在监听增量扫描时曾把 `S:/...` 形式的路径写进索引，与全量扫描
+    /// 的 `S:\...` 形成两条同一文件的记录。设置页的手动“迁移旧路径”按钮
+    /// 触发这里：把所有含正斜杠的索引路径统一成 Windows 路径，合并重复记录，
+    /// 并把别名、收藏、集合和最近浏览里的路径键一并迁移。操作幂等。
+    #[cfg(not(windows))]
+    pub fn normalize_legacy_paths(&self) -> Result<PathNormalizeReport> {
+        Ok(PathNormalizeReport::default())
+    }
+
+    #[cfg(windows)]
+    pub fn normalize_legacy_paths(&self) -> Result<PathNormalizeReport> {
+        let norm = crate::util::normalize_path_text;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut report = PathNormalizeReport::default();
+
+        let media_rows: Vec<(i64, String, String, Option<String>)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, path, folder, live_path FROM media
+                 WHERE instr(path, '/') > 0
+                    OR instr(folder, '/') > 0
+                    OR instr(COALESCE(live_path, ''), '/') > 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut media_groups: BTreeMap<String, Vec<(i64, String, String, Option<String>)>> =
+            BTreeMap::new();
+        for (id, path, folder, live_path) in media_rows {
+            let canonical = norm(&path);
+            let folder = norm(&folder);
+            let live_path = live_path.as_deref().map(norm);
+            media_groups
+                .entry(canonical)
+                .or_default()
+                .push((id, path, folder, live_path));
+        }
+        for (canonical_path, mut group) in media_groups {
+            group.sort_by_key(|row| row.0);
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM media WHERE path = ?1",
+                    [&canonical_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let keeper_id = if let Some(id) = existing {
+                group.retain(|row| row.0 != id);
+                let (folder, live_path): (String, Option<String>) = tx.query_row(
+                    "SELECT folder, live_path FROM media WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let new_folder = norm(&folder);
+                let new_live = live_path.as_deref().map(norm);
+                if new_folder != folder || new_live != live_path {
+                    tx.execute(
+                        "UPDATE media SET folder = ?2, live_path = ?3 WHERE id = ?1",
+                        params![id, new_folder, new_live],
+                    )?;
+                    report.media_normalized += 1;
+                }
+                id
+            } else {
+                let (id, old_path, folder, live_path) = group.remove(0);
+                if move_media_alias(&tx, &old_path, &canonical_path)? {
+                    report.references += 1;
+                }
+                tx.execute(
+                    "UPDATE media SET path = ?2, folder = ?3, live_path = ?4 WHERE id = ?1",
+                    params![id, canonical_path, folder, live_path],
+                )?;
+                report.media_normalized += 1;
+                id
+            };
+            for (id, old_path, _, _) in group {
+                if id == keeper_id {
+                    continue;
+                }
+                if move_media_alias(&tx, &old_path, &canonical_path)? {
+                    report.references += 1;
+                }
+                tx.execute("DELETE FROM media WHERE id = ?1", [id])?;
+                report.media_merged += 1;
+            }
+        }
+
+        // 没有对应媒体行的孤立别名也一并规范化。
+        let alias_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT path, name FROM media_name_aliases WHERE instr(path, '/') > 0",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (old_path, name) in alias_rows {
+            let new_path = norm(&old_path);
+            if new_path == old_path {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO media_name_aliases(path, name) VALUES(?1, ?2)",
+                params![&new_path, name],
+            )?;
+            tx.execute(
+                "DELETE FROM media_name_aliases WHERE path = ?1",
+                [&old_path],
+            )?;
+            report.references += 1;
+        }
+        report.references += normalize_media_references(&tx)?;
+
+        let archive_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, path FROM archives WHERE instr(path, '/') > 0",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut archive_groups: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+        for (id, path) in archive_rows {
+            archive_groups
+                .entry(norm(&path))
+                .or_default()
+                .push((id, path));
+        }
+        for (canonical_path, mut group) in archive_groups {
+            group.sort_by_key(|row| row.0);
+            let existing: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM archives WHERE path = ?1",
+                    [&canonical_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let keeper_id = if let Some(id) = existing {
+                group.retain(|row| row.0 != id);
+                id
+            } else {
+                let (id, _) = group.remove(0);
+                tx.execute(
+                    "UPDATE archives SET path = ?2 WHERE id = ?1",
+                    params![id, &canonical_path],
+                )?;
+                report.archives_normalized += 1;
+                id
+            };
+            for (old_id, _) in group {
+                if old_id == keeper_id {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE OR IGNORE archive_entries SET archive_id = ?2 WHERE archive_id = ?1",
+                    params![old_id, keeper_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM archive_entries WHERE archive_id = ?1",
+                    [old_id],
+                )?;
+                tx.execute(
+                    "UPDATE OR IGNORE progress SET archive_id = ?2 WHERE archive_id = ?1",
+                    params![old_id, keeper_id],
+                )?;
+                tx.execute("DELETE FROM progress WHERE archive_id = ?1", [old_id])?;
+                report.references += remap_archive_keys(&tx, old_id, keeper_id)?;
+                tx.execute("DELETE FROM archives WHERE id = ?1", [old_id])?;
+                report.archives_merged += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(report)
     }
 
     pub fn get_meta(&self, key: &str) -> Option<String> {
@@ -2704,6 +3071,128 @@ mod tests {
         assert_eq!(db.favorite_library_count(), 2);
         db.set_favorite(r"media:D:\lib\a.jpg", false).unwrap();
         assert_eq!(db.favorite_library_count(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_legacy_paths_merges_slash_duplicates_and_migrates_refs() {
+        let base = std::env::temp_dir().join(format!(
+            "gallery-db-normalize-paths-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let db = Db::open(&base.join("gallery.db")).unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute_batch(
+                r#"
+                INSERT INTO media(path, source, name, folder, kind, size, mtime, mtime_ns)
+                VALUES
+                    ('D:\lib\a.jpg', 'library', 'a.jpg', 'D:\lib', 'image', 10, 1700000000, 1),
+                    ('D:/lib/a.jpg', 'library', 'a.jpg', 'D:/lib', 'image', 10, 1700000000, 1),
+                    ('D:/lib/b.jpg', 'library', 'b.jpg', 'D:/lib', 'image', 20, 1700000000, 1);
+                INSERT INTO media_name_aliases(path, name)
+                VALUES ('D:/lib/a.jpg', '旧别名A'), ('D:/lib/b.jpg', '旧别名B');
+                INSERT INTO archives(path, name, size, mtime, fingerprint)
+                VALUES ('D:\lib\pack.zip', 'pack.zip', 100, 1700000000, 'fp'),
+                       ('D:/lib/pack.zip', 'pack.zip', 100, 1700000000, 'fp');
+                INSERT INTO archive_entries(archive_id, idx, name)
+                SELECT id, 0, '1.jpg' FROM archives WHERE path = 'D:/lib/pack.zip';
+                "#,
+            )
+            .unwrap();
+        }
+        db.set_favorite(r"media:D:/lib/a.jpg", true).unwrap();
+        db.touch_recent(r"media:D:/lib/a.jpg");
+
+        let report = db.normalize_legacy_paths().unwrap();
+        assert_eq!(report.media_normalized, 1);
+        assert_eq!(report.media_merged, 1);
+        assert_eq!(report.archives_normalized, 0);
+        assert_eq!(report.archives_merged, 1);
+        assert!(report.references >= 4);
+
+        {
+            let conn = db.conn.lock().unwrap();
+            let media_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM media", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(media_count, 2);
+            let slash_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media WHERE instr(path, '/') > 0 OR instr(folder, '/') > 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(slash_rows, 0);
+            let b_folder: String = conn
+                .query_row(
+                    r"SELECT folder FROM media WHERE path = 'D:\lib\b.jpg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(b_folder, r"D:\lib");
+            let alias_a: String = conn
+                .query_row(
+                    r"SELECT name FROM media_name_aliases WHERE path = 'D:\lib\a.jpg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(alias_a, "旧别名A");
+            let alias_b: String = conn
+                .query_row(
+                    r"SELECT name FROM media_name_aliases WHERE path = 'D:\lib\b.jpg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(alias_b, "旧别名B");
+            let archive_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM archives", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(archive_count, 1);
+            let keeper_id: i64 = conn
+                .query_row(
+                    r"SELECT id FROM archives WHERE path = 'D:\lib\pack.zip'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let entry_keeper: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM archive_entries WHERE archive_id = ?1",
+                    [keeper_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(entry_keeper >= 1);
+            let fav_count: i64 = conn
+                .query_row(
+                    r"SELECT COUNT(*) FROM collection_items WHERE item_key = 'media:D:\lib\a.jpg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(fav_count, 1);
+            let recent_count: i64 = conn
+                .query_row(
+                    r"SELECT COUNT(*) FROM recent WHERE item_key = 'media:D:\lib\a.jpg'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(recent_count, 1);
+        }
+
+        let again = db.normalize_legacy_paths().unwrap();
+        assert_eq!(again.media_normalized + again.media_merged, 0);
+        assert_eq!(again.archives_normalized + again.archives_merged, 0);
+        assert_eq!(again.references, 0);
         let _ = std::fs::remove_dir_all(&base);
     }
 

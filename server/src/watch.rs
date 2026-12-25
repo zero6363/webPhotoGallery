@@ -556,13 +556,15 @@ fn common_ancestor(paths: &[String]) -> Option<String> {
     if common.is_empty() {
         return None;
     }
-    // Windows 盘符组件形如 "D:"，直接拼回 "D:/..."。
+    // Windows 盘符组件形如 "D:"，直接拼回 "D:/..."，再统一成系统分隔符，
+    // 避免增量扫描目标路径混入正斜杠。
     let joined = common.join("/");
-    Some(if joined.contains(':') {
+    let path = if joined.contains(':') {
         joined
     } else {
         format!("/{joined}")
-    })
+    };
+    Some(crate::util::normalize_path_text(&path))
 }
 
 /// 路径 p 是否位于根目录 root 之下（含自身）。统一分隔符与大小写后做前缀比较。
@@ -813,12 +815,13 @@ mod tests {
             },
         );
 
+        let canonical_2024 = crate::util::normalize_path_text("D:/Photos/2024");
         assert!(collect_pending(&state));
         {
             let auto = state.auto_scan.lock().unwrap();
             let record = auto.records.get(&key).unwrap();
             assert!(record.watch_pending);
-            assert_eq!(record.watch_scope.as_deref(), Some("D:/Photos/2024"));
+            assert_eq!(record.watch_scope.as_deref(), Some(canonical_2024.as_str()));
         }
         // 同一批已经被封存并取走，不能每轮重复收集/覆盖范围。
         assert!(!collect_pending(&state));
@@ -826,7 +829,7 @@ mod tests {
             state.auto_scan.lock().unwrap().records[&key]
                 .watch_scope
                 .as_deref(),
-            Some("D:/Photos/2024")
+            Some(canonical_2024.as_str())
         );
 
         // 下一批新事件与未领取批次合并：兄弟目录归并到扫描根全量。
@@ -847,6 +850,7 @@ mod tests {
     #[test]
     fn watch_scope_merges_with_lca_and_full_root_wins() {
         let root = r"D:\Photos";
+        let canonical_2024 = crate::util::normalize_path_text("D:/Photos/2024");
         assert_eq!(
             merge_watch_scope(
                 root,
@@ -854,7 +858,7 @@ mod tests {
                 Some("D:/Photos/2024/sub".into())
             )
             .as_deref(),
-            Some("D:/Photos/2024")
+            Some(canonical_2024.as_str())
         );
         assert_eq!(
             merge_watch_scope(
@@ -870,26 +874,28 @@ mod tests {
         assert_eq!(scope_for_dirs(root, &[r"D:\Photos".into()]), None);
         assert_eq!(
             scope_for_dirs(root, &[r"D:\Photos\2024".into()]).as_deref(),
-            Some("D:/Photos/2024")
+            Some(canonical_2024.as_str())
         );
     }
 
     #[test]
     fn common_ancestor_finds_shared_directory() {
+        let canonical_2024 = crate::util::normalize_path_text("D:/Photos/2024");
+        let canonical_root = crate::util::normalize_path_text("D:/Photos");
         let a = common_ancestor(&[
             r"D:\Photos\2024\a.jpg".into(),
             r"D:\Photos\2024\sub\b.jpg".into(),
         ]);
-        assert_eq!(a.as_deref(), Some("D:/Photos/2024"));
+        assert_eq!(a.as_deref(), Some(canonical_2024.as_str()));
         let b = common_ancestor(&[
             r"D:\Photos\2024\a.jpg".into(),
             r"D:\Photos\2025\b.jpg".into(),
         ]);
-        assert_eq!(b.as_deref(), Some("D:/Photos"));
+        assert_eq!(b.as_deref(), Some(canonical_root.as_str()));
         // 单个路径返回自身；空集返回 None。
         assert_eq!(
             common_ancestor(&[r"D:\Photos\x".into()]).as_deref(),
-            Some("D:/Photos/x")
+            Some(crate::util::normalize_path_text("D:/Photos/x").as_str())
         );
         assert_eq!(common_ancestor(&[]), None);
         // 不同盘符没有公共祖先。

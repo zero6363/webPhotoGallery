@@ -324,6 +324,7 @@ impl Config {
                 .with_context(|| format!("读取配置失败: {}", path.display()))?;
             let mut cfg: Config = serde_json::from_str(&raw)
                 .with_context(|| format!("解析配置失败: {}", path.display()))?;
+            cfg.normalize_paths();
             cfg.normalize_auto_rules();
             Ok(cfg)
         } else {
@@ -331,6 +332,36 @@ impl Config {
             cfg.save(base)?;
             Ok(cfg)
         }
+    }
+
+    /// 统一扫描根路径写法（Windows 下 `/` 与 `\` 都收敛为 `\`），
+    /// 并按不区分分隔符/大小写的键去重，避免同一目录以两种写法进入监听和扫描。
+    pub fn normalize_paths(&mut self) {
+        let mut roots: Vec<String> = Vec::new();
+        for raw in std::mem::take(&mut self.scan_roots) {
+            let cleaned = clean_path(&raw);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let key = scan_path_key(&cleaned);
+            if !roots.iter().any(|r| scan_path_key(r) == key) {
+                roots.push(cleaned);
+            }
+        }
+        self.scan_roots = roots;
+
+        let mut options: Vec<ScanRootOption> = Vec::new();
+        for mut option in std::mem::take(&mut self.scan_root_options) {
+            option.path = clean_path(&option.path);
+            if option.path.is_empty() {
+                continue;
+            }
+            let key = scan_path_key(&option.path);
+            if !options.iter().any(|o| scan_path_key(&o.path) == key) {
+                options.push(option);
+            }
+        }
+        self.scan_root_options = options;
     }
 
     /// 统一收敛每个扫描根的自动扫描规则（旧 daily_times 迁移 + 校验去重）。
@@ -504,11 +535,12 @@ pub fn clean_path(value: &str) -> String {
         })
         .collect();
     let trimmed = filtered.trim();
-    let without_sep = trimmed.trim_end_matches(['\\', '/']);
+    let normalized = crate::util::normalize_path_text(trimmed);
+    let without_sep = normalized.trim_end_matches(['\\', '/']);
     if without_sep.is_empty() {
         // 只输入了分隔符的情况保留原样，交给后续 is_dir() 判断；
         // 盘符根（D:）不能退化成 D，否则会被当成相对路径。
-        return trimmed.to_string();
+        return normalized;
     }
     if without_sep.len() == 2 && without_sep.ends_with(':') {
         // "D:\" 的 after-trim 结果是 "D:"，补回分隔符，保持绝对路径语义。
@@ -665,6 +697,32 @@ mod tests {
             .unwrap();
         assert!(!option.photos);
         assert!(option.archives);
+    }
+
+    #[test]
+    fn clean_path_unifies_separators_and_normalize_paths_dedupes_roots() {
+        assert_eq!(
+            super::clean_path("S:/bak/pictures/"),
+            crate::util::normalize_path_text("S:/bak/pictures")
+        );
+        let mut cfg: Config = serde_json::from_str(
+            r#"{
+                "scan_roots":["S:/bak/pictures/","S:\\bak\\pictures"],
+                "scan_root_options":[
+                    {"path":"S:/bak/pictures","photos":true,"archives":true},
+                    {"path":"S:\\bak\\pictures","photos":false,"archives":true}
+                ]
+            }"#,
+        )
+        .unwrap();
+        cfg.normalize_paths();
+        assert_eq!(cfg.scan_roots.len(), 1);
+        assert_eq!(
+            cfg.scan_roots[0],
+            crate::util::normalize_path_text("S:/bak/pictures")
+        );
+        assert_eq!(cfg.scan_root_options.len(), 1);
+        assert_eq!(cfg.scan_root_options[0].path, cfg.scan_roots[0]);
     }
 
     #[test]

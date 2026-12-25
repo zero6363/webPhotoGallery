@@ -446,6 +446,8 @@ const measuringOrphans = ref(false)
 const measuringDb = ref(false)
 const optimizingDb = ref(false)
 const confirmOptimizeDbOpen = ref(false)
+const migratingPaths = ref(false)
+const confirmNormalizePathsOpen = ref(false)
 const imageMeasureMb = ref(0)
 const archiveMeasureMb = ref(0)
 const orphanMeasure = ref({ total_mb: 0, thumb_mb: 0, archive_mb: 0, media: 0, archives: 0 })
@@ -2013,6 +2015,52 @@ async function confirmOptimizeDb() {
   }
 }
 
+const pathNormalizeMessage =
+  '会把索引中混用正斜杠（/）的旧路径统一成 Windows 反斜杠路径，并合并同一文件产生的重复索引记录，同时迁移别名、收藏、集合、最近浏览和压缩包引用。不会修改或删除原图、缩略图和其他缓存。迁移完成后请执行一次完整扫描。'
+
+function ensurePathsCanNormalize() {
+  if (!scanBusy.value) return true
+  error.value = '扫描正在进行，请等扫描结束后再迁移旧路径'
+  message.value = ''
+  return false
+}
+
+function requestNormalizePaths() {
+  if (!ensurePathsCanNormalize() || migratingPaths.value) return
+  confirmNormalizePathsOpen.value = true
+}
+
+async function confirmNormalizePaths() {
+  if (!ensurePathsCanNormalize()) {
+    confirmNormalizePathsOpen.value = false
+    return
+  }
+  migratingPaths.value = true
+  error.value = ''
+  try {
+    const result = await api<{
+      media_normalized: number
+      media_merged: number
+      archives_normalized: number
+      archives_merged: number
+      references: number
+    }>('/api/db/normalize-paths', { method: 'POST' })
+    const normalized = Number(result?.media_normalized || 0) + Number(result?.archives_normalized || 0)
+    const merged = Number(result?.media_merged || 0) + Number(result?.archives_merged || 0)
+    const references = Number(result?.references || 0)
+    await Promise.all([gallery.ensureConfig(true), loadCache()])
+    notifyGalleryConfigChanged()
+    message.value = normalized || merged || references
+      ? `旧路径迁移完成：规范化 ${normalized} 条路径，合并 ${merged} 条重复记录，迁移 ${references} 条引用；请执行一次完整扫描刷新索引`
+      : '旧路径迁移完成：没有发现需要迁移的路径或重复记录；可执行一次完整扫描刷新索引'
+    confirmNormalizePathsOpen.value = false
+  } catch (e: any) {
+    error.value = e?.data?.message || e?.message || '迁移旧路径失败'
+  } finally {
+    migratingPaths.value = false
+  }
+}
+
 async function requestClearImageCache() {
   if (!ensureCacheCanClear() || measuringImages.value) return
   measuringImages.value = true
@@ -3172,6 +3220,16 @@ onBeforeUnmount(() => {
           </div>
           <div class="settings-row">
             <div class="settings-label">
+              <strong>旧路径迁移（临时）</strong>
+              <span>把索引里混用 / 和 \ 的旧路径统一成 Windows 路径，并合并重复记录、迁移收藏与最近浏览引用。迁移完成后请执行一次完整扫描。</span>
+            </div>
+            <button type="button" class="ghost-btn" :disabled="migratingPaths || scanBusy" @click="requestNormalizePaths">
+              <UIcon :name="migratingPaths ? 'i-lucide-loader-circle' : 'i-lucide-wrench'" :class="{ 'animate-spin': migratingPaths }" />
+              {{ migratingPaths ? '正在迁移…' : '迁移旧路径' }}
+            </button>
+          </div>
+          <div class="settings-row">
+            <div class="settings-label">
               <strong>数据库</strong>
               <span v-if="cache.db">
                 上次统计 {{ formatMb(cache.db.file_mb) }} MB<template v-if="cache.db.measured_at">（{{ cache.db.measured_at }}）</template><template v-if="cache.db.free_mb >= 0.1">，其中 {{ formatMb(cache.db.free_mb) }} MB 是可回收的空闲页</template><template v-else>，暂无可回收的空闲页</template>；共 {{ cache.db.media_count }} 条媒体索引。
@@ -3437,6 +3495,16 @@ onBeforeUnmount(() => {
         :busy="optimizingDb"
         @cancel="confirmOptimizeDbOpen = false"
         @confirm="confirmOptimizeDb"
+      />
+
+      <ConfirmDialog
+        :open="confirmNormalizePathsOpen"
+        title="迁移旧路径？"
+        :message="pathNormalizeMessage"
+        confirm-label="开始迁移"
+        :busy="migratingPaths"
+        @cancel="confirmNormalizePathsOpen = false"
+        @confirm="confirmNormalizePaths"
       />
 
       <UpdateDialog

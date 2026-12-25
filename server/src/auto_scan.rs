@@ -1085,15 +1085,17 @@ fn restore_claimed_pending(record: &mut AutoScanRecord, root_path: &str, claim: 
     if !claim.had_pending {
         return;
     }
+    let scope = claim
+        .watch_scope
+        .as_deref()
+        .map(clean_path)
+        .filter(|value| !value.is_empty());
     if record.watch_pending {
-        record.watch_scope = crate::watch::merge_watch_scope(
-            root_path,
-            record.watch_scope.clone(),
-            claim.watch_scope.clone(),
-        );
+        record.watch_scope =
+            crate::watch::merge_watch_scope(root_path, record.watch_scope.clone(), scope);
     } else {
         record.watch_pending = true;
-        record.watch_scope = claim.watch_scope.clone();
+        record.watch_scope = scope;
     }
 }
 
@@ -1377,14 +1379,15 @@ mod tests {
             ..Default::default()
         };
         restore_claimed_pending(&mut record, root, &claim);
+        let canonical = crate::util::normalize_path_text("D:/Photos/2024");
         assert!(record.watch_pending);
-        assert_eq!(record.watch_scope.as_deref(), Some("D:/Photos/2024"));
+        assert_eq!(record.watch_scope.as_deref(), Some(canonical.as_str()));
 
         // 没有新事件时原样恢复。
         let mut record = AutoScanRecord::default();
         restore_claimed_pending(&mut record, root, &claim);
         assert!(record.watch_pending);
-        assert_eq!(record.watch_scope.as_deref(), Some("D:/Photos/2024"));
+        assert_eq!(record.watch_scope.as_deref(), Some(canonical.as_str()));
     }
 
     #[test]

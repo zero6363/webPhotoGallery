@@ -438,6 +438,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/cache/measure", post(cache_measure))
         .route("/api/cache/clear", post(cache_clear))
         .route("/api/db/optimize", post(db_optimize))
+        .route("/api/db/normalize-paths", post(db_normalize_paths))
         .route("/api/app/open-browser", post(open_browser))
         .route("/api/app/restart", post(restart_client))
         .layer(middleware::from_fn_with_state(
@@ -4783,6 +4784,47 @@ async fn db_optimize(State(state): State<AppState>) -> ApiResult<Json<JsonValue>
         "freed_mb": mb(freed),
         "duration_ms": started.elapsed().as_millis() as u64,
         "db": cached_db_stats_json(&state),
+    })))
+}
+
+async fn db_normalize_paths(State(state): State<AppState>) -> ApiResult<Json<JsonValue>> {
+    let busy = state
+        .scan
+        .lock()
+        .map(|status| status.running || status.queued > 0)
+        .unwrap_or(true);
+    if busy {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "扫描正在进行，请等扫描结束后再迁移旧路径",
+        ));
+    }
+    let st = state.clone();
+    let report = tokio::task::spawn_blocking(move || st.db.normalize_legacy_paths())
+        .await
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("迁移旧路径失败: {e}"),
+            )
+        })?;
+    let changed = report.media_normalized
+        + report.media_merged
+        + report.archives_normalized
+        + report.archives_merged
+        + report.references;
+    if changed > 0 {
+        state.refresh_scan_counts();
+        state.force_scan_revision();
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "media_normalized": report.media_normalized,
+        "media_merged": report.media_merged,
+        "archives_normalized": report.archives_normalized,
+        "archives_merged": report.archives_merged,
+        "references": report.references,
     })))
 }
 
