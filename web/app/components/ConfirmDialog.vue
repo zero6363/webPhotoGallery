@@ -9,15 +9,21 @@ const props = withDefaults(
     message: string
     confirmLabel?: string
     cancelLabel?: string
+    busyLabel?: string
     busy?: boolean
     danger?: boolean
+    success?: boolean
+    showCancel?: boolean
   }>(),
   {
     title: '请确认',
     confirmLabel: '确认',
     cancelLabel: '取消',
+    busyLabel: '处理中…',
     busy: false,
-    danger: false
+    danger: false,
+    success: false,
+    showCancel: true
   }
 )
 
@@ -45,6 +51,18 @@ function onKey(event: KeyboardEvent) {
 }
 
 watch(
+  () => [props.busy, props.showCancel, props.success, props.danger],
+  async () => {
+    if (!import.meta.client || !props.open || props.busy) return
+    await nextTick()
+    const active = document.activeElement
+    const activeInside = active instanceof HTMLElement && cardRef.value?.contains(active)
+    if (activeInside && !(active as HTMLButtonElement).disabled) return
+    ;(props.showCancel ? cancelButton.value : confirmButton.value)?.focus()
+  }
+)
+
+watch(
   () => props.open,
   async (value) => {
     if (!import.meta.client) return
@@ -53,7 +71,7 @@ watch(
       previousOverflow = document.body.style.overflow
       document.body.style.overflow = 'hidden'
       await nextTick()
-      cancelButton.value?.focus()
+      ;(props.showCancel ? cancelButton.value : confirmButton.value)?.focus()
     } else {
       document.body.style.overflow = previousOverflow
       const target = opener
@@ -82,13 +100,13 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
         :aria-describedby="messageId"
         tabindex="-1"
       >
-        <div class="confirm-icon" :class="{ 'is-danger': danger }">
-          <UIcon :name="danger ? 'i-lucide-triangle-alert' : 'i-lucide-circle-help'" />
+        <div class="confirm-icon" :class="{ 'is-danger': danger, 'is-success': success }">
+          <UIcon :name="success ? 'i-lucide-circle-check' : danger ? 'i-lucide-triangle-alert' : 'i-lucide-circle-help'" />
         </div>
         <h2 :id="titleId">{{ title }}</h2>
         <p :id="messageId">{{ message }}</p>
         <div class="confirm-actions">
-          <button ref="cancelButton" type="button" class="ghost-btn" :disabled="busy" @click="cancel">{{ cancelLabel }}</button>
+          <button v-if="showCancel" ref="cancelButton" type="button" class="ghost-btn" :disabled="busy" @click="cancel">{{ cancelLabel }}</button>
           <button
             ref="confirmButton"
             type="button"
@@ -98,7 +116,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
             @click="emit('confirm')"
           >
             <UIcon v-if="busy" name="i-lucide-loader-circle" class="animate-spin" />
-            {{ busy ? '处理中…' : confirmLabel }}
+            {{ busy ? busyLabel : confirmLabel }}
           </button>
         </div>
       </div>

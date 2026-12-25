@@ -448,6 +448,8 @@ const optimizingDb = ref(false)
 const confirmOptimizeDbOpen = ref(false)
 const migratingPaths = ref(false)
 const confirmNormalizePathsOpen = ref(false)
+const normalizePathsResult = ref<{ kind: 'success' | 'error'; message: string } | null>(null)
+const normalizePathsFeedback = ref<{ kind: 'success' | 'error'; message: string } | null>(null)
 const imageMeasureMb = ref(0)
 const archiveMeasureMb = ref(0)
 const orphanMeasure = ref({ total_mb: 0, thumb_mb: 0, archive_mb: 0, media: 0, archives: 0 })
@@ -2017,25 +2019,61 @@ async function confirmOptimizeDb() {
 
 const pathNormalizeMessage =
   '会把索引中混用正斜杠（/）的旧路径统一成 Windows 反斜杠路径，并合并同一文件产生的重复索引记录，同时迁移别名、收藏、集合、最近浏览和压缩包引用。不会修改或删除原图、缩略图和其他缓存。迁移完成后请执行一次完整扫描。'
+const pathNormalizeBusyMessage = '正在规范化索引路径、合并重复记录并迁移收藏与最近浏览引用，请稍候…'
 
-function ensurePathsCanNormalize() {
+const normalizePathsDialogTitle = computed(() => {
+  if (migratingPaths.value) return '正在迁移旧路径'
+  if (normalizePathsResult.value?.kind === 'success') return '旧路径迁移完成'
+  if (normalizePathsResult.value?.kind === 'error') return '旧路径迁移失败'
+  return '迁移旧路径？'
+})
+
+const normalizePathsDialogMessage = computed(() => {
+  if (migratingPaths.value) return pathNormalizeBusyMessage
+  if (normalizePathsResult.value) return normalizePathsResult.value.message
+  return pathNormalizeMessage
+})
+
+const normalizePathsConfirmLabel = computed(() => {
+  if (normalizePathsResult.value?.kind === 'success') return '完成'
+  if (normalizePathsResult.value?.kind === 'error') return '重试'
+  return '开始迁移'
+})
+
+function ensurePathsCanNormalize(showFeedback = true) {
   if (!scanBusy.value) return true
-  error.value = '扫描正在进行，请等扫描结束后再迁移旧路径'
-  message.value = ''
+  const failure = { kind: 'error' as const, message: '扫描正在进行，请等扫描结束后再迁移旧路径' }
+  if (showFeedback) normalizePathsFeedback.value = failure
   return false
 }
 
 function requestNormalizePaths() {
-  if (!ensurePathsCanNormalize() || migratingPaths.value) return
+  if (migratingPaths.value || !ensurePathsCanNormalize()) return
+  normalizePathsResult.value = null
   confirmNormalizePathsOpen.value = true
 }
 
+function closeNormalizePathsDialog() {
+  if (migratingPaths.value) return
+  confirmNormalizePathsOpen.value = false
+  normalizePathsResult.value = null
+}
+
 async function confirmNormalizePaths() {
-  if (!ensurePathsCanNormalize()) {
-    confirmNormalizePathsOpen.value = false
+  if (normalizePathsResult.value?.kind === 'success') {
+    closeNormalizePathsDialog()
+    return
+  }
+  if (migratingPaths.value) return
+  if (!ensurePathsCanNormalize(false)) {
+    const failure = { kind: 'error' as const, message: '扫描正在进行，请等扫描结束后再迁移旧路径' }
+    normalizePathsResult.value = failure
+    normalizePathsFeedback.value = failure
     return
   }
   migratingPaths.value = true
+  normalizePathsResult.value = null
+  normalizePathsFeedback.value = null
   error.value = ''
   try {
     const result = await api<{
@@ -2048,14 +2086,27 @@ async function confirmNormalizePaths() {
     const normalized = Number(result?.media_normalized || 0) + Number(result?.archives_normalized || 0)
     const merged = Number(result?.media_merged || 0) + Number(result?.archives_merged || 0)
     const references = Number(result?.references || 0)
-    await Promise.all([gallery.ensureConfig(true), loadCache()])
-    notifyGalleryConfigChanged()
-    message.value = normalized || merged || references
-      ? `旧路径迁移完成：规范化 ${normalized} 条路径，合并 ${merged} 条重复记录，迁移 ${references} 条引用；请执行一次完整扫描刷新索引`
-      : '旧路径迁移完成：没有发现需要迁移的路径或重复记录；可执行一次完整扫描刷新索引'
-    confirmNormalizePathsOpen.value = false
+    const feedback = {
+      kind: 'success' as const,
+      message: normalized || merged || references
+        ? `旧路径迁移完成：规范化 ${normalized} 条路径，合并 ${merged} 条重复记录，迁移 ${references} 条引用；请执行一次完整扫描刷新索引`
+        : '旧路径迁移完成：没有发现需要迁移的路径或重复记录；可执行一次完整扫描刷新索引'
+    }
+    normalizePathsFeedback.value = feedback
+    normalizePathsResult.value = feedback
+    try {
+      await Promise.all([gallery.ensureConfig(true), loadCache()])
+      notifyGalleryConfigChanged()
+    } catch {
+      // 迁移已经成功，配置/缓存刷新失败不覆盖迁移结果
+    }
   } catch (e: any) {
-    error.value = e?.data?.message || e?.message || '迁移旧路径失败'
+    const failure = {
+      kind: 'error' as const,
+      message: e?.data?.message || e?.message || '迁移旧路径失败'
+    }
+    normalizePathsFeedback.value = failure
+    normalizePathsResult.value = failure
   } finally {
     migratingPaths.value = false
   }
@@ -3222,6 +3273,19 @@ onBeforeUnmount(() => {
             <div class="settings-label">
               <strong>旧路径迁移（临时）</strong>
               <span>把索引里混用 / 和 \ 的旧路径统一成 Windows 路径，并合并重复记录、迁移收藏与最近浏览引用。迁移完成后请执行一次完整扫描。</span>
+              <div
+                v-if="migratingPaths || normalizePathsFeedback"
+                class="migration-feedback"
+                :class="migratingPaths ? 'is-progress' : `is-${normalizePathsFeedback?.kind}`"
+                role="status"
+                aria-live="polite"
+              >
+                <UIcon
+                  :name="migratingPaths ? 'i-lucide-loader-circle' : normalizePathsFeedback?.kind === 'success' ? 'i-lucide-circle-check' : 'i-lucide-triangle-alert'"
+                  :class="{ 'animate-spin': migratingPaths }"
+                />
+                <span>{{ migratingPaths ? '正在迁移旧路径，请稍候…' : normalizePathsFeedback?.message }}</span>
+              </div>
             </div>
             <button type="button" class="ghost-btn" :disabled="migratingPaths || scanBusy" @click="requestNormalizePaths">
               <UIcon :name="migratingPaths ? 'i-lucide-loader-circle' : 'i-lucide-wrench'" :class="{ 'animate-spin': migratingPaths }" />
@@ -3499,11 +3563,16 @@ onBeforeUnmount(() => {
 
       <ConfirmDialog
         :open="confirmNormalizePathsOpen"
-        title="迁移旧路径？"
-        :message="pathNormalizeMessage"
-        confirm-label="开始迁移"
+        :title="normalizePathsDialogTitle"
+        :message="normalizePathsDialogMessage"
+        :confirm-label="normalizePathsConfirmLabel"
+        :cancel-label="normalizePathsResult?.kind === 'error' ? '关闭' : '取消'"
         :busy="migratingPaths"
-        @cancel="confirmNormalizePathsOpen = false"
+        busy-label="迁移中…"
+        :danger="normalizePathsResult?.kind === 'error'"
+        :success="normalizePathsResult?.kind === 'success'"
+        :show-cancel="normalizePathsResult?.kind !== 'success'"
+        @cancel="closeNormalizePathsDialog"
         @confirm="confirmNormalizePaths"
       />
 
